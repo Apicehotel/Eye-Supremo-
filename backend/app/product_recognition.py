@@ -95,6 +95,33 @@ STOPWORDS = {"di", "del", "della", "dei", "delle", "dello", "al", "alla", "alle"
 UNIT_WORDS = {"kg", "g", "gr", "l", "lt", "cl", "ml", "pz", "conf", "pezzi", "x", "ct", "cf", "mg"}
 ORIGIN_RE = re.compile(r"\bprov\b\.?\s*(.*)$", re.IGNORECASE)
 
+# Indici equivalenti ai dizionari sopra: il matcher estrae attributi per
+# decine di migliaia di prodotti e non può rescansionare ogni elenco.
+_BRAND_INDEX = {key: (index, shown) for index, (key, shown) in enumerate(BRANDS.items())}
+_BRAND_MULTI = [
+    (index, key, shown)
+    for index, (key, shown) in enumerate(BRANDS.items())
+    if " " in key
+]
+_BRAND_ATTACHED = [
+    (key, shown)
+    for key, shown in BRANDS.items()
+    if " " not in key and len(key) >= 5
+]
+_NON_FOOD_WORD_INDEX: dict[str, tuple[int, str]] = {}
+_NON_FOOD_PHRASES: list[tuple[int, str, str]] = []
+for _family_index, (_family, _words) in enumerate(NON_FOOD):
+    for _word in _words:
+        if " " in _word:
+            _NON_FOOD_PHRASES.append((_family_index, _word, _family))
+        else:
+            _NON_FOOD_WORD_INDEX.setdefault(_word, (_family_index, _family))
+_EXTRA_INDEX = {
+    stem: (index, macro, label)
+    for index, (stem, macro, label) in enumerate(EXTRA_FOODS)
+}
+_EXTRA_MAX_STEM = max(len(stem) for stem in _EXTRA_INDEX)
+
 
 @lru_cache(maxsize=1)
 def _categories() -> dict[str, dict]:
@@ -167,15 +194,19 @@ def _clean_tokens(description: str) -> tuple[list[str], str | None]:
 
 def _find_brand(tokens: list[str]) -> str | None:
     joined = " ".join(tokens)
-    for key, shown in BRANDS.items():
-        if " " in key:
-            if key in joined:
-                return shown
-        elif key in tokens:
-            return shown
+    matches: list[tuple[int, str]] = []
+    for token in tokens:
+        hit = _BRAND_INDEX.get(token)
+        if hit is not None and " " not in token:
+            matches.append(hit)
+    for index, key, shown in _BRAND_MULTI:
+        if key in joined:
+            matches.append((index, shown))
+    if matches:
+        return min(matches)[1]
     for tok in tokens:  # marche attaccate: «MOZZGRIFO», «GRIFOLATTE»
-        for key, shown in BRANDS.items():
-            if " " not in key and len(key) >= 5 and key in tok and tok != key:
+        for key, shown in _BRAND_ATTACHED:
+            if key in tok and tok != key:
                 return shown
     return None
 
@@ -187,18 +218,33 @@ def _find_non_food(tokens: list[str]) -> str | None:
     if token_set & {"tovagliolo", "tovaglioli"} and not token_set & {"lavanolo", "lavaggio", "servizio", "noleggio"}:
         if "tovaglioli" in token_set or token_set & {"2v", "carta", "veline"} or any(t.endswith("pz") or t.startswith("ct") for t in token_set):
             return "Monouso e tavola"
-    for family, words in NON_FOOD:
-        for word in words:
-            if (" " in word and word in joined) or word in token_set:
-                return family
-    return None
+    matches = [
+        _NON_FOOD_WORD_INDEX[token]
+        for token in token_set
+        if token in _NON_FOOD_WORD_INDEX
+    ]
+    matches.extend(
+        (index, family)
+        for index, phrase, family in _NON_FOOD_PHRASES
+        if phrase in joined
+    )
+    return min(matches)[1] if matches else None
 
 
 def _find_extra(tokens: list[str]) -> dict | None:
     for tok in tokens:
-        for stem, macro, label in EXTRA_FOODS:
-            if (len(stem) >= 6 and stem in tok) or tok.startswith(stem):
-                return {"macro": macro, "label": label, "depth": 1}
+        matches: list[tuple[int, str, str]] = []
+        max_length = min(len(tok), _EXTRA_MAX_STEM)
+        for length in range(4, max_length + 1):
+            # Stem corti: solo prefisso. Stem lunghi: contenuto nella parola.
+            starts = (0,) if length < 6 else range(0, len(tok) - length + 1)
+            for start in starts:
+                hit = _EXTRA_INDEX.get(tok[start : start + length])
+                if hit is not None:
+                    matches.append(hit)
+        if matches:
+            _index, macro, label = min(matches)
+            return {"macro": macro, "label": label, "depth": 1}
     return None
 
 

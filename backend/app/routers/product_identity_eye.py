@@ -41,15 +41,18 @@ def _reasons(item: ProductReviewItem) -> dict[str, Any]:
 
 
 def _serialize_item(
-    db: Session, item: ProductReviewItem, *, detail: bool = False
+    db: Session,
+    item: ProductReviewItem,
+    *,
+    detail: bool = False,
+    candidate: Product | None = None,
+    supplier: Supplier | None = None,
 ) -> dict[str, Any]:
     reasons = _reasons(item)
-    candidate = (
-        db.get(Product, item.candidate_product_id)
-        if item.candidate_product_id
-        else None
-    )
-    supplier = db.get(Supplier, item.supplier_id) if item.supplier_id else None
+    if candidate is None and item.candidate_product_id:
+        candidate = db.get(Product, item.candidate_product_id)
+    if supplier is None and item.supplier_id:
+        supplier = db.get(Supplier, item.supplier_id)
     payload: dict[str, Any] = {
         "id": item.id,
         "fingerprint": item.fingerprint,
@@ -133,8 +136,11 @@ def product_identity_summary(
 
 @router.get("/review-queue")
 def product_identity_review_queue(
-    status: str = Query("open", pattern="^(open|snoozed|resolved|dismissed|stale)$"),
-    case_type: str | None = Query(None),
+    status: str = Query("open", pattern="^(open|applied|snoozed|resolved|dismissed|stale)$"),
+    case_type: str | None = Query(
+        None,
+        pattern="^(assign_cluster|variant_or_same|missing_attributes|code_conflict|alias_conflict)$",
+    ),
     confidence_band: str | None = Query(None, pattern="^(high|medium|low|conflict)$"),
     supplier_id: int | None = Query(None),
     min_spend_eur: Decimal | None = Query(None, ge=0),
@@ -166,8 +172,32 @@ def product_identity_review_queue(
         .limit(limit)
         .offset(offset)
     ).all()
+    candidate_ids = {
+        item.candidate_product_id for item in items if item.candidate_product_id
+    }
+    supplier_ids = {item.supplier_id for item in items if item.supplier_id}
+    candidates = {
+        product.id: product
+        for product in db.scalars(
+            select(Product).where(Product.id.in_(candidate_ids))
+        ).all()
+    } if candidate_ids else {}
+    suppliers = {
+        supplier.id: supplier
+        for supplier in db.scalars(
+            select(Supplier).where(Supplier.id.in_(supplier_ids))
+        ).all()
+    } if supplier_ids else {}
     return {
-        "items": [_serialize_item(db, item) for item in items],
+        "items": [
+            _serialize_item(
+                db,
+                item,
+                candidate=candidates.get(item.candidate_product_id),
+                supplier=suppliers.get(item.supplier_id),
+            )
+            for item in items
+        ],
         "total": total,
         "limit": limit,
         "offset": offset,

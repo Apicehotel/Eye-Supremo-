@@ -1,18 +1,23 @@
 import json
-from datetime import date, timedelta
+import time
+from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 
 from app.data_quality import build_data_quality_report, data_quality_csv
 from app.models import (
     AppSetting,
     Invoice,
     InvoiceRow,
+    Hotel,
+    InvoiceMeta,
     InvoiceRowMatch,
+    InvoiceRowPolicy,
     Product,
     ProductAlias,
     ProductMatchDecision,
+    ProductRelationship,
     ProductReviewItem,
     Supplier,
 )
@@ -21,8 +26,10 @@ from app.product_identity import set_product_identity_mode
 from app.product_identity_import import import_legacy_product_identity
 from app.product_matching import (
     ALGORITHM_VERSION,
+    _input_signature,
     extract_attributes,
     rebuild_product_candidates,
+    rebuild_product_candidates_if_stale,
 )
 from app.schemas import InvoiceIn
 from app.services import create_invoice
@@ -49,11 +56,11 @@ def _product(db, name, **kwargs):
     return product
 
 
-def _row(db, supplier, description, *, code=None, total="20.00", product_id=None, unit="PZ"):
+def _row(db, supplier, description, *, code=None, total="20.00", product_id=None, unit="PZ", invoice_date=date(2026, 1, 10)):
     invoice = Invoice(
         supplier_id=supplier.id,
-        numero=f"TEST-{supplier.id}-{abs(hash((description, code, total))) % 100000}",
-        data=date(2026, 1, 10),
+        numero=f"TEST-{supplier.id}-{abs(hash((description, code, total, invoice_date, product_id, unit))) % 1000000}",
+        data=invoice_date,
         imponibile=Decimal(total),
         iva=Decimal("0"),
         totale=Decimal(total),
@@ -123,13 +130,17 @@ def test_off_generates_nothing_and_shadow_auto_high_does_not_fill_product_id(db)
     supplier = _supplier(db)
     product = _product(
         db,
-        "Succo Marca Test fragola 200 ml",
+        "Succo Marca Test fragola 200 ml x 1",
         marca="Marca Test",
+        categoria="Bevande",
+        sottocategoria="Succhi",
         gusto="fragola",
         contenuto_quantita=Decimal("200"),
         contenuto_unita="ml",
+        pezzi_confezione=1,
+        unita_vendita="PZ",
     )
-    row = _row(db, supplier, "Succo Marca Test fragola 200 ml")
+    row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
     db.commit()
 
     off = rebuild_product_candidates(db)
@@ -182,13 +193,17 @@ def test_on_applies_auto_high_with_provenance_and_shadow_rollback(db):
     supplier = _supplier(db)
     product = _product(
         db,
-        "Succo Marca Test fragola 200 ml",
+        "Succo Marca Test fragola 200 ml x 1",
         marca="Marca Test",
+        categoria="Bevande",
+        sottocategoria="Succhi",
         gusto="fragola",
         contenuto_quantita=Decimal("200"),
         contenuto_unita="ml",
+        pezzi_confezione=1,
+        unita_vendita="PZ",
     )
-    row = _row(db, supplier, "Succo Marca Test fragola 200 ml")
+    row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
     set_product_identity_mode(db, "on")
     db.commit()
 
@@ -318,7 +333,7 @@ def test_rejected_expired_and_supplier_scoped_aliases_are_preserved(db):
         db,
         expired_product,
         "Succo scaduto fragola 200 ml",
-        valid_to=date.today() - timedelta(days=1),
+        valid_to=date(2025, 12, 31),  # scaduto prima della fattura 2026-01-10
     )
     scoped_product = _product(db, "Succo ambito fragola 200 ml")
     _alias(
@@ -441,11 +456,15 @@ def test_create_invoice_shadow_generates_candidate_without_product_id(db):
     supplier = _supplier(db)
     _product(
         db,
-        "Succo Marca Test fragola 200 ml",
+        "Succo Marca Test fragola 200 ml x 1",
         marca="Marca Test",
+        categoria="Bevande",
+        sottocategoria="Succhi",
         gusto="fragola",
         contenuto_quantita=Decimal("200"),
         contenuto_unita="ml",
+        pezzi_confezione=1,
+        unita_vendita="PZ",
     )
     set_product_identity_mode(db, "shadow")
     db.commit()
@@ -460,7 +479,7 @@ def test_create_invoice_shadow_generates_candidate_without_product_id(db):
             totale=Decimal("20"),
             rows=[
                 {
-                    "descrizione_originale": "Succo Marca Test fragola 200 ml",
+                    "descrizione_originale": "Succo Marca Test fragola 200 ml x 1",
                     "quantita": Decimal("1"),
                     "unita_originale": "PZ",
                     "prezzo_unitario": Decimal("20"),
@@ -479,13 +498,17 @@ def test_read_only_api_and_diagnostics(db, client):
     supplier = _supplier(db)
     _product(
         db,
-        "Succo Marca Test fragola 200 ml",
+        "Succo Marca Test fragola 200 ml x 1",
         marca="Marca Test",
+        categoria="Bevande",
+        sottocategoria="Succhi",
         gusto="fragola",
         contenuto_quantita=Decimal("200"),
         contenuto_unita="ml",
+        pezzi_confezione=1,
+        unita_vendita="PZ",
     )
-    _row(db, supplier, "Succo Marca Test fragola 200 ml", total="50.00")
+    _row(db, supplier, "Succo Marca Test fragola 200 ml x 1", total="50.00")
     set_product_identity_mode(db, "shadow")
     db.commit()
     rebuild_product_candidates(db)
@@ -507,8 +530,12 @@ def test_read_only_api_and_diagnostics(db, client):
     case_id = payload["items"][0]["id"]
     detail = client.get(f"/api/eye/product-identity/review-queue/{case_id}")
     assert detail.status_code == 200
-    assert detail.json()["examples"][0]["description"] == "Succo Marca Test fragola 200 ml"
+    assert detail.json()["examples"][0]["description"] == "Succo Marca Test fragola 200 ml x 1"
     assert client.get("/api/eye/product-identity/review-queue/999999").status_code == 404
+    assert client.get(
+        "/api/eye/product-identity/review-queue",
+        params={"case_type": "non_valido"},
+    ).status_code == 422
 
     report = build_data_quality_report(db)
     assert report["product_identity_matcher"]["review_items"]["total"] == 1
@@ -573,3 +600,505 @@ def test_candidate_generation_is_blocked_and_capped_on_simulated_archive(db):
     assert report["clusters"] == 1
     assert report["rows_evaluated"] == 1
     assert db.scalar(select(func.count()).select_from(ProductReviewItem)) == 1
+
+
+def _complete_product(db, name="Succo Marca Test fragola 200 ml x 1", **kwargs):
+    values = {
+        "marca": "Marca Test",
+        "categoria": "Bevande",
+        "sottocategoria": "Succhi",
+        "gusto": "fragola",
+        "contenuto_quantita": Decimal("200"),
+        "contenuto_unita": "ml",
+        "pezzi_confezione": 1,
+        "unita_vendita": "PZ",
+    }
+    values.update(kwargs)
+    return _product(db, name, **values)
+
+
+def test_preexisting_product_id_and_human_states_survive_on_shadow_rollback(db):
+    supplier = _supplier(db)
+    candidate = _complete_product(db)
+    chosen = _product(db, "Prodotto scelto a mano")
+    rows = []
+    for index, status in enumerate(
+        ["suggested", "conflict", "unmatched", "confirmed", "rejected"]
+    ):
+        row = _row(
+            db,
+            supplier,
+            "Succo Marca Test fragola 200 ml x 1",
+            total=f"{10 + index}.00",
+            product_id=candidate.id if index % 2 == 0 else chosen.id,
+        )
+        db.add(
+            InvoiceRowMatch(
+                invoice_row_id=row.id,
+                product_id=candidate.id if index % 2 == 0 else chosen.id,
+                status=status,
+                method="human",
+                decided_by="utente-test",
+                evidence_json=json.dumps({"source": "human"}),
+            )
+        )
+        rows.append(row)
+    set_product_identity_mode(db, "on")
+    db.commit()
+    report = rebuild_product_candidates(db)
+    assert report["protected_rows"] == len(rows)
+    assert report["product_ids_filled"] == 0
+    for index, row in enumerate(rows):
+        db.refresh(row)
+        assert row.product_id == (candidate.id if index % 2 == 0 else chosen.id)
+        assert _match(db, row).method == "human"
+
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    import_legacy_product_identity(db)
+    rebuild_product_candidates(db)
+    for index, row in enumerate(rows):
+        db.refresh(row)
+        assert row.product_id == (candidate.id if index % 2 == 0 else chosen.id)
+        assert _evidence(_match(db, row)).get("filled_product_id") is not True
+
+
+def test_incremental_rebuild_expands_complete_cluster_and_preserves_full_signature(db):
+    supplier = _supplier(db)
+    _complete_product(db)
+    rows = [
+        _row(
+            db,
+            supplier,
+            "Succo Marca Test fragola 200 ml x 1",
+            total="10.00",
+            invoice_date=date(2026, 1, index + 1),
+        )
+        for index in range(5)
+    ]
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    full = rebuild_product_candidates(db)
+    item = db.scalar(select(ProductReviewItem))
+    assert (item.impact_rows, item.impact_spend_eur) == (5, Decimal("50.00"))
+
+    new_row = _row(
+        db,
+        supplier,
+        "Succo Marca Test fragola 200 ml x 1",
+        total="7.00",
+        invoice_date=date(2026, 2, 1),
+    )
+    db.commit()
+    incremental = rebuild_product_candidates(db, invoice_ids=[new_row.invoice_id])
+    db.refresh(item)
+    assert incremental["signature_scope"] == "incremental"
+    assert incremental["input_signature"] is None
+    assert incremental["full_input_signature"] == full["input_signature"]
+    assert incremental["rows_evaluated"] == 6
+    assert (item.impact_rows, item.impact_spend_eur) == (6, Decimal("57.00"))
+    reasons = json.loads(item.reasons_json)
+    assert reasons["row_ids_total"] == 6
+    assert reasons["row_ids"][0] == new_row.id
+    stored = json.loads(db.get(AppSetting, "product_matcher_report").value)
+    assert stored["input_signature"] == full["input_signature"]
+    assert stored["last_incremental"]["rows_evaluated"] == 6
+    assert rows[0].id in reasons["row_ids"]
+
+
+def test_stale_signature_is_stable_and_detects_relevant_changes(db):
+    supplier = _supplier(db)
+    other = _supplier(db, "Altro Fornitore Inventato")
+    product = _complete_product(db)
+    alias = _alias(db, product, "Alias inventato")
+    row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    rebuild_product_candidates(db)
+    skipped = rebuild_product_candidates_if_stale(db)
+    assert skipped["skipped"] is True
+    assert skipped["stale_check"] == "unchanged"
+
+    baseline = _input_signature(db, mode="shadow")
+    mutations = [
+        lambda: setattr(row, "descrizione_originale", "Descrizione cambiata"),
+        lambda: setattr(row, "codice_articolo_fornitore", "NUOVO"),
+        lambda: setattr(row, "totale_riga", Decimal("99.00")),
+        lambda: setattr(row, "product_id", product.id),
+        lambda: setattr(product, "gusto", "albicocca"),
+        lambda: setattr(alias, "status", "rejected"),
+        lambda: setattr(alias, "valid_to", date(2025, 1, 1)),
+    ]
+    for mutate in mutations:
+        mutate()
+        db.flush()
+        assert _input_signature(db, mode="shadow") != baseline
+        db.rollback()
+
+    invoice = db.get(Invoice, row.invoice_id)
+    invoice.data = date(2026, 3, 1)
+    db.flush()
+    assert _input_signature(db, mode="shadow") != baseline
+    db.rollback()
+    invoice = db.get(Invoice, row.invoice_id)
+    invoice.supplier_id = other.id
+    db.flush()
+    assert _input_signature(db, mode="shadow") != baseline
+    db.rollback()
+
+    db.add(InvoiceRowPolicy(row_id=row.id, analysis_status="excluded"))
+    db.flush()
+    assert _input_signature(db, mode="shadow") != baseline
+    db.rollback()
+
+    hotel = Hotel(code="TEST", name="Hotel Inventato")
+    db.add(hotel)
+    db.flush()
+    db.add(
+        InvoiceMeta(
+            invoice_id=row.invoice_id,
+            hotel_id=hotel.id,
+            sync_uuid="00000000-0000-4000-8000-000000000001",
+        )
+    )
+    db.flush()
+    assert _input_signature(db, mode="shadow") != baseline
+    db.rollback()
+
+    other_product = _product(db, "Altro prodotto inventato")
+    db.add(
+        ProductRelationship(
+            source_product_id=product.id,
+            target_product_id=other_product.id,
+            relation_type="not_same",
+            status="confirmed",
+            method="human",
+        )
+    )
+    db.flush()
+    assert _input_signature(db, mode="shadow") != baseline
+    db.rollback()
+
+
+def test_alias_validity_uses_invoice_dates_and_partial_cluster_conflicts(db):
+    supplier = _supplier(db)
+    future_product = _product(db, "Succo futuro fragola 200 ml")
+    _alias(
+        db,
+        future_product,
+        "Succo futuro fragola 200 ml",
+        scope="supplier",
+        supplier_id=supplier.id,
+        valid_from=date(2026, 6, 1),
+    )
+    historical_product = _product(db, "Succo storico fragola 200 ml")
+    _alias(
+        db,
+        historical_product,
+        "Succo storico fragola 200 ml",
+        scope="supplier",
+        supplier_id=supplier.id,
+        valid_from=date(2025, 1, 1),
+        valid_to=date(2026, 1, 31),
+    )
+    partial_product = _product(db, "Succo parziale fragola 200 ml")
+    _alias(
+        db,
+        partial_product,
+        "Succo parziale fragola 200 ml",
+        scope="supplier",
+        supplier_id=supplier.id,
+        valid_from=date(2026, 6, 1),
+    )
+    future = _row(db, supplier, "Succo futuro fragola 200 ml")
+    historical = _row(db, supplier, "Succo storico fragola 200 ml")
+    partial_rows = [
+        _row(
+            db,
+            supplier,
+            "Succo parziale fragola 200 ml",
+            total="11.00",
+            invoice_date=date(2026, 1, 10),
+        ),
+        _row(
+            db,
+            supplier,
+            "Succo parziale fragola 200 ml",
+            total="12.00",
+            invoice_date=date(2026, 7, 10),
+        ),
+    ]
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    assert _evidence(_match(db, future))["band"] != "confirmed"
+    assert future.product_id is None
+    assert _evidence(_match(db, historical))["band"] == "confirmed"
+    assert historical.product_id == historical_product.id
+    for row in partial_rows:
+        db.refresh(row)
+        assert row.product_id is None
+        evidence = _evidence(_match(db, row))
+        assert evidence["band"] == "conflict"
+        assert "alias_validita_parziale" in evidence["hard_conflicts"]
+
+
+def test_confirmed_supplier_code_with_divergent_description_is_conflict(db):
+    supplier = _supplier(db)
+    product = _complete_product(db)
+    _alias(
+        db,
+        product,
+        "Succo Marca Test fragola 200 ml x 1",
+        scope="supplier",
+        supplier_id=supplier.id,
+        supplier_code="ABC1",
+        supplier_code_normalized="ABC1",
+    )
+    row = _row(
+        db,
+        supplier,
+        "Detersivo pavimenti professionale",
+        code="ABC1",
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    db.refresh(row)
+    evidence = _evidence(_match(db, row))
+    assert row.product_id is None
+    assert evidence["band"] == "conflict"
+    assert "codice_descrizione_divergente" in evidence["hard_conflicts"]
+
+
+def test_snoozed_or_resolved_case_survives_case_type_change(db):
+    supplier = _supplier(db)
+    _complete_product(db)
+    _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    rebuild_product_candidates(db)
+    item = db.scalar(select(ProductReviewItem))
+    item.status = "snoozed"
+    item.case_type = "missing_attributes"
+    item.fingerprint = "f" * 64
+    item.algorithm_version = "matcher-v1"
+    db.commit()
+    rebuild_product_candidates(db)
+    items = db.scalars(select(ProductReviewItem)).all()
+    assert len(items) == 1
+    assert items[0].status == "snoozed"
+
+    items[0].status = "resolved"
+    items[0].case_type = "code_conflict"
+    db.commit()
+    rebuild_product_candidates(db)
+    items = db.scalars(select(ProductReviewItem)).all()
+    assert len(items) == 1
+    assert items[0].status == "resolved"
+
+
+def test_auto_high_requires_complete_attributes_and_exact_sale_unit(db):
+    supplier = _supplier(db)
+    _product(
+        db,
+        "Prodotto EAN inventato 200 ml",
+        contenuto_quantita=Decimal("200"),
+        contenuto_unita="ml",
+        codice="4006381333931",
+    )
+    ean_row = _row(db, supplier, "Prodotto EAN inventato 200 ml 4006381333931")
+    _complete_product(
+        db,
+        "Succo Marca Test fragola 200 ml x 1 confezione",
+        unita_vendita="confezione",
+    )
+    unit_row = _row(
+        db,
+        supplier,
+        "Succo Marca Test fragola 200 ml x 1 confezione",
+        unit="PZ",
+    )
+    _complete_product(db, "Bevanda Marca Test fragola 200 ml x 1")
+    discriminant_row = _row(
+        db,
+        supplier,
+        "Bevanda Marca Test fragola 200 ml x 1 speciale",
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    for row in (ean_row, unit_row, discriminant_row):
+        db.refresh(row)
+        assert row.product_id is None
+        assert _evidence(_match(db, row))["band"] != "auto_high"
+    assert "unita_vendita_incompatibile" in _evidence(_match(db, unit_row))[
+        "hard_conflicts"
+    ]
+    assert "discriminanti" in _evidence(_match(db, discriminant_row))[
+        "missing_attributes"
+    ]
+
+
+def test_not_same_and_stale_suggested_alias_and_applied_review_item(db):
+    supplier = _supplier(db)
+    first = _complete_product(db)
+    second = _complete_product(db, "Succo Marca Test fragola 200 ml x 1 bis")
+    db.add(
+        ProductRelationship(
+            source_product_id=first.id,
+            target_product_id=second.id,
+            relation_type="not_same",
+            status="confirmed",
+            method="human",
+        )
+    )
+    row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    rebuild_product_candidates(db)
+    evidence = _evidence(_match(db, row))
+    assert evidence["band"] == "conflict"
+    assert "relazione_not_same" in evidence["hard_conflicts"]
+
+    # Alias matcher suggerito: se il candidato diventa variante/conflitto,
+    # l'alias non resta attivo come proposta.
+    db.delete(db.scalar(select(ProductRelationship)))
+    second.nome_canonico = "Prodotto completamente diverso"
+    second.nome_normalizzato = normalize_text(second.nome_canonico)
+    db.commit()
+    rebuild_product_candidates(db)
+    matcher_alias = db.scalar(
+        select(ProductAlias).where(ProductAlias.method == "matcher")
+    )
+    assert matcher_alias is not None
+    assert matcher_alias.status == "suggested"
+    first.gusto = "albicocca"
+    first.nome_canonico = "Succo Marca Test albicocca 200 ml x 1"
+    first.nome_normalizzato = normalize_text(first.nome_canonico)
+    db.commit()
+    rebuild_product_candidates(db)
+    db.refresh(matcher_alias)
+    assert matcher_alias.status == "superseded"
+    assert _evidence(_match(db, row))["band"] in {"conflict", "variant_candidate"}
+
+    # Caso applicato in on: non è aperto; in shadow si riapre.
+    first.gusto = "fragola"
+    first.nome_canonico = "Succo Marca Test fragola 200 ml x 1"
+    first.nome_normalizzato = normalize_text(first.nome_canonico)
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    item = db.scalar(
+        select(ProductReviewItem).where(
+            ProductReviewItem.candidate_product_id == first.id
+        )
+    )
+    assert item.status == "applied"
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    import_legacy_product_identity(db)
+    rebuild_product_candidates(db)
+    db.refresh(item)
+    assert item.status == "open"
+
+
+def test_candidate_cap_is_declared_and_blocks_auto_high(db):
+    supplier = _supplier(db)
+    for _index in range(60):
+        _complete_product(db)
+    row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
+    set_product_identity_mode(db, "on")
+    db.commit()
+    report = rebuild_product_candidates(db)
+    evidence = _evidence(_match(db, row))
+    assert report["candidates_truncated_clusters"] >= 1
+    assert evidence["candidates_truncated"] is True
+    assert evidence["band"] != "auto_high"
+    assert row.product_id is None
+
+
+def test_simulated_large_archive_performance_is_bounded(db):
+    supplier = _supplier(db)
+    product_count = 2000
+    cluster_count = 200
+    db.execute(
+        insert(Product),
+        [
+            {
+                "id": index + 1,
+                "uuid": f"00000000-0000-4000-8000-{index + 1:012d}",
+                "nome_canonico": f"Prodotto inventato {index} fragola 200 ml",
+                "nome_normalizzato": normalize_text(
+                    f"Prodotto inventato {index} fragola 200 ml"
+                ),
+                "marca": "Marca Test",
+                "gusto": "fragola",
+                "contenuto_quantita": Decimal("200"),
+                "contenuto_unita": "ml",
+                "status": "active",
+                "identity_state": "confirmed",
+                "source": "manual",
+                "version": 1,
+            }
+            for index in range(product_count)
+        ],
+    )
+    db.execute(
+        insert(Invoice),
+        [
+            {
+                "id": index + 1,
+                "supplier_id": supplier.id,
+                "numero": f"PERF-{index}",
+                "data": date(2026, 1, 10),
+                "imponibile": Decimal("10"),
+                "iva": Decimal("0"),
+                "totale": Decimal("10"),
+            }
+            for index in range(cluster_count)
+        ],
+    )
+    db.execute(
+        insert(InvoiceRow),
+        [
+            {
+                "id": index + 1,
+                "invoice_id": index + 1,
+                "descrizione_originale": f"Prodotto inventato {index} fragola 200 ml",
+                "descrizione_normalizzata": normalize_text(
+                    f"Prodotto inventato {index} fragola 200 ml"
+                ),
+                "quantita": Decimal("1"),
+                "unita_originale": "PZ",
+                "unita_normalizzata": "pz",
+                "prezzo_unitario": Decimal("10"),
+                "totale_riga": Decimal("10"),
+                "confidence": Decimal("1"),
+            }
+            for index in range(cluster_count)
+        ],
+    )
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+
+    started = time.perf_counter()
+    report = rebuild_product_candidates(db)
+    full_elapsed = time.perf_counter() - started
+    assert report["clusters"] == cluster_count
+    # Soglia larga anti-regressione quadratica, non benchmark fragile.
+    assert full_elapsed < 10
+
+    new_row = _row(
+        db,
+        supplier,
+        "Prodotto inventato 0 fragola 200 ml",
+        total="7.00",
+        invoice_date=date(2026, 2, 1),
+    )
+    db.commit()
+    started = time.perf_counter()
+    incremental = rebuild_product_candidates(db, invoice_ids=[new_row.invoice_id])
+    incremental_elapsed = time.perf_counter() - started
+    assert incremental["rows_evaluated"] == 2
+    assert incremental_elapsed < 2

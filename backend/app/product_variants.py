@@ -45,6 +45,11 @@ FLAVOR_PHRASES: dict[str, tuple[str, ...]] = {
     "frutti di bosco": ("frutti di bosco", "frutti bosco", "frutta di bosco", "frut bosco", "fr bosco", "f bosco", "bosco"),
 }
 
+_FLAVOR_BY_WORD: dict[str, str] = {}
+for _label, _forms in FLAVORS.items():
+    for _form in _forms:
+        _FLAVOR_BY_WORD.setdefault(_form, _label)
+
 _NUMBER = r"\d+(?:[ ,.]\d{1,3})?"
 _AFTER = re.compile(rf"(?<![a-z0-9])(?:\d+\s*x\s*)?(?P<n>{_NUMBER})\s*(?P<u>kg|gr|g|ml|cl|lt|l)(?:(?![a-z])|(?=x\d))")
 _BEFORE = re.compile(rf"(?<![a-z])(?P<u>kg|gr|g|ml|cl|lt|l)\s*(?P<n>{_NUMBER})(?![0-9a-z])")
@@ -105,11 +110,10 @@ def flavors(name: str) -> list[str]:
         if positions:
             found.append((min(positions), label))
     words = text.split()
-    for index, word in enumerate(words):
-        for label, forms in FLAVORS.items():
-            if word in forms:
-                found.append((padded.find(f" {word} "), label))
-                break
+    for word in words:
+        label = _FLAVOR_BY_WORD.get(word)
+        if label is not None:
+            found.append((padded.find(f" {word} "), label))
     ordered: list[str] = []
     for _, label in sorted(found, key=lambda item: item[0]):
         if label not in ordered:

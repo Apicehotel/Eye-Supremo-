@@ -64,10 +64,10 @@ async def lifespan(_app: FastAPI):
         from .product_identity_import import import_legacy_product_identity
         import_legacy_product_identity(db)
         # PR 2: in shadow genera solo candidati spiegabili; con off non
-        # scrive nulla. La rigenerazione completa è saltata se input e
-        # versione algoritmo non sono cambiati.
-        from .product_matching import rebuild_product_candidates_if_stale
-        rebuild_product_candidates_if_stale(db)
+        # scrive nulla. Il rebuild completo gira in background per non
+        # bloccare l'avvio su archivi grandi ed è saltato se invariato.
+        from .product_matching import schedule_rebuild_product_candidates_if_stale
+        schedule_rebuild_product_candidates_if_stale()
     except Exception:  # noqa: BLE001
         db.rollback()
         import logging
