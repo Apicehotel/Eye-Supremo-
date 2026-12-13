@@ -37,8 +37,27 @@ async def lifespan(_app: FastAPI):
         from .product_recognition import set_user_groups
         import json as _json
         row = db.get(AppSetting, "product_groups")
-        if row:
-            set_user_groups(_json.loads(row.value))
+        if not row or not row.value or not str(row.value).strip():
+            set_user_groups([])
+        else:
+            try:
+                parsed_groups = _json.loads(row.value)
+            except (TypeError, ValueError):
+                parsed_groups = None
+            if isinstance(parsed_groups, list) and all(
+                isinstance(group, (list, tuple))
+                and all(isinstance(name, str) for name in group)
+                for group in parsed_groups
+            ):
+                set_user_groups([list(group) for group in parsed_groups])
+            else:
+                # Gruppi malformati/null: non bloccare import legacy,
+                # configurazioni/monitoraggio e rollback identità.
+                set_user_groups([])
+                import logging
+                logging.getLogger(__name__).warning(
+                    "product_groups legacy malformato: sezione gruppi saltata all'avvio"
+                )
         # Fondazioni Fase 1: import legacy idempotente, flag default off e
         # nessun cambio visibile a ricerca/report finché non viene attivato.
         from .product_identity_import import import_legacy_product_identity

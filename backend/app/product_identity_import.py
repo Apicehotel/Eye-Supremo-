@@ -12,8 +12,12 @@ Semantica del feature flag:
   logica (provenienza registrata nel match) vengono azzerati, senza toccare
   collegamenti preesistenti o decisioni umane/matcher.
 
-Un setting legacy presente ma malformato non viene interpretato come vuoto:
-la sezione corrispondente viene saltata senza rimozioni o cancellazioni.
+Un setting legacy presente ma malformato (incluso JSON ``null``) non viene
+interpretato come vuoto: la sezione corrispondente viene saltata senza
+rimozioni o cancellazioni. I gruppi legacy sono decisioni umane globali:
+un alias globale ``legacy_group`` può quindi affiancare, senza mutarlo, un
+alias specifico di fornitore; alias rifiutati o fuori validità bloccano
+però l'intero gruppo, senza collegamenti parziali.
 """
 from __future__ import annotations
 
@@ -63,15 +67,19 @@ def _load_setting(
     if setting is None or setting.value is None or not str(setting.value).strip():
         return default, True
     try:
-        return json.loads(setting.value), True
+        parsed = json.loads(setting.value)
     except (TypeError, ValueError):
         errors.append(f"{key}_json_non_leggibile")
         return default, False
+    if parsed is None:
+        # "null" è JSON valido ma non è un formato valido per questi setting:
+        # non deve essere confuso con assenza/vuoto e causare rimozioni.
+        errors.append(f"{key}_formato_non_valido")
+        return default, False
+    return parsed, True
 
 
 def _canonical_groups(raw: Any, errors: list[str]) -> tuple[list[list[str]], bool]:
-    if raw is None:
-        return [], True
     if not isinstance(raw, list):
         errors.append("product_groups_formato_non_valido")
         return [], False
@@ -170,10 +178,15 @@ def _product_candidates_by_name(
     allow_supplier_scope: bool = False,
 ) -> dict[str, set[int]]:
     candidates: dict[str, set[int]] = defaultdict(set)
+    rejected_global = {
+        (alias.product_id, alias.normalized)
+        for alias in aliases
+        if alias.scope == "global" and alias.status == "rejected" and alias.normalized
+    }
     for product in products:
         ensure_product_identity_fields(product)
         for name in {product.nome_normalizzato, normalize_text(product.nome_canonico or "")}:
-            if name:
+            if name and (product.id, name) not in rejected_global:
                 candidates[name].add(product.id)
     for alias in aliases:
         if alias.normalized and _alias_resolves(
@@ -191,6 +204,43 @@ def _aliases_by_normalized(
         ensure_alias_identity_fields(alias)
         by_name[alias.normalized].append(alias)
     return by_name
+
+
+def _group_blockers(
+    names: list[str], aliases_by_name: dict[str, list[ProductAlias]]
+) -> list[dict[str, Any]]:
+    """Memoria negativa/scadenza: blocca l'intero gruppo, niente parziali."""
+    blockers: list[dict[str, Any]] = []
+    for name in names:
+        for alias in aliases_by_name.get(name, []):
+            ensure_alias_identity_fields(alias)
+            if alias.status == "rejected":
+                reason = "alias_rifiutato"
+            elif not _alias_valid_on(alias) and alias.status != "superseded" and (
+                alias.method == "legacy_group" or alias.scope == "global"
+            ):
+                reason = "alias_fuori_validita"
+            else:
+                continue
+            blockers.append(
+                {
+                    "names": names,
+                    "name": name,
+                    "reason": reason,
+                    "alias_id": alias.id,
+                    "product_id": alias.product_id,
+                }
+            )
+    return blockers
+
+
+def _protected_existing_match(match: InvoiceRowMatch | None) -> bool:
+    """Decisioni umane/matcher che l'import legacy non deve scavalcare."""
+    return bool(
+        match
+        and match.method not in {"legacy_group", "legacy_alias", "legacy_unknown"}
+        and match.status in {"confirmed", "auto_high", "rejected"}
+    )
 
 
 def _evidence(match: InvoiceRowMatch | None) -> dict[str, Any]:
@@ -223,11 +273,7 @@ def _upsert_match(
     if match is None:
         match = InvoiceRowMatch(invoice_row_id=row.id)
         db.add(match)
-    elif match.method not in {"legacy_group", "legacy_alias", "legacy_unknown"} and match.status in {
-        "confirmed",
-        "auto_high",
-        "rejected",
-    }:
+    elif _protected_existing_match(match):
         # Una decisione umana/matcher futura prevale sul backfill legacy.
         return match
 
@@ -325,6 +371,11 @@ def _import_groups(
     grouped_names = {name for group in groups for name in group}
 
     for names in groups:
+        blockers = _group_blockers(names, aliases_by_name)
+        if blockers:
+            stats["conflicts"] += len(blockers)
+            unresolved["product_groups"].extend(blockers)
+            continue
         candidate_ids = set().union(*(candidates_by_name.get(name, set()) for name in names))
         active_ids: set[int] = set()
         for candidate_id in candidate_ids:
@@ -464,7 +515,11 @@ def _import_groups(
                 score=Decimal("1"),
                 algorithm_version=ALGORITHM_VERSION,
                 evidence_json=json.dumps(
-                    {"source": "settings.product_groups", "group": names},
+                    {
+                        "source": "settings.product_groups",
+                        "group": names,
+                        "legacy_group_scope": "global_human_decision",
+                    },
                     ensure_ascii=False,
                     sort_keys=True,
                 ),
@@ -524,6 +579,29 @@ def _import_groups(
                 and _evidence(existing_match).get("filled_product_id")
                 and row.product_id == product.id
             )
+            if _protected_existing_match(existing_match):
+                if existing_match.status == "rejected" or existing_match.product_id != product.id:
+                    stats["conflicts"] += 1
+                    unresolved["product_groups"].append(
+                        {
+                            "names": names,
+                            "name": row.descrizione_normalizzata,
+                            "row_id": row.id,
+                            "reason": "decisione_esistente_incompatibile",
+                            "existing_status": existing_match.status,
+                            "existing_product_id": existing_match.product_id,
+                            "proposed_product_id": product.id,
+                        }
+                    )
+                    continue
+                # Decisione già verso questo prodotto: allinea solo la riga
+                # vuota in modalità on, senza riscrivere il match/rollback.
+                if row.product_id is None and mode == "on":
+                    row.product_id = product.id
+                    stats["rows_product_id_filled"] += 1
+                if row.product_id == product.id:
+                    stats["rows_matched"] += 1
+                continue
             if row.product_id is None:
                 filled = mode == "on"
                 if filled:
@@ -730,8 +808,6 @@ def _import_configs(
     errors: list[str],
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {"total": 0, "resolved": 0, "unresolved": 0}
-    if raw is None:
-        raw = {}
     if not isinstance(raw, dict):
         errors.append("product_configs_formato_non_valido")
         return {**stats, "skipped": True}
@@ -803,8 +879,6 @@ def _import_tracking(
     errors: list[str],
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {"total": 0, "resolved": 0, "unresolved": 0}
-    if raw is None:
-        raw = {}
     if not isinstance(raw, dict):
         errors.append("product_tracking_formato_non_valido")
         return {**stats, "skipped": True}

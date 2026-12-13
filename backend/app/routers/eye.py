@@ -28,7 +28,7 @@ from ..models import (
     ReviewTag, Room, Supplier, CentralInvoiceCache, CentralReviewCache, RoleExclusion, UserProfile,
 )
 from ..normalization import normalize_text
-from ..product_identity import get_product_identity_mode
+from ..product_identity import get_product_identity_mode, visible_products_clause
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
                                 normalized_source, parse_review_document, review_identity, split_review_blocks)
 from ..sync_service import push_to_supabase, sync_configuration
@@ -503,11 +503,23 @@ def data_health(role: str = Depends(current_role), db: Session = Depends(get_db)
     invoice_meta = db.scalars(select(InvoiceMeta)).all()
     invoice_sync_counts = {status: sum(1 for item in invoice_meta if item.sync_status == status)
                            for status in {"local", "inviato", "sincronizzato", "conflitto"}}
+    visible_products = visible_products_clause(db)
+    products_stmt = select(func.count()).select_from(Product)
+    if visible_products is not None:
+        products_stmt = products_stmt.where(visible_products)
+    hidden_legacy_products = 0
+    if visible_products is not None:
+        hidden_legacy_products = db.scalar(
+            select(func.count()).select_from(Product).where(Product.source == "legacy_group")
+        ) or 0
     local = {
         "invoices": db.scalar(select(func.count()).select_from(Invoice)) or 0,
         "invoice_rows": db.scalar(select(func.count()).select_from(InvoiceRow)) or 0,
         "suppliers": db.scalar(select(func.count()).select_from(Supplier)) or 0,
-        "products": db.scalar(select(func.count()).select_from(Product)) or 0,
+        # Totale visibile coerente con off/shadow; i provvisori legacy
+        # nascosti sono dichiarati a parte e non gonfiano il totale.
+        "products": db.scalar(products_stmt) or 0,
+        "products_legacy_hidden": hidden_legacy_products,
         "reviews_raw": review_stats["raw"],
         "reviews_valid": review_stats["valid"],
     }
@@ -815,9 +827,17 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
         pass
     db = SessionLocal()
     try:
-        product = db.scalar(select(Product).where(Product.nome_canonico.ilike(canonical_name)))
-        if product and product.source == "legacy_group" and get_product_identity_mode(db) != "on":
-            product = None
+        candidates = db.scalars(
+            select(Product)
+            .where(Product.nome_canonico.ilike(canonical_name))
+            .order_by(Product.id)
+        ).all()
+        visible_candidates = [
+            candidate
+            for candidate in candidates
+            if candidate.source != "legacy_group" or get_product_identity_mode(db) == "on"
+        ]
+        product = visible_candidates[0] if visible_candidates else None
         if not product:
             raise HTTPException(404, "Prodotto non trovato nella cache locale")
         history = db.execute(select(InvoiceRow, Invoice, Supplier).select_from(InvoiceRow).join(Invoice, InvoiceRow.invoice_id == Invoice.id).join(Supplier, Invoice.supplier_id == Supplier.id).where(InvoiceRow.product_id == product.id).order_by(Invoice.data)).all()

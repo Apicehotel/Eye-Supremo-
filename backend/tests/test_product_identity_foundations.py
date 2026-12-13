@@ -496,15 +496,22 @@ def test_group_import_preserves_human_and_supplier_aliases(db):
         "human",
         human_version,
     )
-    # Per il nome fornitore nasce un alias globale legacy separato; per quello
-    # umano globale non nasce un duplicato.
-    legacy_names = {
-        alias.normalized
-        for alias in db.scalars(
-            select(ProductAlias).where(ProductAlias.method == "legacy_group")
-        ).all()
+    # I gruppi legacy sono decisioni umane globali: per il nome fornitore
+    # nasce un alias globale legacy separato (originale preservato e ambito
+    # dichiarato nelle evidenze); per quello umano globale nessun duplicato.
+    legacy_aliases = db.scalars(
+        select(ProductAlias).where(ProductAlias.method == "legacy_group")
+    ).all()
+    assert {alias.normalized for alias in legacy_aliases} == {
+        "prodotto alias test",
+        "nome fornitore test",
     }
-    assert legacy_names == {"prodotto alias test", "nome fornitore test"}
+    supplier_legacy = next(
+        alias for alias in legacy_aliases if alias.normalized == "nome fornitore test"
+    )
+    assert json.loads(supplier_legacy.evidence_json)["legacy_group_scope"] == (
+        "global_human_decision"
+    )
 
     db.get(AppSetting, "product_groups").value = "[]"
     db.commit()
@@ -884,3 +891,321 @@ def test_rollback_preserves_preexisting_product_id(db):
     import_legacy_product_identity(db)
     db.refresh(row)
     assert row.product_id == product.id
+
+
+def test_null_legacy_json_never_deletes_imported_identity(db):
+    _, _, row = _supplier_invoice_row(db, "Succo null test")
+    db.add_all(
+        [
+            AppSetting(
+                key="product_groups",
+                value=json.dumps([["succo null test", "succo null alias"]]),
+            ),
+            AppSetting(
+                key="product_configs",
+                value=json.dumps({"Succo null test": {"configured_name": "Succo test"}}),
+            ),
+            AppSetting(key="product_tracking", value=json.dumps({"Succo null test": True})),
+        ]
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    import_legacy_product_identity(db)
+    db.refresh(row)
+    product_id = row.product_id
+    assert product_id is not None
+
+    for key in ("product_groups", "product_configs", "product_tracking"):
+        db.get(AppSetting, key).value = "null"
+    db.commit()
+    report = import_legacy_product_identity(db)
+    db.refresh(row)
+
+    assert report["groups"]["skipped"] is True
+    assert report["configs"]["skipped"] is True
+    assert report["tracking"]["skipped"] is True
+    assert {
+        "product_groups_formato_non_valido",
+        "product_configs_formato_non_valido",
+        "product_tracking_formato_non_valido",
+    } <= set(report["errors"])
+    assert row.product_id == product_id
+    assert db.get(ProductConfig, product_id) is not None
+    assert db.get(ProductTracking, product_id) is not None
+    assert {
+        alias.status
+        for alias in db.scalars(
+            select(ProductAlias).where(ProductAlias.method == "legacy_group")
+        ).all()
+    } == {"confirmed"}
+
+
+def test_startup_malformed_groups_still_imports_other_sections_and_rolls_back(db):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    _, _, row = _supplier_invoice_row(db, "Succo avvio test")
+    db.add_all(
+        [
+            AppSetting(
+                key="product_groups",
+                value=json.dumps([["succo avvio test", "succo avvio alias"]]),
+            ),
+            AppSetting(
+                key="product_configs",
+                value=json.dumps({"Succo avvio test": {"configured_name": "Prima"}}),
+            ),
+            AppSetting(key="product_tracking", value=json.dumps({"Succo avvio test": True})),
+        ]
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    import_legacy_product_identity(db)
+    db.refresh(row)
+    product_id = row.product_id
+    assert product_id is not None
+
+    # All'avvio i gruppi sono malformati e il flag è tornato off: rollback e
+    # sezioni valide devono comunque essere eseguiti.
+    set_product_identity_mode(db, "off")
+    db.get(AppSetting, "product_groups").value = "{malformato"
+    db.get(AppSetting, "product_configs").value = json.dumps(
+        {"Succo avvio test": {"configured_name": "Dopo avvio"}}
+    )
+    db.get(AppSetting, "product_tracking").value = json.dumps(
+        {"Succo avvio test": False}
+    )
+    db.commit()
+    db.expunge_all()
+
+    with TestClient(app):
+        pass
+
+    row = db.get(InvoiceRow, row.id)
+    config = db.get(ProductConfig, product_id)
+    tracking = db.get(ProductTracking, product_id)
+    report = json.loads(db.get(AppSetting, "product_identity_import_report").value)
+    assert row.product_id is None
+    assert config.display_name == "Dopo avvio"
+    assert tracking.enabled is False
+    assert report["groups"]["skipped"] is True
+    assert report["rolled_back_product_ids"] == 1
+    assert "product_groups_json_non_leggibile" in report["errors"]
+
+
+def test_group_import_does_not_fill_against_existing_decisions(db):
+    group_product = Product(
+        nome_canonico="Prodotto gruppo decisione test",
+        nome_normalizzato="prodotto gruppo decisione test",
+        source="legacy_product",
+    )
+    other_product = Product(
+        nome_canonico="Prodotto decisione test",
+        nome_normalizzato="prodotto decisione test",
+        source="legacy_product",
+    )
+    db.add_all([group_product, other_product])
+    db.flush()
+    cases = [
+        ("rejected", "human", None),
+        ("confirmed", "human", other_product.id),
+        ("auto_high", "matcher", other_product.id),
+        ("confirmed", "human", group_product.id),
+    ]
+    rows = []
+    matches = []
+    for status, method, product_id in cases:
+        _, _, row = _supplier_invoice_row(db, "Nome gruppo decisione test")
+        match = InvoiceRowMatch(
+            invoice_row_id=row.id,
+            product_id=product_id,
+            status=status,
+            method=method,
+            evidence_json=json.dumps({"source": "decisione-test"}),
+            decided_by="domenico-test",
+        )
+        db.add(match)
+        rows.append(row)
+        matches.append(match)
+    db.add(
+        AppSetting(
+            key="product_groups",
+            value=json.dumps(
+                [["prodotto gruppo decisione test", "nome gruppo decisione test"]]
+            ),
+        )
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    versions = [match.version for match in matches]
+
+    report = import_legacy_product_identity(db)
+
+    for row, match, (status, method, product_id), version in zip(
+        rows, matches, cases, versions
+    ):
+        db.refresh(row)
+        db.refresh(match)
+        assert (match.status, match.method, match.product_id, match.version) == (
+            status,
+            method,
+            product_id,
+            version,
+        )
+        if status == "confirmed" and product_id == group_product.id:
+            assert row.product_id == group_product.id
+        else:
+            assert row.product_id is None
+    assert report["groups"]["conflicts"] == 3
+    assert {
+        item["reason"] for item in report["unresolved"]["product_groups"]
+    } == {"decisione_esistente_incompatibile"}
+
+
+def test_rejected_global_alias_on_canonical_name_blocks_whole_group(db):
+    product = Product(
+        nome_canonico="Prodotto rifiutato gruppo test",
+        nome_normalizzato="prodotto rifiutato gruppo test",
+        source="legacy_product",
+    )
+    db.add(product)
+    db.flush()
+    db.add(
+        ProductAlias(
+            product_id=product.id,
+            descrizione="prodotto rifiutato gruppo test",
+            normalized="prodotto rifiutato gruppo test",
+            scope="global",
+            status="rejected",
+            confirmed=False,
+            method="human",
+            decided_by="domenico-test",
+        )
+    )
+    _, _, row = _supplier_invoice_row(db, "Altro nome gruppo rifiutato test")
+    db.add(
+        AppSetting(
+            key="product_groups",
+            value=json.dumps(
+                [[
+                    "prodotto rifiutato gruppo test",
+                    "altro nome gruppo rifiutato test",
+                ]]
+            ),
+        )
+    )
+    db.add(
+        AppSetting(
+            key="product_configs",
+            value=json.dumps(
+                {"Prodotto rifiutato gruppo test": {"configured_name": "X"}}
+            ),
+        )
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+
+    report = import_legacy_product_identity(db)
+    db.refresh(row)
+
+    assert row.product_id is None
+    assert report["configs"]["resolved"] == 0
+    assert report["groups"]["aliases_created"] == 0
+    assert report["groups"]["rows_matched"] == 0
+    assert db.scalar(
+        select(func.count()).select_from(ProductAlias).where(
+            ProductAlias.method == "legacy_group"
+        )
+    ) == 0
+    assert report["unresolved"]["product_groups"][0]["reason"] == "alias_rifiutato"
+
+
+def test_expired_legacy_group_alias_blocks_group_without_reactivation(db):
+    product = Product(
+        nome_canonico="Prodotto scaduto gruppo test",
+        nome_normalizzato="prodotto scaduto gruppo test",
+        source="legacy_product",
+    )
+    db.add(product)
+    db.flush()
+    expired = ProductAlias(
+        product_id=product.id,
+        descrizione="nome scaduto gruppo test",
+        normalized="nome scaduto gruppo test",
+        scope="global",
+        status="confirmed",
+        confirmed=True,
+        method="legacy_group",
+        valid_to=date(2025, 12, 31),
+        decided_by="migration",
+    )
+    db.add(expired)
+    _, _, expired_row = _supplier_invoice_row(db, "Nome scaduto gruppo test")
+    _, _, other_row = _supplier_invoice_row(db, "Altro nome scaduto gruppo test")
+    db.add(
+        AppSetting(
+            key="product_groups",
+            value=json.dumps(
+                [[
+                    "prodotto scaduto gruppo test",
+                    "nome scaduto gruppo test",
+                    "altro nome scaduto gruppo test",
+                ]]
+            ),
+        )
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    version = expired.version
+
+    report = import_legacy_product_identity(db)
+
+    db.refresh(expired)
+    db.refresh(expired_row)
+    db.refresh(other_row)
+    assert expired.status == "confirmed"
+    assert expired.valid_to == date(2025, 12, 31)
+    assert expired.version == version
+    assert expired_row.product_id is None
+    assert other_row.product_id is None
+    assert report["groups"]["aliases_created"] == 0
+    assert report["groups"]["rows_matched"] == 0
+    assert {
+        item["reason"] for item in report["unresolved"]["product_groups"]
+    } == {"alias_fuori_validita"}
+
+
+def test_data_health_and_central_detail_prefer_visible_product(db, client):
+    hidden = Product(
+        nome_canonico="Prodotto duplicato visibilita test",
+        nome_normalizzato="prodotto duplicato visibilita test",
+        source="legacy_group",
+        identity_state="legacy",
+    )
+    visible = Product(
+        nome_canonico="Prodotto duplicato visibilita test",
+        nome_normalizzato="prodotto duplicato visibilita test",
+        source="legacy_product",
+    )
+    db.add_all([hidden, visible])
+    db.commit()
+
+    health = client.get("/api/eye/data-health")
+    assert health.status_code == 200
+    local = health.json()["local_records"]
+    assert local["products"] == 1
+    assert local["products_legacy_hidden"] == 1
+    assert local["total"] == (
+        local["invoices"]
+        + local["invoice_rows"]
+        + local["suppliers"]
+        + local["products"]
+        + local["reviews_raw"]
+    )
+
+    detail = client.get(
+        "/api/eye/central/products/Prodotto duplicato visibilita test"
+    )
+    assert detail.status_code == 200
+    assert detail.json()["product"]["nome_canonico"] == visible.nome_canonico
