@@ -7,6 +7,8 @@ Non scrivere segreti o dati personali.
 _(nessuno)_ — formato: `[agente] ramo — area/file toccati — da quando`_
 
 ## Fatto di recente
+- [Randagio] `feat/data-quality-diagnostics` (PR #148): correzioni review Fase 0 — CSV Excel-IT sicuro da formule, KPI fatture distinte da verificare, quadrature/duplicati/confidence di confine, refresh frontend senza risposte tardive o perdita dell'ultimo report, limiti SQL/memoria per esempi e fornitori; nessuna release/merge. Aperto: decisione merge, poi Fase 1 identità prodotti.
+- [Randagio] `feat/data-quality-diagnostics`: Fase 0 diagnostica qualità dati locale in sola lettura nella pagina Salute dati, con export JSON/CSV e test backend/frontend; PR verso `main` da revisionare, nessuna release. Aperto: Fase 1 identità prodotti.
 - [Claude] `fix/ordini-lenti` (release 2.0.53): Ordini non restano più in caricamento (query mirate per fornitore, tempo massimo sul centrale, avviso se mancano righe).
 - [Claude] `feat/ordini-automatici` (release 2.0.52): Ordini senza caricamenti (fatture locali + cache + righe dal centrale, nome fornitore senza forma societaria) e selettore fornitore con ricerca.
 - [Claude] `feat/fattura-evidenzia-righe` (release 2.0.51): nel pannello fattura aperto dallo storico la riga cercata è evidenziata (descrizione reale del punto) e c'è la ricerca tra le righe.
