@@ -1,6 +1,7 @@
+import uuid
 from datetime import date as date_type, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
@@ -27,23 +28,74 @@ class Category(Base):
 class Product(Base):
     __tablename__ = "products"
     id: Mapped[int] = mapped_column(primary_key=True)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     nome_canonico: Mapped[str] = mapped_column(String(240), index=True)
+    nome_normalizzato: Mapped[str | None] = mapped_column(String(300), index=True)
     categoria: Mapped[str | None] = mapped_column(String(100), index=True)
     sottocategoria: Mapped[str | None] = mapped_column(String(100))
     marca: Mapped[str | None] = mapped_column(String(100), index=True)
+    gusto: Mapped[str | None] = mapped_column(String(120), index=True)
+    contenuto_quantita: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
+    contenuto_unita: Mapped[str | None] = mapped_column(String(20), index=True)
+    pezzi_confezione: Mapped[int | None] = mapped_column(Integer)
+    unita_vendita: Mapped[str | None] = mapped_column(String(30))
     codice: Mapped[str | None] = mapped_column(String(80), index=True)
     unita_base: Mapped[str | None] = mapped_column(String(20))
+    status: Mapped[str] = mapped_column(String(20), default="active", index=True)
+    merged_into_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
+    identity_state: Mapped[str] = mapped_column(String(20), default="provisional", index=True)
+    source: Mapped[str | None] = mapped_column(String(40), index=True)
     note: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    __table_args__ = (
+        Index("ix_products_status_normalized", "status", "nome_normalizzato"),
+        Index("ix_products_identity_attrs", "marca", "gusto", "contenuto_unita", "contenuto_quantita"),
+    )
 
 
 class ProductAlias(Base):
     __tablename__ = "product_aliases"
     id: Mapped[int] = mapped_column(primary_key=True)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), index=True)
     descrizione: Mapped[str] = mapped_column(String(300), index=True)
     normalized: Mapped[str] = mapped_column(String(300), index=True)
+    supplier_code: Mapped[str | None] = mapped_column(String(500))
+    supplier_code_normalized: Mapped[str | None] = mapped_column(String(500), index=True)
+    scope: Mapped[str] = mapped_column(String(20), default="global", index=True)
+    status: Mapped[str] = mapped_column(String(20), default="suggested", index=True)
+    # Compatibilità Fase 0/versioni precedenti: sincronizzato con status.
     confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
-    __table_args__ = (UniqueConstraint("product_id", "normalized"),)
+    method: Mapped[str | None] = mapped_column(String(60), index=True)
+    score: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
+    algorithm_version: Mapped[str | None] = mapped_column(String(40))
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[str | None] = mapped_column(String(80))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
+    valid_from: Mapped[date_type | None] = mapped_column(Date)
+    valid_to: Mapped[date_type | None] = mapped_column(Date)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    __table_args__ = (
+        # Stessa descrizione ammessa per fornitori diversi e globale+supplier;
+        # duplicato reale solo a parità di ambito, fornitore e codice.
+        Index(
+            "uq_product_aliases_identity_scope",
+            "product_id",
+            "normalized",
+            "scope",
+            text("coalesce(supplier_id, -1)"),
+            text("coalesce(supplier_code_normalized, '')"),
+            unique=True,
+        ),
+        Index("ix_product_aliases_supplier_code_status", "supplier_id", "supplier_code_normalized", "status"),
+        Index("ix_product_aliases_normalized_status", "normalized", "status"),
+        Index("ix_product_aliases_product_status", "product_id", "status"),
+    )
 
 
 class Invoice(Base):
@@ -74,6 +126,8 @@ class InvoiceRow(Base):
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
     descrizione_originale: Mapped[str] = mapped_column(Text)
     descrizione_normalizzata: Mapped[str] = mapped_column(String(300), index=True)
+    codice_articolo_fornitore: Mapped[str | None] = mapped_column(String(500))
+    codice_articolo_normalizzato: Mapped[str | None] = mapped_column(String(500), index=True)
     quantita: Mapped[Decimal] = mapped_column(Numeric(14, 4), default=1)
     unita_originale: Mapped[str | None] = mapped_column(String(30))
     unita_normalizzata: Mapped[str | None] = mapped_column(String(20), index=True)
@@ -85,6 +139,119 @@ class InvoiceRow(Base):
     invoice: Mapped[Invoice] = relationship(back_populates="rows")
     product: Mapped[Product | None] = relationship()
     policy: Mapped["InvoiceRowPolicy | None"] = relationship(back_populates="row", uselist=False, cascade="all, delete-orphan")
+
+
+class InvoiceRowMatch(Base):
+    __tablename__ = "invoice_row_matches"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invoice_row_id: Mapped[int] = mapped_column(
+        ForeignKey("invoice_rows.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
+    alias_id: Mapped[int | None] = mapped_column(ForeignKey("product_aliases.id"), index=True)
+    status: Mapped[str] = mapped_column(String(30), default="unmatched", index=True)
+    method: Mapped[str] = mapped_column(String(60), default="legacy_unknown", index=True)
+    score: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
+    algorithm_version: Mapped[str | None] = mapped_column(String(40))
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[str | None] = mapped_column(String(80))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class ProductMatchDecision(Base):
+    __tablename__ = "product_match_decisions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
+    action: Mapped[str] = mapped_column(String(40), index=True)
+    actor: Mapped[str] = mapped_column(String(80), default="system")
+    reason: Mapped[str | None] = mapped_column(Text)
+    source_key: Mapped[str | None] = mapped_column(String(300), index=True)
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
+    related_product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
+    alias_id: Mapped[int | None] = mapped_column(ForeignKey("product_aliases.id"), index=True)
+    before_json: Mapped[str | None] = mapped_column(Text)
+    after_json: Mapped[str | None] = mapped_column(Text)
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    algorithm_version: Mapped[str | None] = mapped_column(String(40))
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True, index=True)
+    undo_of_id: Mapped[int | None] = mapped_column(ForeignKey("product_match_decisions.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+
+class ProductRelationship(Base):
+    __tablename__ = "product_relationships"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
+    source_product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    target_product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    relation_type: Mapped[str] = mapped_column(String(30), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="suggested", index=True)
+    method: Mapped[str | None] = mapped_column(String(60))
+    score: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[str | None] = mapped_column(String(80))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    __table_args__ = (
+        UniqueConstraint("source_product_id", "target_product_id", "relation_type"),
+    )
+
+
+class ProductReviewItem(Base):
+    __tablename__ = "product_review_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    case_type: Mapped[str] = mapped_column(String(40), index=True)
+    source_key: Mapped[str] = mapped_column(String(300), index=True)
+    supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), index=True)
+    candidate_product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
+    related_product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    score: Mapped[Decimal | None] = mapped_column(Numeric(5, 4))
+    confidence_band: Mapped[str] = mapped_column(String(20), default="low", index=True)
+    reasons_json: Mapped[str | None] = mapped_column(Text)
+    impact_spend_eur: Mapped[Decimal] = mapped_column(Numeric(14, 2), default=0)
+    impact_rows: Mapped[int] = mapped_column(Integer, default=0)
+    impact_suppliers: Mapped[int] = mapped_column(Integer, default=0)
+    impact_hotels: Mapped[int] = mapped_column(Integer, default=0)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    priority_score: Mapped[Decimal] = mapped_column(Numeric(14, 4), default=0, index=True)
+    snoozed_until: Mapped[datetime | None] = mapped_column(DateTime)
+    decision_id: Mapped[int | None] = mapped_column(ForeignKey("product_match_decisions.id"), index=True)
+    algorithm_version: Mapped[str] = mapped_column(String(40), default="foundation-v1")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class ProductConfig(Base):
+    __tablename__ = "product_configs"
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), primary_key=True)
+    display_name: Mapped[str | None] = mapped_column(String(300))
+    manufacturer: Mapped[str | None] = mapped_column(String(180))
+    category: Mapped[str | None] = mapped_column(String(100))
+    subcategory: Mapped[str | None] = mapped_column(String(100))
+    pieces_per_pack: Mapped[Decimal | None] = mapped_column(Numeric(14, 4))
+    normalization_unit: Mapped[str | None] = mapped_column(String(30))
+    source_name_legacy: Mapped[str | None] = mapped_column(String(300), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class ProductTracking(Base):
+    __tablename__ = "product_tracking"
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    source_name_legacy: Mapped[str | None] = mapped_column(String(300), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
 
 
 class ImportJob(Base):

@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from .models import AppSetting, CentralInvoiceCache, Invoice, Product, Supplier
+from .product_identity import visible_products_clause
 
 
 def _identity(supplier, number, issued, total):
@@ -69,7 +70,8 @@ def dashboard_snapshot(db: Session) -> dict:
     months = sorted(monthly)
     # Il catalogo disponibile offline è conteggiato dal database, senza un RPC
     # che potrebbe bloccare la dashboard per il timeout di rete.
-    products = db.scalar(select(func.count(Product.id))) or 0
+    visible = visible_products_clause(db)
+    products = db.scalar(select(func.count(Product.id)).where(visible) if visible is not None else select(func.count(Product.id))) or 0
     cached_count = db.get(AppSetting, 'dashboard_product_count')
     if cached_count:
         try: products = max(products, int(cached_count.value))
