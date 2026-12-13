@@ -8,6 +8,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 from .config import settings
 from .models import AuditLog, Invoice, InvoiceRow, Product, Supplier
+from .db_migrations import normalize_supplier_code
 from .normalization import normalize_text, normalized_price_with_content
 from .product_taxonomy import search_terms
 
@@ -32,6 +33,10 @@ def create_invoice(db: Session, payload):
     for row in payload.rows:
         r = row.model_dump()
         r["descrizione_normalizzata"] = r["descrizione_normalizzata"] or normalize_text(r["descrizione_originale"])
+        r["codice_articolo_fornitore"] = (str(r.get("codice_articolo_fornitore") or "").strip()[:120] or None)
+        r["codice_articolo_normalizzato"] = normalize_supplier_code(
+            r.get("codice_articolo_normalizzato") or r["codice_articolo_fornitore"]
+        )
         unit, price = normalized_price_with_content(
             Decimal(r["prezzo_unitario"]),
             Decimal(r["quantita"]),

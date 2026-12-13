@@ -33,11 +33,25 @@ class ProductIn(BaseModel):
 
 class ProductOut(ProductIn, ORMModel):
     id: int
+    uuid: str | None = None
+    nome_normalizzato: str | None = None
+    gusto: str | None = None
+    contenuto_quantita: Decimal | None = None
+    contenuto_unita: str | None = None
+    pezzi_confezione: int | None = None
+    unita_vendita: str | None = None
+    status: str = "active"
+    merged_into_id: int | None = None
+    identity_state: str = "provisional"
+    source: str | None = None
+    version: int = 1
 
 
 class RowIn(BaseModel):
     descrizione_originale: str
     descrizione_normalizzata: str | None = None
+    codice_articolo_fornitore: str | None = None
+    codice_articolo_normalizzato: str | None = None
     product_id: int | None = None
     quantita: Decimal = Decimal("1")
     unita_originale: str | None = None

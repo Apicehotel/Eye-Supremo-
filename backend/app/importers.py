@@ -7,6 +7,7 @@ from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from pypdf import PdfReader
+from .db_migrations import normalize_supplier_code
 from .normalization import normalize_text
 
 
@@ -24,6 +25,29 @@ def tag(node, name):
     return found.text.strip() if found is not None and found.text else None
 
 
+def _supplier_article_code(line) -> str | None:
+    """Codice articolo fornitore da uno o più ``CodiceArticolo`` FatturaPA.
+
+    Preferisce tipi che dichiarano articolo/fornitore/interno ed evita EAN/GTIN
+    quando esiste un'alternativa: il campo deve identificare l'articolo nel
+    catalogo del fornitore, non un codice globale. A parità vale il primo.
+    """
+    candidates: list[tuple[int, int, str]] = []
+    for index, node in enumerate(line.findall(".//{*}CodiceArticolo")):
+        value = tag(node, "CodiceValore")
+        if not value:
+            continue
+        code_type = (tag(node, "CodiceTipo") or "").strip().lower()
+        if any(word in code_type for word in ("fornitore", "articolo", "interno", "supplier", "item")):
+            priority = 0
+        elif any(word in code_type for word in ("ean", "gtin", "upc", "barcode")):
+            priority = 2
+        else:
+            priority = 1
+        candidates.append((priority, index, value[:120]))
+    return min(candidates)[2] if candidates else None
+
+
 def parse_xml(path: Path) -> dict:
     root = ET.parse(path).getroot()
     supplier_node = root.find(".//{*}CedentePrestatore")
@@ -32,8 +56,11 @@ def parse_xml(path: Path) -> dict:
     rows = []
     for line in root.findall(".//{*}DettaglioLinee"):
         desc = tag(line, "Descrizione") or "Riga senza descrizione"
+        supplier_code = _supplier_article_code(line)
         rows.append({
             "descrizione_originale": desc, "descrizione_normalizzata": normalize_text(desc),
+            "codice_articolo_fornitore": supplier_code,
+            "codice_articolo_normalizzato": normalize_supplier_code(supplier_code),
             "quantita": str(decimal(tag(line, "Quantita"), "1")), "unita_originale": tag(line, "UnitaMisura"),
             "prezzo_unitario": str(decimal(tag(line, "PrezzoUnitario"))), "totale_riga": str(decimal(tag(line, "PrezzoTotale"))),
             "aliquota_iva": str(decimal(tag(line, "AliquotaIVA"))), "confidence": 1.0,

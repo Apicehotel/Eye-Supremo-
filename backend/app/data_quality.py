@@ -31,6 +31,7 @@ from .models import (
     Supplier,
 )
 from .normalization import normalize_row_price
+from .product_identity import identity_diagnostics
 
 HEADER_TOLERANCE_EUR = Decimal("0.02")
 ROWS_TOLERANCE_EUR = Decimal("0.05")
@@ -818,6 +819,10 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
             "invoices_to_verify": invoices["attention"]["definition"],
             "stored_normalized_price": "presente solo se positivo; negativo conteggiato separatamente",
             "row_confidence": "bande 0..1, con missing e out_of_range esplicite",
+            "product_identity_foundation": (
+                "strutture Fase 1 locali; con flag off non cambiano ricerca/report, "
+                "i non risolti legacy sono esposti solo come conteggi"
+            ),
         },
         "summary": {
             "invoices": db.scalar(select(func.count()).select_from(Invoice)) or 0,
@@ -830,6 +835,7 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
             "invoices_to_verify": invoices_to_verify,
         },
         "product_identity": identity,
+        "product_identity_foundation": identity_diagnostics(db),
         "descriptions": descriptions,
         "aliases": _aliases(db),
         "normalized_prices": _normalized_prices(db),
@@ -899,6 +905,22 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         item = identity[key]
         for metric in ("rows", "percent_rows", "spend_eur", "absolute_spend_eur", "percent_spend"):
             add("product_identity", metric, key, item[metric], "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
+    foundation = report.get("product_identity_foundation", {})
+    if foundation:
+        add("product_identity_foundation", "mode", "", foundation.get("mode"))
+        add("product_identity_foundation", "products_total", "", foundation.get("products", {}).get("total"))
+        add("product_identity_foundation", "products_without_uuid", "", foundation.get("products", {}).get("without_uuid"))
+        add("product_identity_foundation", "aliases_total", "", foundation.get("aliases", {}).get("total"))
+        add("product_identity_foundation", "aliases_with_supplier_code", "", foundation.get("aliases", {}).get("with_supplier_code"))
+        add("product_identity_foundation", "invoice_rows_with_supplier_code", "", foundation.get("invoice_rows_with_supplier_code"))
+        add("product_identity_foundation", "row_matches_total", "", foundation.get("row_matches", {}).get("total"))
+        add("product_identity_foundation", "decisions", "", foundation.get("decisions"))
+        add("product_identity_foundation", "configs", "", foundation.get("configs"))
+        add("product_identity_foundation", "tracking", "", foundation.get("tracking"))
+        for dimension, value in foundation.get("last_import", {}).get("unresolved_counts", {}).items():
+            add("product_identity_foundation", "unresolved", dimension, value)
+        for error in foundation.get("last_import", {}).get("errors", []):
+            add("product_identity_foundation", "import_error", "", error)
     for key, value in report["descriptions"].items():
         add("descriptions", key, "", value)
     for key, value in report["aliases"].items():

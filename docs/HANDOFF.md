@@ -7,6 +7,7 @@ Non scrivere segreti o dati personali.
 _(nessuno)_ — formato: `[agente] ramo — area/file toccati — da quando`_
 
 ## Fatto di recente
+- [Randagio] `feat/product-identity-foundations`: Fase 1 PR 1 fondazioni identità prodotti — migrazione additiva/idempotente, UUID/attributi/alias/match/decisioni/relazioni/coda/configurazioni, import legacy e dual-write JSON, codice articolo XML, flag `off` predefinito e diagnostica aggregata; PR verso `main` da revisionare, nessuna release/merge/Supabase. Aperto: review PR, poi matcher shadow PR 2.
 - [Randagio] `feat/data-quality-diagnostics` (PR #148): correzioni review Fase 0 — CSV Excel-IT sicuro da formule, KPI fatture distinte da verificare, quadrature/duplicati/confidence di confine, refresh frontend senza risposte tardive o perdita dell'ultimo report, limiti SQL/memoria per esempi e fornitori; nessuna release/merge. Aperto: decisione merge, poi Fase 1 identità prodotti.
 - [Randagio] `feat/data-quality-diagnostics`: Fase 0 diagnostica qualità dati locale in sola lettura nella pagina Salute dati, con export JSON/CSV e test backend/frontend; PR verso `main` da revisionare, nessuna release. Aperto: Fase 1 identità prodotti.
 - [Claude] `fix/ordini-lenti` (release 2.0.53): Ordini non restano più in caricamento (query mirate per fornitore, tempo massimo sul centrale, avviso se mancano righe).

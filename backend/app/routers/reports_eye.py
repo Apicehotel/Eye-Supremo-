@@ -15,6 +15,7 @@ from ..normalization import fill_normalized_price, normalize_text
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product, set_user_groups
 from ..product_variants import annotate_variants, sort_variants, variant_info
 from ..product_taxonomy import is_catalog_product, is_family_match, is_product_search_match, merge_product_catalog, search_terms
+from ..product_identity_import import import_legacy_product_identity
 from ..report_service import historical_product_report, local_variant_matches, report_from_entries
 
 log = logging.getLogger(__name__)
@@ -206,6 +207,11 @@ def _save_groups(db: Session, groups: list[list[str]]) -> list[list[str]]:
         db.add(AppSetting(key="product_groups", value=json.dumps(groups, ensure_ascii=False)))
     db.commit()
     set_user_groups(groups)
+    try:
+        import_legacy_product_identity(db)
+    except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
+        db.rollback()
+        log.exception("Dual-write identità prodotto per product_groups non riuscito")
     return groups
 
 

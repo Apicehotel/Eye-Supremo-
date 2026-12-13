@@ -39,8 +39,14 @@ async def lifespan(_app: FastAPI):
         row = db.get(AppSetting, "product_groups")
         if row:
             set_user_groups(_json.loads(row.value))
+        # Fondazioni Fase 1: import legacy idempotente, flag default off e
+        # nessun cambio visibile a ricerca/report finché non viene attivato.
+        from .product_identity_import import import_legacy_product_identity
+        import_legacy_product_identity(db)
     except Exception:  # noqa: BLE001
-        pass
+        db.rollback()
+        import logging
+        logging.getLogger(__name__).exception("Avvio Eye Supremo: inizializzazione locale non completata")
     finally:
         db.close()
     ensure_fts5(engine)

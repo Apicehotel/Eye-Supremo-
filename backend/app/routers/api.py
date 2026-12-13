@@ -15,6 +15,7 @@ from ..services import answer_with_ollama, audit, create_backup, create_invoice,
 from ..central_service import central_product_page, central_product_summary
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product
 from ..product_variants import annotate_variants, sort_variants
+from ..product_identity_import import import_legacy_product_identity
 from ..product_taxonomy import is_catalog_product, is_product_search_match, merge_product_catalog, search_terms
 
 log = logging.getLogger(__name__)
@@ -198,6 +199,11 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
     db.merge(AppSetting(key="product_configs", value=json.dumps(configs, ensure_ascii=False)))
     audit(db, "product.configured", f"Configurato prodotto {source_name} come {configured_name}")
     db.commit()
+    try:
+        import_legacy_product_identity(db)
+    except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
+        db.rollback()
+        log.exception("Dual-write identità prodotto per product_configs non riuscito")
     return configs[source_name]
 
 
@@ -228,6 +234,11 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
     db.merge(AppSetting(key="product_tracking", value=json.dumps(tracking, ensure_ascii=False)))
     audit(db, "product.tracking_updated", f"Monitoraggio prezzo {'attivato' if enabled else 'disattivato'} per {source_name}")
     db.commit()
+    try:
+        import_legacy_product_identity(db)
+    except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
+        db.rollback()
+        log.exception("Dual-write identità prodotto per product_tracking non riuscito")
     return {"source_name": source_name, "enabled": enabled}
 
 
@@ -259,7 +270,7 @@ def add_invoice(payload: InvoiceIn, force: bool = False, db: Session = Depends(g
 def invoice_detail(invoice_id: int, db: Session = Depends(get_db)):
     inv = db.scalar(select(Invoice).options(selectinload(Invoice.supplier), selectinload(Invoice.rows).selectinload(InvoiceRow.product)).where(Invoice.id == invoice_id))
     if not inv: raise HTTPException(404, "Fattura non trovata")
-    return {**serialize_invoice(inv), "testo_estratto": inv.testo_estratto, "rows": [{"id": r.id, "descrizione_originale": r.descrizione_originale, "descrizione_normalizzata": r.descrizione_normalizzata, "product": r.product.nome_canonico if r.product else None, "quantita": float(r.quantita), "unita_originale": r.unita_originale, "unita_normalizzata": r.unita_normalizzata, "prezzo_unitario": float(r.prezzo_unitario), "prezzo_normalizzato": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "totale_riga": float(r.totale_riga), "aliquota_iva": float(r.aliquota_iva) if r.aliquota_iva else None, "confidence": float(r.confidence)} for r in inv.rows]}
+    return {**serialize_invoice(inv), "testo_estratto": inv.testo_estratto, "rows": [{"id": r.id, "descrizione_originale": r.descrizione_originale, "descrizione_normalizzata": r.descrizione_normalizzata, "codice_articolo_fornitore": r.codice_articolo_fornitore, "codice_articolo_normalizzato": r.codice_articolo_normalizzato, "product": r.product.nome_canonico if r.product else None, "quantita": float(r.quantita), "unita_originale": r.unita_originale, "unita_normalizzata": r.unita_normalizzata, "prezzo_unitario": float(r.prezzo_unitario), "prezzo_normalizzato": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "totale_riga": float(r.totale_riga), "aliquota_iva": float(r.aliquota_iva) if r.aliquota_iva else None, "confidence": float(r.confidence)} for r in inv.rows]}
 
 
 ALLOWED = {".pdf", ".xml", ".jpg", ".jpeg", ".png", ".csv"}
