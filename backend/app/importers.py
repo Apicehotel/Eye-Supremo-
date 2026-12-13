@@ -38,13 +38,14 @@ def _supplier_article_code(line) -> str | None:
         if not value:
             continue
         code_type = (tag(node, "CodiceTipo") or "").strip().lower()
+        if any(word in code_type for word in ("ean", "gtin", "upc", "barcode")):
+            # Codice globale, non articolo fornitore: mai salvarlo in questo campo.
+            continue
         if any(word in code_type for word in ("fornitore", "articolo", "interno", "supplier", "item")):
             priority = 0
-        elif any(word in code_type for word in ("ean", "gtin", "upc", "barcode")):
-            priority = 2
         else:
             priority = 1
-        candidates.append((priority, index, value[:120]))
+        candidates.append((priority, index, value.strip()))
     return min(candidates)[2] if candidates else None
 
 

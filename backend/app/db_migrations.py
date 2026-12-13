@@ -25,6 +25,9 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("2026-11-09-01", "RECOMPUTE invoice_rows.prezzo_normalizzato"),
     # Passo in Python: schema additivo identità prodotti (Fase 1, PR 1).
     ("2026-12-13-01", "PRODUCT_IDENTITY_FOUNDATIONS"),
+    # Correzioni review PR #149: unicità alias per ambito/fornitore/codice.
+    # Riesegue le fondazioni idempotenti anche su DB che hanno già la -01.
+    ("2026-12-13-02", "PRODUCT_IDENTITY_FOUNDATIONS"),
 )
 
 _NORMALIZED_PRICE_COLUMNS = {
@@ -91,6 +94,102 @@ def _create_index(connection: sqlite3.Connection, name: str, table: str, columns
         )
 
 
+def _dedupe_uuids(connection: sqlite3.Connection, table: str) -> int:
+    """UUID duplicati in un DB parziale: rigenerali invece di fallire a ogni avvio."""
+    if not {"id", "uuid"} <= _columns(connection, table):
+        return 0
+    seen: set[str] = set()
+    repaired = 0
+    for row_id, value in connection.execute(
+        f"SELECT id, uuid FROM {table} WHERE uuid IS NOT NULL AND uuid != '' ORDER BY id"
+    ).fetchall():
+        if value in seen:
+            connection.execute(
+                f"UPDATE {table} SET uuid = ? WHERE id = ?", (str(uuid.uuid4()), row_id)
+            )
+            repaired += 1
+        else:
+            seen.add(value)
+    return repaired
+
+
+_ALIAS_TABLE_SQL = """
+CREATE TABLE product_aliases (
+    id INTEGER PRIMARY KEY,
+    uuid VARCHAR(36),
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    supplier_id INTEGER REFERENCES suppliers(id),
+    descrizione VARCHAR(300) NOT NULL,
+    normalized VARCHAR(300) NOT NULL,
+    supplier_code VARCHAR(500),
+    supplier_code_normalized VARCHAR(500),
+    scope VARCHAR(20) NOT NULL DEFAULT 'global',
+    status VARCHAR(20) NOT NULL DEFAULT 'suggested',
+    confirmed BOOLEAN NOT NULL DEFAULT 0,
+    method VARCHAR(60),
+    score NUMERIC(5, 4),
+    algorithm_version VARCHAR(40),
+    evidence_json TEXT,
+    decided_by VARCHAR(80),
+    decided_at DATETIME,
+    valid_from DATE,
+    valid_to DATE,
+    created_at DATETIME,
+    updated_at DATETIME,
+    version INTEGER NOT NULL DEFAULT 1
+)
+"""
+
+_ALIAS_COLUMNS = (
+    "id", "uuid", "product_id", "supplier_id", "descrizione", "normalized",
+    "supplier_code", "supplier_code_normalized", "scope", "status", "confirmed",
+    "method", "score", "algorithm_version", "evidence_json", "decided_by",
+    "decided_at", "valid_from", "valid_to", "created_at", "updated_at", "version",
+)
+
+
+def _rebuild_product_aliases_if_needed(connection: sqlite3.Connection) -> bool:
+    """Rimuove UNIQUE(product_id, normalized) ricreando la tabella.
+
+    Il vecchio vincolo impediva alias supplier-scoped e globale+supplier per
+    la stessa descrizione. La copia è transazionale (gestita dal chiamante) e
+    preserva id e riferimenti da invoice_row_matches.
+    """
+    if not _table_exists(connection, "product_aliases"):
+        return False
+    needs_rebuild = False
+    for index in connection.execute("PRAGMA index_list(product_aliases)").fetchall():
+        # index_list: seq, name, unique, origin, partial
+        if not index[2]:
+            continue
+        columns = [
+            row[2]
+            for row in connection.execute(f"PRAGMA index_info({index[1]})").fetchall()
+        ]
+        if columns == ["product_id", "normalized"]:
+            needs_rebuild = True
+            break
+    if not needs_rebuild:
+        return False
+    existing = _columns(connection, "product_aliases")
+    common = [column for column in _ALIAS_COLUMNS if column in existing]
+    connection.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        connection.execute(
+            "ALTER TABLE product_aliases RENAME TO product_aliases_old_identity"
+        )
+        connection.execute(_ALIAS_TABLE_SQL)
+        column_list = ", ".join(common)
+        connection.execute(
+            f"INSERT INTO product_aliases ({column_list}) "
+            f"SELECT {column_list} FROM product_aliases_old_identity"
+        )
+        connection.execute("DROP TABLE product_aliases_old_identity")
+    finally:
+        connection.execute("PRAGMA legacy_alter_table = OFF")
+    return True
+
+
 def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, int]:
     """Schema additivo Fase 1: nessuna cancellazione e nessun cambio a descrizioni/totali.
 
@@ -121,8 +220,8 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
     alias_columns = {
         "uuid": "VARCHAR(36)",
         "supplier_id": "INTEGER REFERENCES suppliers(id)",
-        "supplier_code": "VARCHAR(120)",
-        "supplier_code_normalized": "VARCHAR(120)",
+        "supplier_code": "VARCHAR(500)",
+        "supplier_code_normalized": "VARCHAR(500)",
         "scope": "VARCHAR(20) NOT NULL DEFAULT 'global'",
         "status": "VARCHAR(20) NOT NULL DEFAULT 'suggested'",
         "method": "VARCHAR(60)",
@@ -140,11 +239,10 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
     for column, definition in alias_columns.items():
         _add_column(connection, "product_aliases", column, definition)
 
-    _add_column(connection, "invoice_rows", "codice_articolo_fornitore", "VARCHAR(120)")
-    _add_column(connection, "invoice_rows", "codice_articolo_normalizzato", "VARCHAR(120)")
+    _add_column(connection, "invoice_rows", "codice_articolo_fornitore", "VARCHAR(500)")
+    _add_column(connection, "invoice_rows", "codice_articolo_normalizzato", "VARCHAR(500)")
 
-    connection.executescript(
-        """
+    for statement in """
         CREATE TABLE IF NOT EXISTS invoice_row_matches (
             id INTEGER PRIMARY KEY,
             invoice_row_id INTEGER NOT NULL UNIQUE REFERENCES invoice_rows(id) ON DELETE CASCADE,
@@ -242,11 +340,19 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
             updated_at DATETIME,
             version INTEGER NOT NULL DEFAULT 1
         );
-        """
-    )
+        """.split(";"):
+        if statement.strip():
+            connection.execute(statement)
 
     now = datetime.now().isoformat(timespec="seconds")
-    counts = {"products_uuid": 0, "aliases_uuid": 0, "invoice_row_codes": 0}
+    counts = {
+        "products_uuid": 0,
+        "aliases_uuid": 0,
+        "invoice_row_codes": 0,
+        "duplicate_uuids_repaired": _dedupe_uuids(connection, "products")
+        + _dedupe_uuids(connection, "product_aliases"),
+        "alias_table_rebuilt": int(_rebuild_product_aliases_if_needed(connection)),
+    }
     if _table_exists(connection, "products"):
         columns = _columns(connection, "products")
         if {"id", "uuid", "nome_canonico", "nome_normalizzato"} <= columns:
@@ -273,24 +379,45 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
     if _table_exists(connection, "product_aliases"):
         columns = _columns(connection, "product_aliases")
         if {"id", "uuid", "confirmed", "status", "scope"} <= columns:
-            for alias_id, alias_uuid, confirmed in connection.execute(
-                "SELECT id, uuid, confirmed FROM product_aliases"
+            for alias_id, alias_uuid, confirmed, status, scope, supplier_id, code in connection.execute(
+                "SELECT id, uuid, confirmed, status, scope, supplier_id, supplier_code "
+                "FROM product_aliases"
             ).fetchall():
                 new_uuid = alias_uuid or str(uuid.uuid4())
                 if not alias_uuid:
                     counts["aliases_uuid"] += 1
-                status = "confirmed" if confirmed else "suggested"
+                # Mai sovrascrivere stato/ambito già decisi (rejected/supplier...).
+                # Eccezione: schema pre-PR1, dove status/scope sono appena stati
+                # aggiunti con default suggested/global e confirmed è la fonte.
+                effective_status = status or ("confirmed" if confirmed else "suggested")
+                if effective_status == "suggested" and confirmed:
+                    effective_status = "confirmed"
+                effective_scope = scope or ("supplier" if supplier_id else "global")
+                if effective_scope == "global" and supplier_id:
+                    effective_scope = "supplier"
                 connection.execute(
                     """
                     UPDATE product_aliases
-                    SET uuid = ?, scope = COALESCE(NULLIF(scope, ''), 'global'),
-                        status = ?, method = COALESCE(method, 'legacy_alias'),
+                    SET uuid = ?, scope = ?, status = ?, confirmed = ?,
+                        method = COALESCE(method, 'legacy_alias'),
+                        supplier_code_normalized = CASE
+                            WHEN supplier_code IS NOT NULL AND TRIM(supplier_code) != ''
+                            THEN ? ELSE supplier_code_normalized END,
                         created_at = COALESCE(created_at, ?),
                         updated_at = COALESCE(updated_at, ?),
                         version = COALESCE(version, 1)
                     WHERE id = ?
                     """,
-                    (new_uuid, status, now, now, alias_id),
+                    (
+                        new_uuid,
+                        effective_scope,
+                        effective_status,
+                        1 if effective_status == "confirmed" else 0,
+                        normalize_supplier_code(code),
+                        now,
+                        now,
+                        alias_id,
+                    ),
                 )
     if _table_exists(connection, "invoice_rows"):
         columns = _columns(connection, "invoice_rows")
@@ -365,6 +492,30 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
         ("ix_product_tracking_source_name_legacy", "product_tracking", ("source_name_legacy",), False),
     ):
         _create_index(connection, name, table, columns, unique)
+    if _table_exists(connection, "product_aliases") and {
+        "product_id", "normalized", "scope", "supplier_id", "supplier_code_normalized"
+    } <= _columns(connection, "product_aliases"):
+        duplicates = connection.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT 1 FROM product_aliases
+                GROUP BY product_id, normalized, scope,
+                         COALESCE(supplier_id, -1),
+                         COALESCE(supplier_code_normalized, '')
+                HAVING COUNT(*) > 1
+            )
+            """
+        ).fetchone()[0]
+        if duplicates:
+            raise RuntimeError(
+                "Migrazione identità prodotti: alias duplicati nello stesso "
+                f"ambito/fornitore/codice ({duplicates} gruppi); correggerli prima di riprovare"
+            )
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_product_aliases_identity_scope "
+            "ON product_aliases(product_id, normalized, scope, "
+            "COALESCE(supplier_id, -1), COALESCE(supplier_code_normalized, ''))"
+        )
     return counts
 
 
@@ -418,7 +569,10 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
         pending = [(version, sql) for version, sql in MIGRATIONS if version not in applied]
 
     backup = _backup_database(path) if pending else None
-    with sqlite3.connect(path) as connection:
+    connection = sqlite3.connect(path, isolation_level=None)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("PRAGMA defer_foreign_keys = ON")
         connection.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations "
             "(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
@@ -433,11 +587,11 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
                     connection.execute(sql)
             elif version == "2026-11-09-01":
                 log.info("Migrazione %s: ricalcolate %s righe", version, _recompute_normalized_prices(connection))
-            elif version == "2026-12-13-01":
-                fk_before = len(connection.execute("PRAGMA foreign_key_check").fetchall())
+            elif version in {"2026-12-13-01", "2026-12-13-02"}:
+                fk_before = set(connection.execute("PRAGMA foreign_key_check").fetchall())
                 counts = _product_identity_foundations(connection)
-                fk_after = len(connection.execute("PRAGMA foreign_key_check").fetchall())
-                if fk_after > fk_before:
+                fk_after = set(connection.execute("PRAGMA foreign_key_check").fetchall())
+                if fk_after - fk_before:
                     raise RuntimeError("Migrazione identità prodotti: nuove violazioni foreign key")
                 if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                     raise RuntimeError("Migrazione identità prodotti: controllo integrità fallito")
@@ -448,5 +602,11 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (version, datetime.now().isoformat(timespec="seconds")),
             )
-        connection.commit()
+        connection.execute("COMMIT")
+    except Exception:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
     return {"backend": "sqlite", "applied": [version for version, _ in pending], "backup": str(backup) if backup else None}

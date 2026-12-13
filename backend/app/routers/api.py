@@ -15,6 +15,7 @@ from ..services import answer_with_ollama, audit, create_backup, create_invoice,
 from ..central_service import central_product_page, central_product_summary
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product
 from ..product_variants import annotate_variants, sort_variants
+from ..product_identity import visible_products_clause
 from ..product_identity_import import import_legacy_product_identity
 from ..product_taxonomy import is_catalog_product, is_product_search_match, merge_product_catalog, search_terms
 
@@ -124,6 +125,9 @@ async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), d
     except Exception:  # noqa: BLE001 - si ripiega sull'archivio locale, ma lasciando traccia
         log.warning("Ricerca prodotti centrale fallita (q=%r), uso l'archivio locale", q, exc_info=True)
     stmt = select(Product)
+    visible = visible_products_clause(db)
+    if visible is not None:
+        stmt = stmt.where(visible)
     if q.strip():
         # Stessa semantica della ricerca centrale: sinonimi, parole in qualsiasi ordine, famiglie.
         clauses = [Product.nome_canonico.ilike(f"%{term}%") for term in dict.fromkeys((*search_terms(q), q.strip())) if term]
@@ -132,7 +136,7 @@ async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), d
     if q.strip():
         matched = [p for p in candidates if is_product_search_match(p.nome_canonico, q)]
         if not matched and len(q.strip()) >= 4:
-            matched = [p for p in db.scalars(select(Product).order_by(Product.nome_canonico).limit(20000)).all() if _typo_match(q, p.nome_canonico)]
+            matched = [p for p in db.scalars(select(Product).where(visible).order_by(Product.nome_canonico).limit(20000) if visible is not None else select(Product).order_by(Product.nome_canonico).limit(20000)).all() if _typo_match(q, p.nome_canonico)]
         candidates = matched
     items = candidates[skip: skip + limit]
     result = []

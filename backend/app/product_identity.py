@@ -12,7 +12,7 @@ from collections import Counter
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from .db_migrations import normalize_supplier_code
@@ -49,6 +49,7 @@ __all__ = [
     "resolve_active_product",
     "set_alias_status",
     "set_product_identity_mode",
+    "visible_products_clause",
 ]
 
 
@@ -100,7 +101,7 @@ def ensure_alias_identity_fields(alias: ProductAlias) -> ProductAlias:
         alias.status = "confirmed" if alias.confirmed else "suggested"
     # ``confirmed`` resta il campo letto da Fase 0 e dalle versioni precedenti.
     alias.confirmed = alias.status == "confirmed"
-    if alias.supplier_code and not alias.supplier_code_normalized:
+    if alias.supplier_code:
         alias.supplier_code_normalized = normalize_supplier_code(alias.supplier_code)
     if alias.version is None:
         alias.version = 1
@@ -115,11 +116,26 @@ def ensure_alias_identity_fields(alias: ProductAlias) -> ProductAlias:
 def set_alias_status(alias: ProductAlias, status: str) -> ProductAlias:
     if status not in {"suggested", "confirmed", "rejected", "superseded"}:
         raise ValueError(f"Stato alias non valido: {status!r}")
+    ensure_alias_identity_fields(alias)
+    if alias.status == status and alias.confirmed == (status == "confirmed"):
+        return alias
     alias.status = status
     alias.confirmed = status == "confirmed"
     alias.updated_at = datetime.now()
     alias.version = int(alias.version or 1) + 1
-    return ensure_alias_identity_fields(alias)
+    return alias
+
+
+def visible_products_clause(db: Session):
+    """Prodotti creati dall'import legacy: visibili solo con identità attiva.
+
+    I prodotti preesistenti (``legacy_product``/manuali) restano sempre
+    visibili; solo i provvisori ``legacy_group`` sono nascosti in ``off`` e
+    ``shadow``, così ricerca, fallback centrale e conteggi non cambiano.
+    """
+    if get_product_identity_mode(db) == "on":
+        return None
+    return or_(Product.source.is_(None), Product.source != "legacy_group")
 
 
 def resolve_active_product(db: Session, product: Product | None) -> Product | None:

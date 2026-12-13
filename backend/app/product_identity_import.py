@@ -2,16 +2,25 @@
 
 I JSON in ``settings`` restano la fonte compatibile durante la transizione.
 Questo import crea/aggiorna prodotti, alias, match e tabelle di configurazione,
-ma non fonde prodotti esistenti e non inventa collegamenti ambigui. Con feature
-flag ``off`` non riempie ``invoice_rows.product_id`` dove era vuoto, così
-ricerca e report non cambiano comportamento visibile.
+ma non fonde prodotti esistenti e non inventa collegamenti ambigui.
+
+Semantica del feature flag:
+- ``off`` e ``shadow`` non riempiono ``invoice_rows.product_id`` e non rendono
+  visibili i prodotti provvisori creati dai gruppi legacy;
+- solo ``on`` riempie ``product_id`` per i match legacy tracciati;
+- tornando a ``off``/``shadow``, i soli ``product_id`` riempiti dalla nuova
+  logica (provenienza registrata nel match) vengono azzerati, senza toccare
+  collegamenti preesistenti o decisioni umane/matcher.
+
+Un setting legacy presente ma malformato non viene interpretato come vuoto:
+la sezione corrispondente viene saltata senza rimozioni o cancellazioni.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -20,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from .models import (
     AppSetting,
+    Invoice,
     InvoiceRow,
     InvoiceRowMatch,
     InvoiceRowPolicy,
@@ -42,24 +52,29 @@ from .product_identity import (
 )
 from .product_variants import variant_info
 
+_FILLED_PROVENANCE = "product_identity_v1"
 
-def _load_setting(db: Session, key: str, default: Any, errors: list[str]) -> Any:
+
+def _load_setting(
+    db: Session, key: str, default: Any, errors: list[str]
+) -> tuple[Any, bool]:
+    """Restituisce (valore, valido). Assente/vuoto è valido; malformato no."""
     setting = db.get(AppSetting, key)
-    if setting is None or not setting.value:
-        return default
+    if setting is None or setting.value is None or not str(setting.value).strip():
+        return default, True
     try:
-        return json.loads(setting.value)
+        return json.loads(setting.value), True
     except (TypeError, ValueError):
         errors.append(f"{key}_json_non_leggibile")
-        return default
+        return default, False
 
 
-def _canonical_groups(raw: Any, errors: list[str]) -> list[list[str]]:
+def _canonical_groups(raw: Any, errors: list[str]) -> tuple[list[list[str]], bool]:
     if raw is None:
-        return []
+        return [], True
     if not isinstance(raw, list):
         errors.append("product_groups_formato_non_valido")
-        return []
+        return [], False
 
     parent: dict[str, str] = {}
 
@@ -76,14 +91,17 @@ def _canonical_groups(raw: Any, errors: list[str]) -> list[list[str]]:
 
     valid_groups: list[list[str]] = []
     for group in raw:
-        if not isinstance(group, (list, tuple)):
+        if not isinstance(group, (list, tuple)) or any(
+            not isinstance(item, str) for item in group
+        ):
+            # Formato strutturalmente invalido: non applicare rimozioni parziali.
             errors.append("product_groups_gruppo_non_valido")
-            continue
+            return [], False
         names = list(
             dict.fromkeys(
                 normalized
                 for item in group
-                if isinstance(item, str) and (normalized := normalize_text(item))
+                if (normalized := normalize_text(item))
             )
         )
         if len(names) < 2:
@@ -96,7 +114,10 @@ def _canonical_groups(raw: Any, errors: list[str]) -> list[list[str]]:
     for group in valid_groups:
         root = find(group[0])
         merged[root].update(group)
-    return sorted((sorted(names) for names in merged.values()), key=lambda names: names[0])
+    return (
+        sorted((sorted(names) for names in merged.values()), key=lambda names: names[0]),
+        True,
+    )
 
 
 def _infer_product_attributes(product: Product) -> None:
@@ -113,27 +134,73 @@ def _infer_product_attributes(product: Product) -> None:
             product.pezzi_confezione = pack.count
 
 
-def _product_candidates_by_name(db: Session) -> dict[str, set[int]]:
+def _alias_valid_on(alias: ProductAlias, on_date: date | None = None) -> bool:
+    day = on_date or date.today()
+    if alias.valid_from and alias.valid_from > day:
+        return False
+    if alias.valid_to and alias.valid_to < day:
+        return False
+    return True
+
+
+def _alias_resolves(
+    alias: ProductAlias,
+    *,
+    supplier_id: int | None = None,
+    on_date: date | None = None,
+    allow_supplier_scope: bool = False,
+) -> bool:
+    """Solo alias confermati, validi e di ambito compatibile risolvono identità."""
+    ensure_alias_identity_fields(alias)
+    if alias.status != "confirmed" or not _alias_valid_on(alias, on_date):
+        return False
+    if alias.scope == "global":
+        return alias.supplier_id is None
+    if alias.scope == "supplier":
+        if supplier_id is not None:
+            return alias.supplier_id == supplier_id
+        return allow_supplier_scope and alias.supplier_id is not None
+    return False
+
+
+def _product_candidates_by_name(
+    products: list[Product],
+    aliases: list[ProductAlias],
+    *,
+    allow_supplier_scope: bool = False,
+) -> dict[str, set[int]]:
     candidates: dict[str, set[int]] = defaultdict(set)
-    for product in db.scalars(select(Product)).all():
+    for product in products:
         ensure_product_identity_fields(product)
         for name in {product.nome_normalizzato, normalize_text(product.nome_canonico or "")}:
             if name:
                 candidates[name].add(product.id)
-    for alias in db.scalars(select(ProductAlias)).all():
-        ensure_alias_identity_fields(alias)
-        if alias.normalized:
+    for alias in aliases:
+        if alias.normalized and _alias_resolves(
+            alias, allow_supplier_scope=allow_supplier_scope
+        ):
             candidates[alias.normalized].add(alias.product_id)
-    db.flush()
     return candidates
 
 
-def _aliases_by_normalized(db: Session) -> dict[str, list[ProductAlias]]:
-    aliases: dict[str, list[ProductAlias]] = defaultdict(list)
-    for alias in db.scalars(select(ProductAlias).order_by(ProductAlias.id)).all():
+def _aliases_by_normalized(
+    aliases: list[ProductAlias],
+) -> dict[str, list[ProductAlias]]:
+    by_name: dict[str, list[ProductAlias]] = defaultdict(list)
+    for alias in sorted(aliases, key=lambda item: item.id or 0):
         ensure_alias_identity_fields(alias)
-        aliases[alias.normalized].append(alias)
-    return aliases
+        by_name[alias.normalized].append(alias)
+    return by_name
+
+
+def _evidence(match: InvoiceRowMatch | None) -> dict[str, Any]:
+    if match is None:
+        return {}
+    try:
+        parsed = json.loads(match.evidence_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _upsert_match(
@@ -146,10 +213,13 @@ def _upsert_match(
     method: str,
     evidence: dict[str, Any],
     score: Decimal | None = None,
+    existing: InvoiceRowMatch | None = None,
 ) -> InvoiceRowMatch:
-    match = db.scalar(
-        select(InvoiceRowMatch).where(InvoiceRowMatch.invoice_row_id == row.id)
-    )
+    match = existing
+    if match is None:
+        match = db.scalar(
+            select(InvoiceRowMatch).where(InvoiceRowMatch.invoice_row_id == row.id)
+        )
     if match is None:
         match = InvoiceRowMatch(invoice_row_id=row.id)
         db.add(match)
@@ -161,27 +231,70 @@ def _upsert_match(
         # Una decisione umana/matcher futura prevale sul backfill legacy.
         return match
 
+    evidence_json = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
     changed = (
         match.product_id != product_id
         or match.alias_id != alias_id
         or match.status != status
         or match.method != method
         or match.score != score
+        or match.evidence_json != evidence_json
+        or match.algorithm_version != ALGORITHM_VERSION
     )
+    if not changed:
+        return match
+    is_new = match.id is None
     match.product_id = product_id
     match.alias_id = alias_id
     match.status = status
     match.method = method
     match.score = score
     match.algorithm_version = ALGORITHM_VERSION
-    match.evidence_json = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+    match.evidence_json = evidence_json
     match.decided_by = "migration"
     match.decided_at = datetime.now()
-    if changed and match.id is not None:
+    if not is_new:
         match.version = int(match.version or 1) + 1
         match.updated_at = datetime.now()
-    db.flush()
     return match
+
+
+def _rollback_filled_product_ids(db: Session) -> int:
+    """Azzera solo i product_id riempiti dalla nuova identità (provenienza)."""
+    rolled_back = 0
+    matches = db.scalars(
+        select(InvoiceRowMatch).where(InvoiceRowMatch.product_id.is_not(None))
+    ).all()
+    rows_by_id = {
+        row.id: row
+        for row in db.scalars(
+            select(InvoiceRow).where(
+                InvoiceRow.id.in_([match.invoice_row_id for match in matches] or [0])
+            )
+        ).all()
+    }
+    for match in matches:
+        evidence = _evidence(match)
+        filled_by_identity = bool(evidence.get("filled_product_id")) and (
+            evidence.get("filled_by") == _FILLED_PROVENANCE
+            or match.method in {"legacy_group", "legacy_alias"}
+        )
+        if not filled_by_identity:
+            continue
+        row = rows_by_id.get(match.invoice_row_id)
+        if row is None or row.product_id != match.product_id:
+            continue
+        row.product_id = None
+        evidence = {
+            **evidence,
+            "filled_product_id": False,
+            "rolled_back_by": "product_identity_mode_not_on",
+        }
+        match.evidence_json = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        match.updated_at = datetime.now()
+        match.version = int(match.version or 1) + 1
+        rolled_back += 1
+    return rolled_back
 
 
 def _import_groups(
@@ -190,6 +303,8 @@ def _import_groups(
     *,
     mode: str,
     unresolved: dict[str, list[Any]],
+    products: list[Product],
+    aliases: list[ProductAlias],
 ) -> dict[str, int]:
     stats = {
         "groups": len(groups),
@@ -201,8 +316,12 @@ def _import_groups(
         "rows_product_id_filled": 0,
         "conflicts": 0,
     }
-    candidates_by_name = _product_candidates_by_name(db)
-    aliases_by_name = _aliases_by_normalized(db)
+    # Per i gruppi legacy un alias fornitore confermato può identificare il
+    # prodotto; rejected/suggested/superseded/non validi non risolvono mai.
+    candidates_by_name = _product_candidates_by_name(
+        products, aliases, allow_supplier_scope=True
+    )
+    aliases_by_name = _aliases_by_normalized(aliases)
     grouped_names = {name for group in groups for name in group}
 
     for names in groups:
@@ -235,6 +354,7 @@ def _import_groups(
             _infer_product_attributes(product)
             db.add(product)
             db.flush()
+            products.append(product)
             stats["products_created"] += 1
             for name in names:
                 candidates_by_name[name].add(product.id)
@@ -248,66 +368,116 @@ def _import_groups(
         for name in names:
             existing = aliases_by_name.get(name, [])
             same_product = [alias for alias in existing if alias.product_id == product.id]
-            other_products = [alias for alias in existing if alias.product_id != product.id]
-            if other_products:
+            # Un alias confermato di un altro prodotto è un conflitto reale;
+            # rejected/suggested/superseded di altri prodotti non bloccano.
+            other_confirmed = [
+                alias
+                for alias in existing
+                if alias.product_id != product.id
+                and _alias_resolves(alias, allow_supplier_scope=True)
+            ]
+            if other_confirmed:
                 stats["conflicts"] += 1
                 unresolved["product_groups"].append(
                     {
                         "names": names,
                         "name": name,
                         "reason": "alias_gia_collegato_altro_prodotto",
-                        "product_ids": sorted({alias.product_id for alias in other_products}),
+                        "product_ids": sorted({alias.product_id for alias in other_confirmed}),
                     }
                 )
                 continue
-            if same_product:
-                alias = same_product[0]
+
+            owned = [
+                alias
+                for alias in same_product
+                if alias.method == "legacy_group"
+                and alias.scope == "global"
+                and alias.supplier_id is None
+            ]
+            if owned:
+                alias = owned[0]
                 if alias.status == "rejected":
                     stats["conflicts"] += 1
                     unresolved["product_groups"].append(
                         {"names": names, "name": name, "reason": "alias_rifiutato"}
                     )
                     continue
-                before = (alias.status, alias.method, alias.scope, alias.confirmed)
-                alias.scope = "global"
-                alias.supplier_id = None
-                alias.method = "legacy_group"
+                before = (alias.status, alias.confirmed, alias.score)
                 alias.score = Decimal("1")
                 alias.algorithm_version = ALGORITHM_VERSION
-                alias.evidence_json = json.dumps(
+                evidence_json = json.dumps(
                     {"source": "settings.product_groups", "group": names},
                     ensure_ascii=False,
                     sort_keys=True,
                 )
-                alias.decided_by = "migration"
-                alias.decided_at = datetime.now()
+                if alias.evidence_json != evidence_json:
+                    alias.evidence_json = evidence_json
+                    alias.decided_by = "migration"
+                    alias.decided_at = datetime.now()
                 set_alias_status(alias, "confirmed")
-                if before != (alias.status, alias.method, alias.scope, alias.confirmed):
+                if before != (alias.status, alias.confirmed, alias.score):
                     stats["aliases_updated"] += 1
-            else:
-                alias = ProductAlias(
-                    product_id=product.id,
-                    descrizione=name,
-                    normalized=name,
-                    scope="global",
-                    status="confirmed",
-                    confirmed=True,
-                    method="legacy_group",
-                    score=Decimal("1"),
-                    algorithm_version=ALGORITHM_VERSION,
-                    evidence_json=json.dumps(
-                        {"source": "settings.product_groups", "group": names},
-                        ensure_ascii=False,
-                        sort_keys=True,
-                    ),
-                    decided_by="migration",
-                    decided_at=datetime.now(),
+                group_aliases[name] = alias
+                continue
+
+            # Alias preesistenti non legacy_group non vengono mai appropriati.
+            global_existing = [
+                alias
+                for alias in same_product
+                if alias.scope == "global" and alias.supplier_id is None
+            ]
+            if global_existing:
+                usable = [
+                    alias for alias in global_existing if _alias_resolves(alias)
+                ]
+                if usable:
+                    # Alias umano/globale già confermato: usalo senza mutarlo.
+                    group_aliases[name] = usable[0]
+                else:
+                    stats["conflicts"] += 1
+                    unresolved["product_groups"].append(
+                        {
+                            "names": names,
+                            "name": name,
+                            "reason": "alias_globale_esistente_non_confermato",
+                        }
+                    )
+                continue
+            if any(alias.status == "rejected" for alias in same_product):
+                # Memoria negativa supplier-scoped: non creare un globale che
+                # la contraddica silenziosamente.
+                stats["conflicts"] += 1
+                unresolved["product_groups"].append(
+                    {"names": names, "name": name, "reason": "alias_rifiutato"}
                 )
-                ensure_alias_identity_fields(alias)
-                db.add(alias)
-                db.flush()
-                aliases_by_name[name].append(alias)
-                stats["aliases_created"] += 1
+                continue
+
+            alias = ProductAlias(
+                product_id=product.id,
+                descrizione=name,
+                normalized=name,
+                scope="global",
+                status="confirmed",
+                confirmed=True,
+                method="legacy_group",
+                score=Decimal("1"),
+                algorithm_version=ALGORITHM_VERSION,
+                evidence_json=json.dumps(
+                    {"source": "settings.product_groups", "group": names},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                decided_by="migration",
+                decided_at=datetime.now(),
+            )
+            ensure_alias_identity_fields(alias)
+            db.add(alias)
+            db.flush()
+            aliases.append(alias)
+            aliases_by_name[name].append(alias)
+            candidates_by_name[name].add(product.id)
+            stats["aliases_created"] += 1
             group_aliases[name] = alias
 
         if not group_aliases:
@@ -334,12 +504,28 @@ def _import_groups(
             .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
             .where(InvoiceRow.descrizione_normalizzata.in_(list(group_aliases)))
         ).all()
+        existing_matches = {
+            match.invoice_row_id: match
+            for match in db.scalars(
+                select(InvoiceRowMatch).where(
+                    InvoiceRowMatch.invoice_row_id.in_(
+                        [row.id for row, _policy in rows] or [0]
+                    )
+                )
+            ).all()
+        }
         for row, policy in rows:
             if policy is not None and policy.analysis_status != "product":
                 continue
             alias = group_aliases[row.descrizione_normalizzata]
+            existing_match = existing_matches.get(row.id)
+            previously_filled = bool(
+                existing_match
+                and _evidence(existing_match).get("filled_product_id")
+                and row.product_id == product.id
+            )
             if row.product_id is None:
-                filled = mode != "off"
+                filled = mode == "on"
                 if filled:
                     row.product_id = product.id
                     stats["rows_product_id_filled"] += 1
@@ -354,8 +540,10 @@ def _import_groups(
                     evidence={
                         "source": "settings.product_groups",
                         "filled_product_id": filled,
+                        "filled_by": _FILLED_PROVENANCE if filled else None,
                         "mode": mode,
                     },
+                    existing=existing_match,
                 )
                 stats["rows_matched"] += 1
             elif row.product_id == product.id:
@@ -367,7 +555,13 @@ def _import_groups(
                     status="confirmed",
                     method="legacy_group",
                     score=Decimal("1"),
-                    evidence={"source": "settings.product_groups", "filled_product_id": False},
+                    evidence={
+                        "source": "settings.product_groups",
+                        "filled_product_id": previously_filled,
+                        "filled_by": _FILLED_PROVENANCE if previously_filled else None,
+                        "mode": mode,
+                    },
+                    existing=existing_match,
                 )
                 stats["rows_matched"] += 1
             else:
@@ -383,17 +577,19 @@ def _import_groups(
                         "source": "settings.product_groups",
                         "proposed_product_id": product.id,
                         "existing_product_id": row.product_id,
+                        "filled_product_id": False,
                     },
+                    existing=existing_match,
                 )
 
-    # Dual-write in rimozione: un nome tolto da tutti i gruppi non resta alias
-    # confermato legacy. Le decisioni umane/matcher non vengono toccate.
-    for alias in db.scalars(
-        select(ProductAlias).where(
-            ProductAlias.method == "legacy_group", ProductAlias.status == "confirmed"
-        )
-    ).all():
-        if alias.normalized in grouped_names:
+    # Rimozione dual-write: solo alias creati da questo import (legacy_group)
+    # vengono superseded; alias umani/supplier preesistenti restano intatti.
+    for alias in list(aliases):
+        if (
+            alias.method != "legacy_group"
+            or alias.status != "confirmed"
+            or alias.normalized in grouped_names
+        ):
             continue
         set_alias_status(alias, "superseded")
         matches = db.scalars(
@@ -404,44 +600,70 @@ def _import_groups(
         ).all()
         for match in matches:
             row = db.get(InvoiceRow, match.invoice_row_id)
-            evidence = {}
-            try:
-                evidence = json.loads(match.evidence_json or "{}")
-            except (TypeError, ValueError):
-                evidence = {}
+            evidence = _evidence(match)
             if row is not None and evidence.get("filled_product_id") and row.product_id == match.product_id:
                 row.product_id = None
             match.product_id = None
             match.status = "unmatched"
             match.evidence_json = json.dumps(
-                {**evidence, "superseded_by": "settings.product_groups"},
+                {
+                    **evidence,
+                    "filled_product_id": False,
+                    "superseded_by": "settings.product_groups",
+                },
                 ensure_ascii=False,
                 sort_keys=True,
             )
             match.updated_at = datetime.now()
             match.version = int(match.version or 1) + 1
-    db.flush()
     return stats
 
 
-def _backfill_legacy_rows(db: Session) -> dict[str, int]:
+def _backfill_legacy_rows(
+    db: Session, aliases: list[ProductAlias]
+) -> dict[str, int]:
     stats = {"rows_legacy_unknown": 0, "rows_confirmed_alias": 0}
-    aliases_by_name = _aliases_by_normalized(db)
-    rows = db.scalars(
-        select(InvoiceRow).where(InvoiceRow.product_id.is_not(None)).order_by(InvoiceRow.id)
+    aliases_by_name = _aliases_by_normalized(aliases)
+    rows = db.execute(
+        select(InvoiceRow, Invoice)
+        .join(Invoice, Invoice.id == InvoiceRow.invoice_id)
+        .where(InvoiceRow.product_id.is_not(None))
+        .order_by(InvoiceRow.id)
     ).all()
-    for row in rows:
-        existing = db.scalar(
-            select(InvoiceRowMatch).where(InvoiceRowMatch.invoice_row_id == row.id)
-        )
-        if existing is not None:
+    existing_matches = {
+        match.invoice_row_id: match
+        for match in db.scalars(
+            select(InvoiceRowMatch).where(
+                InvoiceRowMatch.invoice_row_id.in_(
+                    [row.id for row, _invoice in rows] or [0]
+                )
+            )
+        ).all()
+    }
+    for row, invoice in rows:
+        if row.id in existing_matches:
             continue
         exact_aliases = [
             alias
             for alias in aliases_by_name.get(row.descrizione_normalizzata, [])
-            if alias.product_id == row.product_id and alias.status == "confirmed"
+            if alias.product_id == row.product_id
+            and _alias_resolves(
+                alias, supplier_id=invoice.supplier_id, on_date=invoice.data
+            )
         ]
-        if len(exact_aliases) == 1:
+        if exact_aliases:
+            # Preferisci alias dello stesso fornitore, poi codice coincidente.
+            exact_aliases.sort(
+                key=lambda alias: (
+                    0 if alias.scope == "supplier" else 1,
+                    0
+                    if row.codice_articolo_normalizzato
+                    and alias.supplier_code_normalized
+                    == row.codice_articolo_normalizzato
+                    else 1,
+                    alias.id or 0,
+                )
+            )
             alias = exact_aliases[0]
             _upsert_match(
                 db,
@@ -452,6 +674,7 @@ def _backfill_legacy_rows(db: Session) -> dict[str, int]:
                 method="legacy_alias",
                 score=Decimal("1"),
                 evidence={"source": "product_aliases", "filled_product_id": False},
+                existing=None,
             )
             stats["rows_confirmed_alias"] += 1
         else:
@@ -463,6 +686,7 @@ def _backfill_legacy_rows(db: Session) -> dict[str, int]:
                 status="legacy_unknown",
                 method="legacy_unknown",
                 evidence={"source": "invoice_rows.product_id", "filled_product_id": False},
+                existing=None,
             )
             stats["rows_legacy_unknown"] += 1
     return stats
@@ -504,42 +728,65 @@ def _import_configs(
     candidates_by_name: dict[str, set[int]],
     unresolved: dict[str, list[Any]],
     errors: list[str],
-) -> dict[str, int]:
-    stats = {"total": 0, "resolved": 0, "unresolved": 0}
+) -> dict[str, Any]:
+    stats: dict[str, Any] = {"total": 0, "resolved": 0, "unresolved": 0}
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
         errors.append("product_configs_formato_non_valido")
-        raw = {}
+        return {**stats, "skipped": True}
     stats["total"] = len(raw)
-    present_sources: set[str] = set()
+    present_sources = {str(source_name) for source_name in raw}
+
+    # Prima risolvi tutto: più sorgenti sullo stesso prodotto sono un
+    # conflitto esplicito, mai una sovrascrittura silenziosa.
+    resolutions: dict[str, tuple[Product | None, str | None, Any]] = {}
+    claims: dict[int, list[str]] = defaultdict(list)
     for source_name, value in raw.items():
         source = str(source_name)
-        present_sources.add(source)
         if not isinstance(value, dict):
-            stats["unresolved"] += 1
-            unresolved["product_configs"].append({"source_name": source, "reason": "valore_non_valido"})
+            resolutions[source] = (None, "valore_non_valido", value)
             continue
-        product, reason = _resolve_product_by_name(
-            db, candidates_by_name, source, value.get("configured_name")
-        )
+        # Solo source_name risolve: configured_name è un'etichetta, non identità.
+        product, reason = _resolve_product_by_name(db, candidates_by_name, source)
+        resolutions[source] = (product, reason, value)
+        if product is not None:
+            claims[product.id].append(source)
+
+    for source, (product, reason, value) in resolutions.items():
         if product is None:
             stats["unresolved"] += 1
             unresolved["product_configs"].append({"source_name": source, "reason": reason})
             continue
+        if len(claims[product.id]) > 1:
+            stats["unresolved"] += 1
+            unresolved["product_configs"].append(
+                {"source_name": source, "reason": "prodotto_gia_configurato_da_altra_sorgente"}
+            )
+            continue
         config = db.get(ProductConfig, product.id)
-        if config is None:
+        is_new = config is None
+        if is_new:
             config = ProductConfig(product_id=product.id)
             db.add(config)
-        config.display_name = str(value.get("configured_name") or "").strip() or None
-        config.manufacturer = str(value.get("manufacturer") or "").strip() or None
-        config.category = str(value.get("category") or "").strip() or None
-        config.subcategory = str(value.get("subcategory") or "").strip() or None
-        config.pieces_per_pack = _decimal_or_none(value.get("pieces_per_pack"))
-        config.normalization_unit = str(value.get("normalization_unit") or "").strip() or None
-        config.source_name_legacy = source
-        config.updated_at = datetime.now()
-        config.version = int(config.version or 1) + 1 if config.created_at else 1
+        new_values = {
+            "display_name": str(value.get("configured_name") or "").strip() or None,
+            "manufacturer": str(value.get("manufacturer") or "").strip() or None,
+            "category": str(value.get("category") or "").strip() or None,
+            "subcategory": str(value.get("subcategory") or "").strip() or None,
+            "pieces_per_pack": _decimal_or_none(value.get("pieces_per_pack")),
+            "normalization_unit": str(value.get("normalization_unit") or "").strip() or None,
+            "source_name_legacy": source,
+        }
+        changed = is_new or any(
+            getattr(config, field) != new_value
+            for field, new_value in new_values.items()
+        )
+        if changed:
+            for field, new_value in new_values.items():
+                setattr(config, field, new_value)
+            config.updated_at = datetime.now()
+            config.version = 1 if is_new else int(config.version or 1) + 1
         stats["resolved"] += 1
     for config in db.scalars(select(ProductConfig)).all():
         if config.source_name_legacy and config.source_name_legacy not in present_sources:
@@ -554,32 +801,52 @@ def _import_tracking(
     candidates_by_name: dict[str, set[int]],
     unresolved: dict[str, list[Any]],
     errors: list[str],
-) -> dict[str, int]:
-    stats = {"total": 0, "resolved": 0, "unresolved": 0}
+) -> dict[str, Any]:
+    stats: dict[str, Any] = {"total": 0, "resolved": 0, "unresolved": 0}
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
         errors.append("product_tracking_formato_non_valido")
-        raw = {}
+        return {**stats, "skipped": True}
     stats["total"] = len(raw)
-    present_sources: set[str] = set()
+    present_sources = {str(source_name) for source_name in raw}
+
+    resolutions: dict[str, tuple[Product | None, str | None, bool]] = {}
+    claims: dict[int, list[str]] = defaultdict(list)
     for source_name, value in raw.items():
         source = str(source_name)
-        present_sources.add(source)
         enabled = bool(value.get("enabled")) if isinstance(value, dict) else bool(value)
         product, reason = _resolve_product_by_name(db, candidates_by_name, source)
+        resolutions[source] = (product, reason, enabled)
+        if product is not None:
+            claims[product.id].append(source)
+
+    for source, (product, reason, enabled) in resolutions.items():
         if product is None:
             stats["unresolved"] += 1
             unresolved["product_tracking"].append({"source_name": source, "reason": reason})
             continue
+        if len(claims[product.id]) > 1:
+            stats["unresolved"] += 1
+            unresolved["product_tracking"].append(
+                {"source_name": source, "reason": "prodotto_gia_monitorato_da_altra_sorgente"}
+            )
+            continue
         tracking = db.get(ProductTracking, product.id)
-        if tracking is None:
+        is_new = tracking is None
+        if is_new:
             tracking = ProductTracking(product_id=product.id)
             db.add(tracking)
-        tracking.enabled = enabled
-        tracking.source_name_legacy = source
-        tracking.updated_at = datetime.now()
-        tracking.version = int(tracking.version or 1) + 1 if tracking.created_at else 1
+        changed = (
+            is_new
+            or tracking.enabled != enabled
+            or tracking.source_name_legacy != source
+        )
+        if changed:
+            tracking.enabled = enabled
+            tracking.source_name_legacy = source
+            tracking.updated_at = datetime.now()
+            tracking.version = 1 if is_new else int(tracking.version or 1) + 1
         stats["resolved"] += 1
     for tracking in db.scalars(select(ProductTracking)).all():
         if tracking.source_name_legacy and tracking.source_name_legacy not in present_sources:
@@ -593,6 +860,7 @@ def import_legacy_product_identity(db: Session, *, commit: bool = True) -> dict[
 
     Il JSON originale non viene riscritto. Il report locale conserva nomi non
     risolti per diagnosi sul PC; la diagnostica Fase 0 ne espone solo conteggi.
+    Sezioni JSON malformate vengono saltate senza applicare rimozioni.
     """
     errors: list[str] = []
     unresolved: dict[str, list[Any]] = {
@@ -605,38 +873,67 @@ def import_legacy_product_identity(db: Session, *, commit: bool = True) -> dict[
         db.flush()
     mode = get_product_identity_mode(db)
 
-    # UUID/campi compatibilità anche per righe create prima della migrazione o
-    # direttamente nei test con create_all.
-    for product in db.scalars(select(Product)).all():
+    rolled_back = _rollback_filled_product_ids(db) if mode != "on" else 0
+
+    products = db.scalars(select(Product)).all()
+    aliases = db.scalars(select(ProductAlias)).all()
+    for product in products:
         ensure_product_identity_fields(product)
         _infer_product_attributes(product)
-    for alias in db.scalars(select(ProductAlias)).all():
+    for alias in aliases:
         ensure_alias_identity_fields(alias)
     db.flush()
 
-    groups = _canonical_groups(
-        _load_setting(db, "product_groups", [], errors), errors
-    )
-    group_stats = _import_groups(db, groups, mode=mode, unresolved=unresolved)
-    backfill_stats = _backfill_legacy_rows(db)
-    candidates_by_name = _product_candidates_by_name(db)
-    config_stats = _import_configs(
-        db,
-        _load_setting(db, "product_configs", {}, errors),
-        candidates_by_name,
-        unresolved,
-        errors,
-    )
-    tracking_stats = _import_tracking(
-        db,
-        _load_setting(db, "product_tracking", {}, errors),
-        candidates_by_name,
-        unresolved,
-        errors,
-    )
+    raw_groups, groups_valid = _load_setting(db, "product_groups", [], errors)
+    if groups_valid:
+        groups, groups_valid = _canonical_groups(raw_groups, errors)
+    else:
+        groups = []
+    if groups_valid:
+        group_stats: dict[str, Any] = _import_groups(
+            db,
+            groups,
+            mode=mode,
+            unresolved=unresolved,
+            products=products,
+            aliases=aliases,
+        )
+    else:
+        group_stats = {
+            "groups": 0,
+            "products_created": 0,
+            "products_reused": 0,
+            "aliases_created": 0,
+            "aliases_updated": 0,
+            "rows_matched": 0,
+            "rows_product_id_filled": 0,
+            "conflicts": 0,
+            "skipped": True,
+        }
+    backfill_stats = _backfill_legacy_rows(db, aliases)
+    # Configurazioni/monitoraggio non hanno contesto fornitore: risolvono
+    # solo nome canonico o alias globale confermato e valido.
+    candidates_by_name = _product_candidates_by_name(products, aliases)
+
+    raw_configs, configs_valid = _load_setting(db, "product_configs", {}, errors)
+    if configs_valid:
+        config_stats = _import_configs(
+            db, raw_configs, candidates_by_name, unresolved, errors
+        )
+    else:
+        config_stats = {"total": 0, "resolved": 0, "unresolved": 0, "skipped": True}
+
+    raw_tracking, tracking_valid = _load_setting(db, "product_tracking", {}, errors)
+    if tracking_valid:
+        tracking_stats = _import_tracking(
+            db, raw_tracking, candidates_by_name, unresolved, errors
+        )
+    else:
+        tracking_stats = {"total": 0, "resolved": 0, "unresolved": 0, "skipped": True}
 
     report: dict[str, Any] = {
         "mode": mode,
+        "rolled_back_product_ids": rolled_back,
         "groups": group_stats,
         "backfill": backfill_stats,
         "configs": config_stats,

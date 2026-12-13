@@ -33,9 +33,11 @@ def create_invoice(db: Session, payload):
     for row in payload.rows:
         r = row.model_dump()
         r["descrizione_normalizzata"] = r["descrizione_normalizzata"] or normalize_text(r["descrizione_originale"])
-        r["codice_articolo_fornitore"] = (str(r.get("codice_articolo_fornitore") or "").strip()[:120] or None)
+        r["codice_articolo_fornitore"] = (str(r.get("codice_articolo_fornitore") or "").strip() or None)
+        # Derivato sempre dal codice sorgente: un valore client incoerente
+        # non deve creare una seconda identità per lo stesso articolo.
         r["codice_articolo_normalizzato"] = normalize_supplier_code(
-            r.get("codice_articolo_normalizzato") or r["codice_articolo_fornitore"]
+            r["codice_articolo_fornitore"]
         )
         unit, price = normalized_price_with_content(
             Decimal(r["prezzo_unitario"]),

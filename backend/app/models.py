@@ -1,7 +1,7 @@
 import uuid
 from datetime import date as date_type, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
@@ -63,8 +63,8 @@ class ProductAlias(Base):
     supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), index=True)
     descrizione: Mapped[str] = mapped_column(String(300), index=True)
     normalized: Mapped[str] = mapped_column(String(300), index=True)
-    supplier_code: Mapped[str | None] = mapped_column(String(120))
-    supplier_code_normalized: Mapped[str | None] = mapped_column(String(120), index=True)
+    supplier_code: Mapped[str | None] = mapped_column(String(500))
+    supplier_code_normalized: Mapped[str | None] = mapped_column(String(500), index=True)
     scope: Mapped[str] = mapped_column(String(20), default="global", index=True)
     status: Mapped[str] = mapped_column(String(20), default="suggested", index=True)
     # Compatibilità Fase 0/versioni precedenti: sincronizzato con status.
@@ -81,7 +81,17 @@ class ProductAlias(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
     version: Mapped[int] = mapped_column(Integer, default=1)
     __table_args__ = (
-        UniqueConstraint("product_id", "normalized"),
+        # Stessa descrizione ammessa per fornitori diversi e globale+supplier;
+        # duplicato reale solo a parità di ambito, fornitore e codice.
+        Index(
+            "uq_product_aliases_identity_scope",
+            "product_id",
+            "normalized",
+            "scope",
+            text("coalesce(supplier_id, -1)"),
+            text("coalesce(supplier_code_normalized, '')"),
+            unique=True,
+        ),
         Index("ix_product_aliases_supplier_code_status", "supplier_id", "supplier_code_normalized", "status"),
         Index("ix_product_aliases_normalized_status", "normalized", "status"),
         Index("ix_product_aliases_product_status", "product_id", "status"),
@@ -116,8 +126,8 @@ class InvoiceRow(Base):
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id"), index=True)
     descrizione_originale: Mapped[str] = mapped_column(Text)
     descrizione_normalizzata: Mapped[str] = mapped_column(String(300), index=True)
-    codice_articolo_fornitore: Mapped[str | None] = mapped_column(String(120))
-    codice_articolo_normalizzato: Mapped[str | None] = mapped_column(String(120), index=True)
+    codice_articolo_fornitore: Mapped[str | None] = mapped_column(String(500))
+    codice_articolo_normalizzato: Mapped[str | None] = mapped_column(String(500), index=True)
     quantita: Mapped[Decimal] = mapped_column(Numeric(14, 4), default=1)
     unita_originale: Mapped[str | None] = mapped_column(String(30))
     unita_normalizzata: Mapped[str | None] = mapped_column(String(20), index=True)

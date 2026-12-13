@@ -28,6 +28,7 @@ from ..models import (
     ReviewTag, Room, Supplier, CentralInvoiceCache, CentralReviewCache, RoleExclusion, UserProfile,
 )
 from ..normalization import normalize_text
+from ..product_identity import get_product_identity_mode
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
                                 normalized_source, parse_review_document, review_identity, split_review_blocks)
 from ..sync_service import push_to_supabase, sync_configuration
@@ -815,6 +816,8 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
     db = SessionLocal()
     try:
         product = db.scalar(select(Product).where(Product.nome_canonico.ilike(canonical_name)))
+        if product and product.source == "legacy_group" and get_product_identity_mode(db) != "on":
+            product = None
         if not product:
             raise HTTPException(404, "Prodotto non trovato nella cache locale")
         history = db.execute(select(InvoiceRow, Invoice, Supplier).select_from(InvoiceRow).join(Invoice, InvoiceRow.invoice_id == Invoice.id).join(Supplier, Invoice.supplier_id == Supplier.id).where(InvoiceRow.product_id == product.id).order_by(Invoice.data)).all()
