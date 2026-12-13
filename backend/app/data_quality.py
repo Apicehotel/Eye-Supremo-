@@ -8,6 +8,7 @@ fuori dall'interfaccia.
 from __future__ import annotations
 
 import csv
+import heapq
 import io
 import time
 from collections import Counter, defaultdict
@@ -15,7 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from .models import (
@@ -166,23 +167,28 @@ def _normalized_prices(db: Session) -> dict[str, Any]:
         ).select_from(InvoiceRow)
     ).where(_product_row_condition())
 
-    total = present = 0
-    total_absolute = present_absolute = Decimal("0")
+    total = present = negative = 0
+    total_absolute = present_absolute = negative_absolute = Decimal("0")
     by_unit: Counter[str] = Counter()
     basis_counts: Counter[str] = Counter()
     classification_counts: Counter[str] = Counter()
     classification_spend: defaultdict[str, Decimal] = defaultdict(Decimal)
     confidence_counts: Counter[str] = Counter()
 
-    for price, quantity, unit, description, normalized_price, normalized_unit, row_total, confidence in db.execute(stmt):
+    # yield_per evita di materializzare tutte le righe prodotto in memoria;
+    # la scansione resta lineare perché la classificazione usa le regole Python.
+    for price, quantity, unit, description, normalized_price, normalized_unit, row_total, confidence in db.execute(stmt).yield_per(1000):
         total += 1
         absolute = abs(_decimal(row_total))
         total_absolute += absolute
-        stored_present = normalized_price is not None and _decimal(normalized_price) != 0
-        if stored_present:
+        stored_value = _decimal(normalized_price) if normalized_price is not None else Decimal("0")
+        if stored_value > 0:
             present += 1
             present_absolute += absolute
             by_unit[normalized_unit or "non indicata"] += 1
+        elif stored_value < 0:
+            negative += 1
+            negative_absolute += absolute
 
         try:
             result = normalize_row_price(
@@ -204,16 +210,21 @@ def _normalized_prices(db: Session) -> dict[str, Any]:
         classification_counts[classification] += 1
         classification_spend[classification] += absolute
 
-        confidence_value = _decimal(confidence)
-        if confidence_value >= Decimal("0.9"):
-            confidence_counts["high_0_9_to_1"] += 1
-        elif confidence_value >= Decimal("0.7"):
-            confidence_counts["medium_0_7_to_0_9"] += 1
+        if confidence is None:
+            confidence_counts["missing"] += 1
         else:
-            confidence_counts["low_below_0_7"] += 1
+            confidence_value = _decimal(confidence)
+            if confidence_value < 0 or confidence_value > 1:
+                confidence_counts["out_of_range"] += 1
+            elif confidence_value >= Decimal("0.9"):
+                confidence_counts["high_0_9_to_1"] += 1
+            elif confidence_value >= Decimal("0.7"):
+                confidence_counts["medium_0_7_to_0_9"] += 1
+            else:
+                confidence_counts["low_below_0_7"] += 1
 
-    missing = total - present
-    missing_absolute = total_absolute - present_absolute
+    missing = total - present - negative
+    missing_absolute = total_absolute - present_absolute - negative_absolute
     return {
         "total_product_rows": total,
         "stored_present": {
@@ -227,6 +238,12 @@ def _normalized_prices(db: Session) -> dict[str, Any]:
             "percent_rows": _percent(missing, total),
             "absolute_spend_eur": _money(missing_absolute),
             "percent_spend": _percent(missing_absolute, total_absolute),
+        },
+        "stored_negative": {
+            "rows": negative,
+            "percent_rows": _percent(negative, total),
+            "absolute_spend_eur": _money(negative_absolute),
+            "percent_spend": _percent(negative_absolute, total_absolute),
         },
         "by_stored_unit": [
             {"unit": unit, "rows": rows, "percent_rows": _percent(rows, present)}
@@ -251,8 +268,18 @@ def _normalized_prices(db: Session) -> dict[str, Any]:
             )
         ],
         "row_confidence": [
-            {"band": band, "rows": rows, "percent_rows": _percent(rows, total)}
-            for band, rows in sorted(confidence_counts.items())
+            {
+                "band": band,
+                "rows": confidence_counts[band],
+                "percent_rows": _percent(confidence_counts[band], total),
+            }
+            for band in (
+                "high_0_9_to_1",
+                "medium_0_7_to_0_9",
+                "low_below_0_7",
+                "missing",
+                "out_of_range",
+            )
         ],
         "note": (
             "La classificazione ricalcola in lettura le regole attuali: "
@@ -319,7 +346,7 @@ def _policies(db: Session) -> dict[str, Any]:
     }
 
 
-def _invoice_quality(db: Session) -> dict[str, Any]:
+def _invoice_quality(db: Session) -> tuple[dict[str, Any], set[int]]:
     row_aggregates = (
         select(
             InvoiceRow.invoice_id.label("invoice_id"),
@@ -351,13 +378,27 @@ def _invoice_quality(db: Session) -> dict[str, Any]:
     rows_checked = rows_outside = rows_insufficient = 0
     header_abs_total = rows_abs_total = Decimal("0")
     header_max = rows_max = Decimal("0")
-    examples: list[dict[str, Any]] = []
+    # Heap limitato: conserviamo solo i primi EXAMPLE_LIMIT esempi per
+    # differenza assoluta, senza materializzare tutte le anomalie.
+    examples_heap: list[tuple[Decimal, int, dict[str, Any]]] = []
+    example_sequence = 0
+    attention_ids: set[int] = set()
 
-    for invoice_id, number, invoice_date, taxable, vat, invoice_total, supplier, row_count, rows_total in db.execute(stmt):
+    def add_example(example: dict[str, Any], difference: Decimal) -> None:
+        nonlocal example_sequence
+        example_sequence += 1
+        item = (abs(difference), example_sequence, example)
+        if len(examples_heap) < EXAMPLE_LIMIT:
+            heapq.heappush(examples_heap, item)
+        elif item[0] > examples_heap[0][0]:
+            heapq.heapreplace(examples_heap, item)
+
+    for invoice_id, number, invoice_date, taxable, vat, invoice_total, supplier, row_count, rows_total in db.execute(stmt).yield_per(1000):
         total += 1
         row_count = int(row_count or 0)
         if row_count == 0:
             without_rows += 1
+            attention_ids.add(int(invoice_id))
         taxable_d, vat_d, total_d, rows_total_d = map(
             _decimal, (taxable, vat, invoice_total, rows_total)
         )
@@ -371,7 +412,8 @@ def _invoice_quality(db: Session) -> dict[str, Any]:
             header_max = max(header_max, abs(header_difference))
             if abs(header_difference) > HEADER_TOLERANCE_EUR:
                 header_outside += 1
-                examples.append(
+                attention_ids.add(int(invoice_id))
+                add_example(
                     {
                         "check": "header_taxable_plus_vat_vs_total",
                         "invoice_id": invoice_id,
@@ -380,11 +422,12 @@ def _invoice_quality(db: Session) -> dict[str, Any]:
                         "invoice_date": invoice_date.isoformat() if invoice_date else None,
                         "difference_eur": _money(header_difference),
                         "rows": row_count,
-                    }
+                    },
+                    header_difference,
                 )
 
         rows_difference = rows_total_d - taxable_d
-        if row_count == 0 or taxable_d == 0:
+        if row_count == 0:
             rows_insufficient += 1
         else:
             rows_checked += 1
@@ -392,7 +435,8 @@ def _invoice_quality(db: Session) -> dict[str, Any]:
             rows_max = max(rows_max, abs(rows_difference))
             if abs(rows_difference) > ROWS_TOLERANCE_EUR:
                 rows_outside += 1
-                examples.append(
+                attention_ids.add(int(invoice_id))
+                add_example(
                     {
                         "check": "all_rows_total_vs_taxable",
                         "invoice_id": invoice_id,
@@ -401,11 +445,15 @@ def _invoice_quality(db: Session) -> dict[str, Any]:
                         "invoice_date": invoice_date.isoformat() if invoice_date else None,
                         "difference_eur": _money(rows_difference),
                         "rows": row_count,
-                    }
+                    },
+                    rows_difference,
                 )
 
-    examples.sort(key=lambda item: abs(item["difference_eur"]), reverse=True)
-    return {
+    examples = [
+        item[2]
+        for item in sorted(examples_heap, key=lambda item: (item[0], item[1]), reverse=True)
+    ]
+    return ({
         "total_invoices": total,
         "without_rows": without_rows,
         "with_rows": total - without_rows,
@@ -430,10 +478,10 @@ def _invoice_quality(db: Session) -> dict[str, Any]:
                 "total_absolute_difference_eur": _money(rows_abs_total),
                 "max_absolute_difference_eur": _money(rows_max),
             },
-            "examples_outside_tolerance": examples[:EXAMPLE_LIMIT],
-            "examples_truncated": len(examples) > EXAMPLE_LIMIT,
+            "examples_outside_tolerance": examples,
+            "examples_truncated": (header_outside + rows_outside) > EXAMPLE_LIMIT,
         },
-    }
+    }, attention_ids)
 
 
 def _coverage(db: Session) -> dict[str, Any]:
@@ -526,7 +574,9 @@ def _coverage(db: Session) -> dict[str, Any]:
         .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
         .group_by(Supplier.id, Supplier.ragione_sociale)
         .order_by(func.abs(product_spend).desc(), Supplier.ragione_sociale)
+        .limit(SUPPLIER_LIMIT)
     )
+    suppliers_total = int(db.scalar(select(func.count()).select_from(Supplier)) or 0)
     suppliers = [
         {
             "supplier_id": supplier_id,
@@ -573,9 +623,9 @@ def _coverage(db: Session) -> dict[str, Any]:
     return {
         "by_year": [by_year_map[year] for year in sorted(by_year_map)],
         "by_period": by_period,
-        "by_supplier": suppliers[:SUPPLIER_LIMIT],
-        "suppliers_total": len(suppliers),
-        "suppliers_truncated": len(suppliers) > SUPPLIER_LIMIT,
+        "by_supplier": suppliers,
+        "suppliers_total": suppliers_total,
+        "suppliers_truncated": suppliers_total > SUPPLIER_LIMIT,
         "by_hotel_destination": by_hotel,
     }
 
@@ -634,58 +684,124 @@ def _duplicate_examples(db: Session, invoice_ids: Iterable[int]) -> list[dict[st
     ]
 
 
-def _suspected_duplicates(db: Session) -> dict[str, Any]:
-    hash_stmt = (
-        select(Invoice.hash_file, func.count(Invoice.id), func.group_concat(Invoice.id))
-        .where(Invoice.hash_file.is_not(None), Invoice.hash_file != "")
-        .group_by(Invoice.hash_file)
-        .having(func.count(Invoice.id) > 1)
-        .order_by(func.count(Invoice.id).desc())
-    )
-    hash_groups = list(db.execute(hash_stmt))
-    hash_invoice_ids: list[int] = []
-    for _hash, _count, ids in hash_groups:
-        hash_invoice_ids.extend(int(value) for value in str(ids or "").split(",") if value)
+def _normalized_invoice_number():
+    """Chiave SQLite per numero fattura: trim, whitespace interno e case.
 
-    business_stmt = (
+    SQLite non ha una regex portabile nelle query SQLAlchemy usate qui:
+    convertiamo tab/newline in spazi e collassiamo le sequenze di spazi con
+    replace ripetuti (sufficienti per numeri fattura reali), poi upper().
+    """
+    expr = Invoice.numero
+    for char in ("\t", "\r", "\n"):
+        expr = func.replace(expr, char, " ")
+    for _ in range(5):
+        expr = func.replace(expr, "  ", " ")
+    return func.upper(func.trim(expr))
+
+
+def _duplicate_stats(db: Session, grouped_keys) -> tuple[int, int]:
+    """Conteggi gruppi/fatture aggregati in SQL, senza materializzare le chiavi."""
+    subquery = grouped_keys.subquery()
+    groups, invoices = db.execute(
         select(
-            Invoice.supplier_id,
-            Invoice.numero,
-            Invoice.data,
-            Invoice.totale,
-            func.count(Invoice.id),
-            func.group_concat(Invoice.id),
-        )
-        .group_by(Invoice.supplier_id, Invoice.numero, Invoice.data, Invoice.totale)
-        .having(func.count(Invoice.id) > 1)
-        .order_by(func.count(Invoice.id).desc())
-    )
-    business_groups = list(db.execute(business_stmt))
-    business_invoice_ids: list[int] = []
-    for *_key, _count, ids in business_groups:
-        business_invoice_ids.extend(int(value) for value in str(ids or "").split(",") if value)
+            func.count(),
+            func.coalesce(func.sum(subquery.c.invoice_count), 0),
+        ).select_from(subquery)
+    ).one()
+    return int(groups or 0), int(invoices or 0)
 
-    return {
+
+def _suspected_duplicates(db: Session) -> tuple[dict[str, Any], set[int]]:
+    normalized_hash = func.trim(Invoice.hash_file)
+    hash_keys = (
+        select(normalized_hash.label("hash_file"), func.count(Invoice.id).label("invoice_count"))
+        .where(Invoice.hash_file.is_not(None), normalized_hash != "")
+        .group_by(normalized_hash)
+        .having(func.count(Invoice.id) > 1)
+    )
+    hash_groups, hash_invoices = _duplicate_stats(db, hash_keys)
+    hash_key_values = hash_keys.with_only_columns(normalized_hash)
+    hash_ids = [
+        int(invoice_id)
+        for invoice_id in db.scalars(
+            select(Invoice.id)
+            .where(normalized_hash.in_(hash_key_values))
+            .order_by(Invoice.data, Invoice.id)
+        )
+    ]
+
+    normalized_number = _normalized_invoice_number()
+    business_columns = (
+        Invoice.supplier_id,
+        normalized_number,
+        Invoice.data,
+        Invoice.totale,
+    )
+    business_filter = (
+        Invoice.numero.is_not(None),
+        normalized_number != "",
+        Invoice.totale.is_not(None),
+        Invoice.totale != 0,
+    )
+    business_keys = (
+        select(
+            Invoice.supplier_id.label("supplier_id"),
+            normalized_number.label("numero_normalizzato"),
+            Invoice.data.label("data"),
+            Invoice.totale.label("totale"),
+            func.count(Invoice.id).label("invoice_count"),
+        )
+        .where(*business_filter)
+        .group_by(*business_columns)
+        .having(func.count(Invoice.id) > 1)
+    )
+    business_groups, business_invoices = _duplicate_stats(db, business_keys)
+    business_key_values = business_keys.with_only_columns(*business_columns)
+    business_ids = [
+        int(invoice_id)
+        for invoice_id in db.scalars(
+            select(Invoice.id)
+            .where(*business_filter, tuple_(*business_columns).in_(business_key_values))
+            .order_by(Invoice.data, Invoice.id)
+        )
+    ]
+
+    # Gli ID coinvolti servono solo per l'unione distinta del KPI: sono interi,
+    # mentre gruppi e conteggi restano aggregati in SQL e gli esempi sono
+    # limitati da _duplicate_examples.
+    return ({
         "note": "Gruppi sospetti da verificare: la diagnostica non dichiara che siano duplicati certi.",
         "same_file_hash": {
-            "groups": len(hash_groups),
-            "invoices_involved": sum(int(count or 0) for _hash, count, _ids in hash_groups),
-            "examples": _duplicate_examples(db, hash_invoice_ids),
-            "examples_truncated": len(hash_invoice_ids) > EXAMPLE_LIMIT,
+            "groups": hash_groups,
+            "invoices_involved": hash_invoices,
+            "examples": _duplicate_examples(db, hash_ids),
+            "examples_truncated": len(hash_ids) > EXAMPLE_LIMIT,
         },
         "same_supplier_number_date_total": {
-            "groups": len(business_groups),
-            "invoices_involved": sum(int(group[-2] or 0) for group in business_groups),
-            "examples": _duplicate_examples(db, business_invoice_ids),
-            "examples_truncated": len(business_invoice_ids) > EXAMPLE_LIMIT,
+            "groups": business_groups,
+            "invoices_involved": business_invoices,
+            "examples": _duplicate_examples(db, business_ids),
+            "examples_truncated": len(business_ids) > EXAMPLE_LIMIT,
         },
-    }
+    }, set(hash_ids) | set(business_ids))
 
 
 def build_data_quality_report(db: Session) -> dict[str, Any]:
     """Costruisce la fotografia completa senza modificare il database."""
     started = time.perf_counter()
     identity, descriptions = _product_identity(db)
+    invoices, invoice_attention_ids = _invoice_quality(db)
+    duplicates, duplicate_attention_ids = _suspected_duplicates(db)
+    invoices_to_verify = len(invoice_attention_ids | duplicate_attention_ids)
+    invoices["attention"] = {
+        "distinct_invoices_to_verify": invoices_to_verify,
+        "definition": (
+            "fatture distinte nell'unione di quadrature fuori tolleranza, "
+            "fatture senza righe e fatture coinvolte in duplicati sospetti"
+        ),
+        "invoice_quality_invoices": len(invoice_attention_ids),
+        "suspected_duplicate_invoices": len(duplicate_attention_ids),
+    }
     report: dict[str, Any] = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "read_only": True,
@@ -695,7 +811,13 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
             "spend_percent": "quota sul valore assoluto di totale_riga, per non annullare note di credito e resi",
             "header_reconciliation_tolerance_eur": float(HEADER_TOLERANCE_EUR),
             "rows_reconciliation_tolerance_eur": float(ROWS_TOLERANCE_EUR),
-            "suspected_duplicates": "segnalazioni da verificare, non duplicati certi",
+            "suspected_duplicates": (
+                "segnalazioni da verificare, non duplicati certi; la chiave fornitore/numero/data/totale "
+                "esclude numero vuoto e totale zero e normalizza spazi e maiuscole/minuscole del numero"
+            ),
+            "invoices_to_verify": invoices["attention"]["definition"],
+            "stored_normalized_price": "presente solo se positivo; negativo conteggiato separatamente",
+            "row_confidence": "bande 0..1, con missing e out_of_range esplicite",
         },
         "summary": {
             "invoices": db.scalar(select(func.count()).select_from(Invoice)) or 0,
@@ -705,26 +827,44 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
             "suppliers": db.scalar(select(func.count()).select_from(Supplier)) or 0,
             "canonical_products": descriptions["canonical_products"],
             "distinct_normalized_descriptions": descriptions["distinct_normalized_descriptions"],
+            "invoices_to_verify": invoices_to_verify,
         },
         "product_identity": identity,
         "descriptions": descriptions,
         "aliases": _aliases(db),
         "normalized_prices": _normalized_prices(db),
         "row_policies": _policies(db),
-        "invoices": _invoice_quality(db),
+        "invoices": invoices,
         "coverage": _coverage(db),
         "alerts": _alerts(db),
-        "suspected_duplicates": _suspected_duplicates(db),
+        "suspected_duplicates": duplicates,
     }
     report["duration_ms"] = round((time.perf_counter() - started) * 1000, 2)
     return report
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "|")
+
+
 def _csv_value(value: Any) -> Any:
+    """Valore sicuro per Excel-IT: decimali con virgola e niente formule da testo.
+
+    I numeri veri (anche negativi) restano numeri. Solo le stringhe che,
+    dopo spazi/tab iniziali, iniziano con un prefisso da formula vengono
+    prefissate con apostrofo, che Excel/LibreOffice trattano come testo.
+    """
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
         return ""
+    if isinstance(value, Decimal):
+        return format(value, "f").replace(".", ",")
+    if isinstance(value, float):
+        return format(Decimal(str(value)), "f").replace(".", ",")
+    if isinstance(value, str):
+        stripped = value.lstrip(" \t\r\n")
+        if stripped.startswith(_CSV_FORMULA_PREFIXES):
+            return "'" + value
     return value
 
 
@@ -735,11 +875,22 @@ def data_quality_csv(report: dict[str, Any]) -> str:
     writer.writerow(["sezione", "metrica", "dimensione", "valore", "unita", "note"])
 
     def add(section: str, metric: str, dimension: Any, value: Any, unit: str = "", note: str = ""):
-        writer.writerow([section, metric, _csv_value(dimension), _csv_value(value), unit, note])
+        writer.writerow([
+            _csv_value(section),
+            _csv_value(metric),
+            _csv_value(dimension),
+            _csv_value(value),
+            _csv_value(unit),
+            _csv_value(note),
+        ])
 
     add("report", "generated_at", "", report.get("generated_at"))
     add("report", "duration_ms", "", report.get("duration_ms"), "ms")
     add("report", "read_only", "", report.get("read_only"))
+    add("report", "source", "", report.get("source"))
+    for key, value in report.get("definitions", {}).items():
+        unit = "EUR" if key.endswith("_eur") else ""
+        add("definitions", key, "", value, unit)
     for key, value in report["summary"].items():
         add("summary", key, "", value, "EUR" if key.endswith("_eur") else "")
 
@@ -754,7 +905,7 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         add("aliases", key, "", value, "%" if key.endswith("_percent") else "")
 
     normalized = report["normalized_prices"]
-    for key in ("stored_present", "stored_missing_or_zero"):
+    for key in ("stored_present", "stored_missing_or_zero", "stored_negative"):
         for metric, value in normalized[key].items():
             add("normalized_prices", metric, key, value, "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
     for item in normalized["by_stored_unit"]:
@@ -767,6 +918,11 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         add("normalized_prices", "classification_percent_rows", dimension, item["percent_rows"], "%")
         add("normalized_prices", "classification_absolute_spend", dimension, item["absolute_spend_eur"], "EUR")
         add("normalized_prices", "classification_percent_spend", dimension, item["percent_spend"], "%")
+
+    for item in normalized.get("row_confidence", []):
+        add("normalized_prices", "row_confidence_rows", item["band"], item["rows"])
+        add("normalized_prices", "row_confidence_percent_rows", item["band"], item["percent_rows"], "%")
+    add("normalized_prices", "note", "", normalized.get("note", ""))
 
     for item in report["row_policies"]["statuses"]:
         dimension = item["status"]
@@ -781,6 +937,20 @@ def data_quality_csv(report: dict[str, Any]) -> str:
     add("invoices", "total_invoices", "", invoices["total_invoices"])
     add("invoices", "without_rows", "", invoices["without_rows"])
     add("invoices", "with_rows", "", invoices["with_rows"])
+    attention = invoices.get("attention", {})
+    for metric in (
+        "distinct_invoices_to_verify",
+        "invoice_quality_invoices",
+        "suspected_duplicate_invoices",
+    ):
+        if metric in attention:
+            add("invoices_attention", metric, "", attention[metric], "", attention.get("definition", ""))
+    add(
+        "invoice_reconciliation",
+        "examples_truncated",
+        "",
+        invoices["reconciliation"].get("examples_truncated", False),
+    )
     for check, item in invoices["reconciliation"].items():
         if not isinstance(item, dict):
             continue
@@ -818,8 +988,10 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         item = duplicates[key]
         add("suspected_duplicates", "groups", key, item["groups"], "", duplicates["note"])
         add("suspected_duplicates", "invoices_involved", key, item["invoices_involved"], "", duplicates["note"])
+        add("suspected_duplicates", "examples_truncated", key, item.get("examples_truncated", False), "", duplicates["note"])
         for example in item["examples"]:
             dimension = f"{example['supplier']} | {example['invoice_number']} | {example['invoice_date']}"
             add("suspected_duplicate_examples", key, dimension, example["total_eur"], "EUR", f"invoice_id={example['invoice_id']}")
 
-    return output.getvalue()
+    # BOM UTF-8: Excel-IT riconosce accenti e delimitatore ; senza import guidato.
+    return "\ufeff" + output.getvalue()

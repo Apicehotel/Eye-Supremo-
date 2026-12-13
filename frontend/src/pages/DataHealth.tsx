@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, Database, Download, HardDrive, RefreshCw } from "lucide-react";
 import { euro, eyeApi, eyeBlob } from "../lib/api";
+import { useLatestRequest } from "../hooks/useLatestRequest";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
 
 type Health = {
@@ -60,6 +61,7 @@ type DataQuality = {
     total_product_rows: number;
     stored_present: { rows: number; percent_rows: number; absolute_spend_eur: number; percent_spend: number };
     stored_missing_or_zero: { rows: number; percent_rows: number; absolute_spend_eur: number; percent_spend: number };
+    stored_negative: { rows: number; percent_rows: number; absolute_spend_eur: number; percent_spend: number };
     by_stored_unit: { unit: string; rows: number; percent_rows: number }[];
     recalculated_basis: { basis: string; rows: number; percent_rows: number }[];
     classification: {
@@ -69,6 +71,7 @@ type DataQuality = {
       absolute_spend_eur: number;
       percent_spend: number;
     }[];
+    row_confidence: { band: string; rows: number; percent_rows: number }[];
     note: string;
   };
   row_policies: {
@@ -88,6 +91,12 @@ type DataQuality = {
     total_invoices: number;
     without_rows: number;
     with_rows: number;
+    attention: {
+      distinct_invoices_to_verify: number;
+      definition: string;
+      invoice_quality_invoices: number;
+      suspected_duplicate_invoices: number;
+    };
     reconciliation: {
       header: Reconciliation;
       rows: Reconciliation;
@@ -196,6 +205,14 @@ const basisLabel = (basis: string) => ({
   raw: "Prezzo grezzo",
 }[basis] || basis);
 
+const confidenceLabel = (band: string) => ({
+  high_0_9_to_1: "Alta (0,9–1)",
+  medium_0_7_to_0_9: "Media (0,7–0,9)",
+  low_below_0_7: "Bassa (<0,7)",
+  missing: "Non indicata",
+  out_of_range: "Fuori intervallo 0–1",
+}[band] || band);
+
 function when(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString("it-IT") : "Mai rilevato";
 }
@@ -216,31 +233,39 @@ export default function DataHealth() {
   const [qualityError, setQualityError] = useState("");
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState<"json" | "csv" | "">("");
+  const requests = useLatestRequest();
 
   async function load() {
+    const request = requests.start();
     setBusy(true);
-    const [healthResult, qualityResult] = await Promise.allSettled([
-      eyeApi<Health>("/data-health"),
-      eyeApi<DataQuality>("/data-quality"),
-    ]);
-    if (healthResult.status === "fulfilled") {
-      setData(healthResult.value);
-      setError("");
-    } else {
-      setError(healthResult.reason instanceof Error ? healthResult.reason.message : "Salute dati non disponibile");
+    try {
+      const [healthResult, qualityResult] = await Promise.allSettled([
+        eyeApi<Health>("/data-health", { signal: request.signal }),
+        eyeApi<DataQuality>("/data-quality", { signal: request.signal }),
+      ]);
+      // Una risposta vecchia non deve sovrascrivere refresh più recenti.
+      if (!request.current()) return;
+      if (healthResult.status === "fulfilled") {
+        setData(healthResult.value);
+        setError("");
+      } else {
+        // Conserva l'ultimo dato valido: l'errore viene mostrato come stale.
+        setError(healthResult.reason instanceof Error ? healthResult.reason.message : "Salute dati non disponibile");
+      }
+      if (qualityResult.status === "fulfilled") {
+        setQuality(qualityResult.value);
+        setQualityError("");
+      } else {
+        // Non cancellare l'ultimo report valido se il refresh fallisce.
+        setQualityError(
+          qualityResult.reason instanceof Error
+            ? qualityResult.reason.message
+            : "Diagnostica qualità dati non disponibile",
+        );
+      }
+    } finally {
+      if (request.current()) setBusy(false);
     }
-    if (qualityResult.status === "fulfilled") {
-      setQuality(qualityResult.value);
-      setQualityError("");
-    } else {
-      setQuality(undefined);
-      setQualityError(
-        qualityResult.reason instanceof Error
-          ? qualityResult.reason.message
-          : "Diagnostica qualità dati non disponibile",
-      );
-    }
-    setBusy(false);
   }
 
   async function exportQuality(format: "json" | "csv") {
@@ -276,6 +301,7 @@ export default function DataHealth() {
     <PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione">
       <button className="secondary-btn" onClick={load} disabled={busy}><RefreshCw size={15} />{busy ? "Aggiornamento…" : "Aggiorna"}</button>
     </PageHeader>
+    {error && <p className="data-quality-error" role="alert">Aggiornamento Salute dati non riuscito: mostro gli ultimi dati validi. {error}</p>}
 
     <section className="data-health-grid">
       <article className="kpi"><Database /><div><span>Record locali</span><strong>{number(local.total)}</strong><small>fatture, righe, prodotti, fornitori e recensioni valide</small></div></article>
@@ -310,7 +336,7 @@ export default function DataHealth() {
           <article className="kpi"><div><span>Righe prodotto con identità</span><strong>{percent(quality.product_identity.with_product_id.percent_rows)}</strong><small>{number(quality.product_identity.with_product_id.rows)} su {number(quality.product_identity.total_product_rows)} righe · {euro(quality.product_identity.with_product_id.spend_eur)}</small></div></article>
           <article className="kpi"><div><span>Senza product_id</span><strong>{number(quality.product_identity.without_product_id.rows)}</strong><small>{percent(quality.product_identity.without_product_id.percent_rows)} delle righe · {euro(quality.product_identity.without_product_id.spend_eur)}</small></div></article>
           <article className="kpi"><div><span>Prezzo normalizzato presente</span><strong>{percent(quality.normalized_prices.stored_present.percent_rows)}</strong><small>{number(quality.normalized_prices.stored_present.rows)} righe · mancano {number(quality.normalized_prices.stored_missing_or_zero.rows)}</small></div></article>
-          <article className="kpi"><div><span>Controlli da verificare</span><strong>{number(reconciliationOutside + duplicateGroups + quality.invoices.without_rows)}</strong><small>{number(reconciliationOutside)} quadrature fuori tolleranza · {number(duplicateGroups)} gruppi duplicati sospetti · {number(quality.invoices.without_rows)} fatture senza righe</small></div></article>
+          <article className="kpi"><div><span>Fatture da verificare</span><strong>{number(quality.invoices.attention.distinct_invoices_to_verify)}</strong><small>fatture distinte, senza doppi conteggi · dettaglio segnali: {number(reconciliationOutside)} quadrature fuori tolleranza · {number(duplicateGroups)} gruppi duplicati sospetti · {number(quality.invoices.without_rows)} senza righe</small></div></article>
         </section>
 
         <section className="dashboard-grid data-health-columns">
@@ -351,6 +377,10 @@ export default function DataHealth() {
             <p className="health-note">
               Basi: {quality.normalized_prices.recalculated_basis.map(item => `${basisLabel(item.basis)} ${number(item.rows)}`).join(" · ") || "nessuna"}.
               Unità salvate: {quality.normalized_prices.by_stored_unit.map(item => `${item.unit} ${number(item.rows)}`).join(" · ") || "nessuna"}.
+            </p>
+            <p className="health-note">
+              Prezzi normalizzati negativi: {number(quality.normalized_prices.stored_negative.rows)} righe.
+              Confidence righe: {quality.normalized_prices.row_confidence.map(item => `${confidenceLabel(item.band)} ${number(item.rows)}`).join(" · ")}.
             </p>
           </article>
         </section>
