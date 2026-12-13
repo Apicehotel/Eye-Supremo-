@@ -22,6 +22,7 @@ from .routers.agents_eye import router as agents_router
 from .routers.sync_eye import router as sync_router
 from .routers.updates_eye import router as updates_router
 from .routers.data_quality_eye import router as data_quality_router
+from .routers.product_identity_eye import router as product_identity_router
 from . import central_identity
 from .api_versioning import legacy_path
 
@@ -62,6 +63,11 @@ async def lifespan(_app: FastAPI):
         # nessun cambio visibile a ricerca/report finché non viene attivato.
         from .product_identity_import import import_legacy_product_identity
         import_legacy_product_identity(db)
+        # PR 2: in shadow genera solo candidati spiegabili; con off non
+        # scrive nulla. La rigenerazione completa è saltata se input e
+        # versione algoritmo non sono cambiati.
+        from .product_matching import rebuild_product_candidates_if_stale
+        rebuild_product_candidates_if_stale(db)
     except Exception:  # noqa: BLE001
         db.rollback()
         import logging
@@ -149,6 +155,7 @@ app.include_router(eye_invoice_router)
 app.include_router(sync_router)
 app.include_router(updates_router)
 app.include_router(data_quality_router)
+app.include_router(product_identity_router)
 
 
 def frontend_dist() -> Path:

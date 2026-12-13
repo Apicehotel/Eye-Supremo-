@@ -32,6 +32,7 @@ from .models import (
 )
 from .normalization import normalize_row_price
 from .product_identity import identity_diagnostics
+from .product_matching import matcher_diagnostics
 
 HEADER_TOLERANCE_EUR = Decimal("0.02")
 ROWS_TOLERANCE_EUR = Decimal("0.05")
@@ -823,6 +824,10 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
                 "strutture Fase 1 locali; con flag off non cambiano ricerca/report, "
                 "i non risolti legacy sono esposti solo come conteggi"
             ),
+            "product_identity_matcher": (
+                "candidati deterministici Fase 1 PR 2; in shadow sono proposte "
+                "spiegabili senza riempimento product_id né effetti economici"
+            ),
         },
         "summary": {
             "invoices": db.scalar(select(func.count()).select_from(Invoice)) or 0,
@@ -836,6 +841,7 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
         },
         "product_identity": identity,
         "product_identity_foundation": identity_diagnostics(db),
+        "product_identity_matcher": matcher_diagnostics(db),
         "descriptions": descriptions,
         "aliases": _aliases(db),
         "normalized_prices": _normalized_prices(db),
@@ -921,6 +927,24 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             add("product_identity_foundation", "unresolved", dimension, value)
         for error in foundation.get("last_import", {}).get("errors", []):
             add("product_identity_foundation", "import_error", "", error)
+    matcher = report.get("product_identity_matcher", {})
+    if matcher:
+        add("product_identity_matcher", "mode", "", matcher.get("mode"))
+        add("product_identity_matcher", "algorithm_version", "", matcher.get("algorithm_version"))
+        add("product_identity_matcher", "matcher_aliases_suggested", "", matcher.get("matcher_aliases_suggested"))
+        review = matcher.get("review_items", {})
+        add("product_identity_matcher", "review_items_total", "", review.get("total"))
+        add("product_identity_matcher", "review_items_open_impact_rows", "", review.get("open_impact_rows"))
+        add("product_identity_matcher", "review_items_open_impact_spend", "", review.get("open_impact_spend_eur"), "EUR")
+        for dimension, value in review.get("by_status", {}).items():
+            add("product_identity_matcher", "review_items_by_status", dimension, value)
+        for dimension, value in review.get("by_case_type", {}).items():
+            add("product_identity_matcher", "review_items_by_case_type", dimension, value)
+        for dimension, value in review.get("by_confidence_band", {}).items():
+            add("product_identity_matcher", "review_items_by_confidence_band", dimension, value)
+        for dimension, item in matcher.get("row_match_coverage", {}).items():
+            add("product_identity_matcher", "row_match_coverage_rows", dimension, item.get("rows"))
+            add("product_identity_matcher", "row_match_coverage_absolute_spend", dimension, item.get("absolute_spend_eur"), "EUR")
     for key, value in report["descriptions"].items():
         add("descriptions", key, "", value)
     for key, value in report["aliases"].items():
