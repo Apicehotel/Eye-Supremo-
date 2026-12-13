@@ -19,6 +19,7 @@ La sezione **Feedback** consente di descrivere un problema, allegare uno screens
 
 **Novità 2.0.28 → 2.0.53** (le versioni 2.0.28–2.0.36 sono state allineate in un'unica release; poi 2.0.37, 2.0.38, 2.0.39, 2.0.42, 2.0.43, 2.0.44, 2.0.45, 2.0.46, 2.0.47, 2.0.48, 2.0.49, 2.0.50, 2.0.51, 2.0.52 e 2.0.53):
 
+- **Non ancora rilasciato – Diagnostica qualità dati:** nella pagina **Salute dati** una fotografia locale e in sola lettura misura identità prodotti, alias, descrizioni, prezzi normalizzati, policy righe, quadrature, copertura per periodo/fornitore/hotel, alert e duplicati sospetti; export JSON/CSV generati sul PC (vedi «Diagnostica qualità dati»).
 - **2.0.43 – Ricerca per materiali, sinonimi e famiglie:** `carta`/`plastica`… trovano i prodotti fatti di quel materiale (non il cibo avvolto), «bombolone choco» = «choco bombolone», `marmellata` copre marm/confet/confettura, varianti ordinate per gusto e grammatura (vedi sezione dedicata). Include il fix del Report storico che non trovava i prodotti.
 - **2.0.44 – Report storico, tasto Indietro:** dopo aver scelto una variante dall'elenco prodotti, «Indietro» torna all'elenco (anche a più livelli) invece di svuotare la ricerca; senza elenco precedente azzera la ricerca come prima.
 - **2.0.45 – Report storico, scelta della variante:** anche con fatture importate in locale, una ricerca che riguarda gusti o formati diversi (es. «marmellata», «marmellata fragola») mostra prima l'elenco delle varianti (gusto + grammatura) invece di mescolarle in un solo storico; il filtro «carta» lato schermata è stato tolto perché ora decide il backend (un bicchiere di carta è un prodotto di carta).
@@ -318,6 +319,12 @@ Il file `scarica-modelli-ia.bat` resta disponibile nella cartella dell'app per r
 ## Alert
 
 Il dominio supporta alert persistenti per prezzo/anomalie. La pipeline fatture può generare alert quando il prezzo corrente supera in modo rilevante lo storico. Le righe contabili escluse non generano alert prodotto.
+
+## Diagnostica qualità dati
+
+La pagina **Salute dati** include una diagnostica locale e in sola lettura (`GET /api/eye/data-quality`, export `GET /api/eye/data-quality/export?format=json|csv`). Non corregge i dati, non esegue migrazioni, non sincronizza e non contatta servizi esterni; JSON e CSV vengono generati sul PC e scaricati dall'utente.
+
+Misura righe prodotto con/senza `product_id` e spesa coinvolta, alias confermati/non confermati, descrizioni distinte e prodotti canonici, prezzi normalizzati salvati e classificazione ricalcolata con le regole attuali (confrontabile, stimato/ambiguo o non confrontabile), policy delle righe e motivazioni, fatture senza righe, quadrature testata/righe, copertura per anno/mese, fornitore e destinazione hotel, alert per tipo/stato e gruppi di duplicati soltanto sospetti. Una riga senza policy è trattata come prodotto, coerentemente con ricerca e report; le percentuali di spesa usano il valore assoluto di `totale_riga`. Tolleranze di quadratura: 0,02 € per imponibile + IVA contro totale, 0,05 € per somma di tutte le righe contro imponibile. In pagina l'elenco fornitori è limitato ai primi 20 e l'export ai primi 100 per spesa prodotto assoluta, con indicazione esplicita se troncato.
 
 ## Spazio dati separato
 

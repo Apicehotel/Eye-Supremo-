@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Database, HardDrive, RefreshCw, Star } from "lucide-react";
-import { eyeApi } from "../lib/api";
+import { AlertTriangle, CheckCircle2, Database, Download, HardDrive, RefreshCw } from "lucide-react";
+import { euro, eyeApi, eyeBlob } from "../lib/api";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
 
 type Health = {
@@ -14,34 +14,478 @@ type Health = {
   backups: { count: number; latest: { message: string; created_at: string | null }[] };
 };
 
+type CountShare = {
+  rows: number;
+  percent_rows: number;
+  spend_eur: number;
+  absolute_spend_eur: number;
+  percent_spend: number;
+};
+
+type DataQuality = {
+  generated_at: string;
+  duration_ms: number;
+  read_only: boolean;
+  summary: {
+    invoices: number;
+    invoice_rows: number;
+    product_rows: number;
+    product_spend_eur: number;
+    suppliers: number;
+    canonical_products: number;
+    distinct_normalized_descriptions: number;
+  };
+  product_identity: {
+    total_product_rows: number;
+    total_product_spend_eur: number;
+    with_product_id: CountShare;
+    without_product_id: CountShare;
+  };
+  descriptions: {
+    distinct_original_descriptions: number;
+    distinct_normalized_descriptions: number;
+    canonical_products: number;
+    canonical_products_referenced_by_product_rows: number;
+    canonical_products_not_referenced_by_product_rows: number;
+  };
+  aliases: {
+    total: number;
+    confirmed: number;
+    unconfirmed: number;
+    confirmed_percent: number;
+    products_with_aliases: number;
+    products_without_aliases: number;
+  };
+  normalized_prices: {
+    total_product_rows: number;
+    stored_present: { rows: number; percent_rows: number; absolute_spend_eur: number; percent_spend: number };
+    stored_missing_or_zero: { rows: number; percent_rows: number; absolute_spend_eur: number; percent_spend: number };
+    by_stored_unit: { unit: string; rows: number; percent_rows: number }[];
+    recalculated_basis: { basis: string; rows: number; percent_rows: number }[];
+    classification: {
+      classification: string;
+      rows: number;
+      percent_rows: number;
+      absolute_spend_eur: number;
+      percent_spend: number;
+    }[];
+    note: string;
+  };
+  row_policies: {
+    total_rows: number;
+    statuses: {
+      status: string;
+      rows: number;
+      percent_rows: number;
+      spend_eur: number;
+      absolute_spend_eur: number;
+      percent_spend: number;
+      manually_reviewed_rows: number;
+    }[];
+    reasons: { reason: string; status: string; rows: number; absolute_spend_eur: number }[];
+  };
+  invoices: {
+    total_invoices: number;
+    without_rows: number;
+    with_rows: number;
+    reconciliation: {
+      header: Reconciliation;
+      rows: Reconciliation;
+      examples_outside_tolerance: {
+        check: string;
+        invoice_id: number;
+        supplier: string;
+        invoice_number: string;
+        invoice_date: string | null;
+        difference_eur: number;
+        rows: number;
+      }[];
+      examples_truncated: boolean;
+    };
+  };
+  coverage: {
+    by_year: CoverageRow[];
+    by_period: (CoverageRow & { period: string })[];
+    by_supplier: {
+      supplier_id: number;
+      supplier: string;
+      invoices: number;
+      rows: number;
+      product_rows: number;
+      first_invoice_date: string | null;
+      last_invoice_date: string | null;
+      product_spend_eur: number;
+    }[];
+    suppliers_total: number;
+    suppliers_truncated: boolean;
+    by_hotel_destination: {
+      hotel_code: string | null;
+      hotel: string;
+      invoices: number;
+      rows: number;
+      product_rows: number;
+      product_spend_eur: number;
+    }[];
+  };
+  alerts: {
+    total: number;
+    unread: number;
+    unresolved: number;
+    groups: { kind: string; severity: string; is_read: boolean; resolved: boolean; count: number }[];
+  };
+  suspected_duplicates: {
+    note: string;
+    same_file_hash: DuplicateGroup;
+    same_supplier_number_date_total: DuplicateGroup;
+  };
+};
+
+type Reconciliation = {
+  definition: string;
+  tolerance_eur: number;
+  checked: number;
+  within_tolerance: number;
+  outside_tolerance: number;
+  insufficient_data: number;
+  total_absolute_difference_eur: number;
+  max_absolute_difference_eur: number;
+};
+
+type CoverageRow = {
+  year: number;
+  invoices: number;
+  rows: number;
+  product_rows: number;
+  invoice_total_eur: number;
+  product_spend_eur: number;
+};
+
+type DuplicateGroup = {
+  groups: number;
+  invoices_involved: number;
+  examples: {
+    invoice_id: number;
+    supplier: string;
+    invoice_number: string;
+    invoice_date: string | null;
+    total_eur: number;
+  }[];
+  examples_truncated: boolean;
+};
+
+const number = (value: number) => value.toLocaleString("it-IT");
+const percent = (value: number) => `${value.toLocaleString("it-IT", { maximumFractionDigits: 2 })}%`;
+
+const policyLabel = (status: string) => ({
+  product: "Prodotto",
+  accounting_excluded: "Esclusa dalle analisi",
+  review: "Da verificare",
+  missing_policy_effective_product: "Senza policy (trattata come prodotto)",
+}[status] || status);
+
+const classificationLabel = (classification: string) => ({
+  comparable_by_current_rules: "Confrontabile con le regole attuali",
+  estimated_ambiguous: "Stimato / ambiguo",
+  not_comparable: "Non confrontabile",
+}[classification] || classification);
+
+const basisLabel = (basis: string) => ({
+  unit: "Unità già kg/l",
+  content: "Contenuto in descrizione",
+  count: "Numero pezzi",
+  raw: "Prezzo grezzo",
+}[basis] || basis);
+
 function when(value: string | null | undefined) {
   return value ? new Date(value).toLocaleString("it-IT") : "Mai rilevato";
 }
 
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function DataHealth() {
   const [data, setData] = useState<Health>();
+  const [quality, setQuality] = useState<DataQuality>();
   const [error, setError] = useState("");
+  const [qualityError, setQualityError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [exporting, setExporting] = useState<"json" | "csv" | "">("");
+
   async function load() {
     setBusy(true);
-    try { setData(await eyeApi<Health>("/data-health")); setError(""); }
-    catch (e) { setError(e instanceof Error ? e.message : "Salute dati non disponibile"); }
-    finally { setBusy(false); }
+    const [healthResult, qualityResult] = await Promise.allSettled([
+      eyeApi<Health>("/data-health"),
+      eyeApi<DataQuality>("/data-quality"),
+    ]);
+    if (healthResult.status === "fulfilled") {
+      setData(healthResult.value);
+      setError("");
+    } else {
+      setError(healthResult.reason instanceof Error ? healthResult.reason.message : "Salute dati non disponibile");
+    }
+    if (qualityResult.status === "fulfilled") {
+      setQuality(qualityResult.value);
+      setQualityError("");
+    } else {
+      setQuality(undefined);
+      setQualityError(
+        qualityResult.reason instanceof Error
+          ? qualityResult.reason.message
+          : "Diagnostica qualità dati non disponibile",
+      );
+    }
+    setBusy(false);
   }
+
+  async function exportQuality(format: "json" | "csv") {
+    setExporting(format);
+    setQualityError("");
+    try {
+      const blob = await eyeBlob(`/data-quality/export?format=${format}`);
+      downloadBlob(blob, `eye-supremo-qualita-dati.${format}`);
+    } catch (e) {
+      setQualityError(e instanceof Error ? e.message : "Export non riuscito");
+    } finally {
+      setExporting("");
+    }
+  }
+
   useEffect(() => { load(); }, []);
-  if (error) return <section className="panel" role="alert"><p>{error}</p><button className="primary-btn" onClick={load}>Riprova</button></section>;
+  if (error && !data) {
+    return <section className="panel" role="alert"><p>{error}</p><button className="primary-btn" onClick={load}>Riprova</button></section>;
+  }
   if (!data) return <Loading />;
+
   const local = data.local_records;
+  const reconciliationOutside = quality
+    ? quality.invoices.reconciliation.header.outside_tolerance +
+      quality.invoices.reconciliation.rows.outside_tolerance
+    : 0;
+  const duplicateGroups = quality
+    ? quality.suspected_duplicates.same_file_hash.groups +
+      quality.suspected_duplicates.same_supplier_number_date_total.groups
+    : 0;
+
   return <>
     <PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione">
       <button className="secondary-btn" onClick={load} disabled={busy}><RefreshCw size={15} />{busy ? "Aggiornamento…" : "Aggiorna"}</button>
     </PageHeader>
+
     <section className="data-health-grid">
-      <article className="kpi"><Database /><div><span>Record locali</span><strong>{local.total.toLocaleString("it-IT")}</strong><small>fatture, righe, prodotti, fornitori e recensioni valide</small></div></article>
-      <article className="kpi"><CheckCircle2 /><div><span>Record sincronizzati</span><strong>{data.synchronized.total.toLocaleString("it-IT")}</strong><small>{data.synchronized.reviews} recensioni · {data.synchronized.invoices} fatture</small></div></article>
+      <article className="kpi"><Database /><div><span>Record locali</span><strong>{number(local.total)}</strong><small>fatture, righe, prodotti, fornitori e recensioni valide</small></div></article>
+      <article className="kpi"><CheckCircle2 /><div><span>Record sincronizzati</span><strong>{number(data.synchronized.total)}</strong><small>{data.synchronized.reviews} recensioni · {data.synchronized.invoices} fatture</small></div></article>
       <article className="kpi"><HardDrive /><div><span>Coda locale</span><strong>{data.sync.queued}</strong><small>{data.sync.supabase_configured ? "in attesa o da verificare" : "Supabase non indispensabile"}</small></div></article>
       <article className="kpi"><AlertTriangle /><div><span>Errori import / conflitti</span><strong>{data.imports.errors} / {data.sync.conflicts}</strong><small>richiedono controllo</small></div></article>
     </section>
+
+    <section className="panel data-quality-panel">
+      <div className="panel-title data-quality-title">
+        <div>
+          <h2>Diagnostica qualità dati</h2>
+          <p className="health-note">
+            Fotografia in sola lettura dell’archivio locale. Non corregge, non sincronizza e non invia dati all’esterno.
+            {quality && <> Generata il {when(quality.generated_at)} in {number(Math.round(quality.duration_ms))} ms.</>}
+          </p>
+        </div>
+        <div className="button-row">
+          <button className="secondary-btn" disabled={!quality || Boolean(exporting)} onClick={() => exportQuality("json")}>
+            <Download size={15} />{exporting === "json" ? "Preparazione…" : "Export JSON"}
+          </button>
+          <button className="secondary-btn" disabled={!quality || Boolean(exporting)} onClick={() => exportQuality("csv")}>
+            <Download size={15} />{exporting === "csv" ? "Preparazione…" : "Export CSV"}
+          </button>
+        </div>
+      </div>
+
+      {qualityError && <p className="data-quality-error" role="alert">{qualityError}</p>}
+      {!quality && !qualityError && <Loading />}
+      {quality && <>
+        <section className="data-health-grid data-quality-kpis">
+          <article className="kpi"><div><span>Righe prodotto con identità</span><strong>{percent(quality.product_identity.with_product_id.percent_rows)}</strong><small>{number(quality.product_identity.with_product_id.rows)} su {number(quality.product_identity.total_product_rows)} righe · {euro(quality.product_identity.with_product_id.spend_eur)}</small></div></article>
+          <article className="kpi"><div><span>Senza product_id</span><strong>{number(quality.product_identity.without_product_id.rows)}</strong><small>{percent(quality.product_identity.without_product_id.percent_rows)} delle righe · {euro(quality.product_identity.without_product_id.spend_eur)}</small></div></article>
+          <article className="kpi"><div><span>Prezzo normalizzato presente</span><strong>{percent(quality.normalized_prices.stored_present.percent_rows)}</strong><small>{number(quality.normalized_prices.stored_present.rows)} righe · mancano {number(quality.normalized_prices.stored_missing_or_zero.rows)}</small></div></article>
+          <article className="kpi"><div><span>Controlli da verificare</span><strong>{number(reconciliationOutside + duplicateGroups + quality.invoices.without_rows)}</strong><small>{number(reconciliationOutside)} quadrature fuori tolleranza · {number(duplicateGroups)} gruppi duplicati sospetti · {number(quality.invoices.without_rows)} fatture senza righe</small></div></article>
+        </section>
+
+        <section className="dashboard-grid data-health-columns">
+          <article className="panel">
+            <div className="panel-title"><h2>Identità prodotti</h2><Status tone={quality.product_identity.without_product_id.rows ? "warn" : "ok"}>{percent(quality.product_identity.with_product_id.percent_rows)} collegato</Status></div>
+            <div className="health-list">
+              <div><span>Righe prodotto</span><b>{number(quality.product_identity.total_product_rows)}</b></div>
+              <div><span>Spesa righe prodotto</span><b>{euro(quality.product_identity.total_product_spend_eur)}</b></div>
+              <div><span>Descrizioni originali distinte</span><b>{number(quality.descriptions.distinct_original_descriptions)}</b></div>
+              <div><span>Descrizioni normalizzate distinte</span><b>{number(quality.descriptions.distinct_normalized_descriptions)}</b></div>
+              <div><span>Prodotti canonici</span><b>{number(quality.descriptions.canonical_products)}</b></div>
+              <div><span>Canonici citati dalle righe</span><b>{number(quality.descriptions.canonical_products_referenced_by_product_rows)}</b></div>
+              <div><span>Canonici non citati</span><b>{number(quality.descriptions.canonical_products_not_referenced_by_product_rows)}</b></div>
+              <div><span>Alias confermati / totali</span><b>{number(quality.aliases.confirmed)} / {number(quality.aliases.total)}</b></div>
+              <div><span>Alias non confermati</span><b>{number(quality.aliases.unconfirmed)}</b></div>
+              <div><span>Prodotti senza alias</span><b>{number(quality.aliases.products_without_aliases)}</b></div>
+            </div>
+          </article>
+
+          <article className="panel">
+            <div className="panel-title"><h2>Prezzi normalizzati</h2><Status tone={quality.normalized_prices.stored_missing_or_zero.rows ? "warn" : "ok"}>{percent(quality.normalized_prices.stored_present.percent_rows)} presente</Status></div>
+            <div className="table-wrap data-quality-table-wrap">
+              <table className="data-quality-table">
+                <thead><tr><th>Classificazione ricalcolata</th><th>Righe</th><th>Quota</th><th>Spesa assoluta</th></tr></thead>
+                <tbody>
+                  {quality.normalized_prices.classification.map(item => (
+                    <tr key={item.classification}>
+                      <td>{classificationLabel(item.classification)}</td>
+                      <td>{number(item.rows)}</td>
+                      <td>{percent(item.percent_rows)}</td>
+                      <td>{euro(item.absolute_spend_eur)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="health-note">{quality.normalized_prices.note}</p>
+            <p className="health-note">
+              Basi: {quality.normalized_prices.recalculated_basis.map(item => `${basisLabel(item.basis)} ${number(item.rows)}`).join(" · ") || "nessuna"}.
+              Unità salvate: {quality.normalized_prices.by_stored_unit.map(item => `${item.unit} ${number(item.rows)}`).join(" · ") || "nessuna"}.
+            </p>
+          </article>
+        </section>
+
+        <section className="dashboard-grid data-health-columns">
+          <article className="panel">
+            <div className="panel-title"><h2>Policy delle righe</h2><span>{number(quality.row_policies.total_rows)} righe</span></div>
+            <div className="table-wrap data-quality-table-wrap">
+              <table className="data-quality-table">
+                <thead><tr><th>Stato</th><th>Righe</th><th>Quota</th><th>Spesa</th><th>Revisionate</th></tr></thead>
+                <tbody>
+                  {quality.row_policies.statuses.map(item => (
+                    <tr key={item.status}>
+                      <td>{policyLabel(item.status)}</td>
+                      <td>{number(item.rows)}</td>
+                      <td>{percent(item.percent_rows)}</td>
+                      <td>{euro(item.spend_eur)}</td>
+                      <td>{number(item.manually_reviewed_rows)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {quality.row_policies.reasons.length > 0 && <p className="health-note">
+              Motivazioni: {quality.row_policies.reasons.slice(0, 8).map(item => `${item.reason} (${number(item.rows)})`).join(" · ")}
+              {quality.row_policies.reasons.length > 8 ? " · altre nell’export" : ""}
+            </p>}
+          </article>
+
+          <article className="panel">
+            <div className="panel-title"><h2>Fatture, alert e duplicati sospetti</h2><Status tone={reconciliationOutside || duplicateGroups ? "warn" : "ok"}>{reconciliationOutside || duplicateGroups ? "Da verificare" : "Nessun segnale"}</Status></div>
+            <div className="health-list">
+              <div><span>Fatture totali / senza righe</span><b>{number(quality.invoices.total_invoices)} / {number(quality.invoices.without_rows)}</b></div>
+              <div><span>Quadratura testata fuori tolleranza</span><b>{number(quality.invoices.reconciliation.header.outside_tolerance)} su {number(quality.invoices.reconciliation.header.checked)}</b></div>
+              <div><span>Quadratura righe fuori tolleranza</span><b>{number(quality.invoices.reconciliation.rows.outside_tolerance)} su {number(quality.invoices.reconciliation.rows.checked)}</b></div>
+              <div><span>Alert non letti / non risolti</span><b>{number(quality.alerts.unread)} / {number(quality.alerts.unresolved)}</b></div>
+              <div><span>Stesso hash file</span><b>{number(quality.suspected_duplicates.same_file_hash.groups)} gruppi</b></div>
+              <div><span>Stesso fornitore, numero, data e totale</span><b>{number(quality.suspected_duplicates.same_supplier_number_date_total.groups)} gruppi</b></div>
+            </div>
+            <p className="health-note">
+              Tolleranze: testata {euro(quality.invoices.reconciliation.header.tolerance_eur)}, righe {euro(quality.invoices.reconciliation.rows.tolerance_eur)}.
+              {" "}{quality.suspected_duplicates.note}
+            </p>
+            {quality.invoices.reconciliation.examples_outside_tolerance.length > 0 && (
+              <div className="table-wrap data-quality-table-wrap">
+                <table className="data-quality-table">
+                  <thead><tr><th>Esempio fuori tolleranza</th><th>Data</th><th>Differenza</th></tr></thead>
+                  <tbody>
+                    {quality.invoices.reconciliation.examples_outside_tolerance.slice(0, 8).map((item, index) => (
+                      <tr key={`${item.check}-${item.invoice_id}-${index}`}>
+                        <td>{item.supplier} · {item.invoice_number}</td>
+                        <td>{item.invoice_date || "—"}</td>
+                        <td>{euro(item.difference_eur)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </article>
+        </section>
+
+        <section className="dashboard-grid data-health-columns">
+          <article className="panel">
+            <div className="panel-title"><h2>Copertura per periodo</h2><span>{number(quality.coverage.by_period.length)} mesi</span></div>
+            <div className="table-wrap data-quality-table-wrap data-quality-scroll">
+              <table className="data-quality-table">
+                <thead><tr><th>Periodo</th><th>Fatture</th><th>Righe prodotto</th><th>Totale fatture</th><th>Spesa prodotto</th></tr></thead>
+                <tbody>
+                  {[...quality.coverage.by_period].reverse().slice(0, 24).map(item => (
+                    <tr key={item.period}>
+                      <td>{item.period}</td>
+                      <td>{number(item.invoices)}</td>
+                      <td>{number(item.product_rows)}</td>
+                      <td>{euro(item.invoice_total_eur)}</td>
+                      <td>{euro(item.product_spend_eur)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {quality.coverage.by_period.length > 24 && <p className="health-note">In pagina gli ultimi 24 mesi; l’export contiene tutto lo storico.</p>}
+          </article>
+
+          <article className="panel">
+            <div className="panel-title"><h2>Destinazione hotel</h2><span>Archivio unico Apice</span></div>
+            <div className="table-wrap data-quality-table-wrap">
+              <table className="data-quality-table">
+                <thead><tr><th>Destinazione</th><th>Fatture</th><th>Righe prodotto</th><th>Spesa prodotto</th></tr></thead>
+                <tbody>
+                  {quality.coverage.by_hotel_destination.map(item => (
+                    <tr key={item.hotel_code || "unassigned"}>
+                      <td>{item.hotel}</td>
+                      <td>{number(item.invoices)}</td>
+                      <td>{number(item.product_rows)}</td>
+                      <td>{euro(item.product_spend_eur)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="health-note">La destinazione è facoltativa: le fatture non assegnate restano nell’archivio unico.</p>
+          </article>
+        </section>
+
+        <section className="panel">
+          <div className="panel-title">
+            <h2>Copertura fornitori</h2>
+            <span>{number(Math.min(20, quality.coverage.by_supplier.length))} di {number(quality.coverage.suppliers_total)} in pagina</span>
+          </div>
+          <div className="table-wrap data-quality-table-wrap data-quality-scroll">
+            <table className="data-quality-table">
+              <thead><tr><th>Fornitore</th><th>Fatture</th><th>Righe prodotto</th><th>Prima fattura</th><th>Ultima fattura</th><th>Spesa prodotto</th></tr></thead>
+              <tbody>
+                {quality.coverage.by_supplier.slice(0, 20).map(item => (
+                  <tr key={item.supplier_id}>
+                    <td>{item.supplier}</td>
+                    <td>{number(item.invoices)}</td>
+                    <td>{number(item.product_rows)}</td>
+                    <td>{item.first_invoice_date || "—"}</td>
+                    <td>{item.last_invoice_date || "—"}</td>
+                    <td>{euro(item.product_spend_eur)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="health-note">
+            Ordinati per spesa prodotto assoluta. L’export contiene fino a 100 fornitori
+            {quality.coverage.suppliers_truncated ? " e segnala che l’elenco è troncato" : ""}.
+          </p>
+        </section>
+      </>}
+    </section>
+
     <section className="dashboard-grid data-health-columns">
       <article className="panel"><div className="panel-title"><h2>Archivio locale</h2><Status tone="ok">Fonte PC</Status></div><div className="health-list"><div><span>Fatture</span><b>{local.invoices}</b></div><div><span>Righe fattura</span><b>{local.invoice_rows}</b></div><div><span>Prodotti</span><b>{local.products}</b></div><div><span>Fornitori</span><b>{local.suppliers}</b></div><div><span>Recensioni grezze</span><b>{local.reviews_raw}</b></div><div><span>Recensioni valide</span><b>{local.reviews_valid}</b></div></div></article>
       <article className="panel"><div className="panel-title"><h2>Recensioni da completare</h2><Status tone={data.reviews.without_room || data.reviews.without_rating ? "warn" : "ok"}>{data.reviews.without_room || data.reviews.without_rating ? "Da verificare" : "Completo"}</Status></div><div className="health-list"><div><span>Senza camera</span><b>{data.reviews.without_room}</b></div><div><span>Senza voto</span><b>{data.reviews.without_rating}</b></div></div><p className="health-note">Questi record restano disponibili, ma sono esclusi solo dalle analisi che richiedono quel campo.</p></article>
