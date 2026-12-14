@@ -110,10 +110,19 @@ export function Shell({
   useEffect(() => {
     if (supabaseOnline) return;
     let cancelled = false;
-    eyeApi<any>("/product-identity/summary").then((result) => {
-      if (!cancelled) setReviewOpenCount(result?.queue?.open || 0);
-    }).catch(() => {});
-    return () => { cancelled = true; };
+    const refresh = () => {
+      eyeApi<any>("/product-identity/summary").then((result) => {
+        if (!cancelled) setReviewOpenCount(result?.queue?.open || 0);
+      }).catch(() => {});
+    };
+    refresh();
+    window.addEventListener("eye-product-review-changed", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("eye-product-review-changed", refresh);
+      window.removeEventListener("focus", refresh);
+    };
   }, [page]);
   const [reviewView, setReviewView] = useState<"overview" | "ranking" | "reviews" | "anonymous" | "anonymous-ranking" | "online" | "history" | "room-averages">("overview");
   const visibleNav = nav.filter(

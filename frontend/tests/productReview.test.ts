@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   decisionPayload,
+  decisionPayloadSignature,
   identityModeLabel,
   newIdempotencyKey,
   reviewActionLabel,
+  reviewCaseActionable,
+  reviewPaginationLabel,
   reviewQueueQuery,
 } from "../src/lib/productReview.ts";
 
@@ -46,7 +49,54 @@ test("payload decisione conserva versione e idempotenza", () => {
     snooze_days: 7,
     reason: "controllo",
     product: undefined,
+    preview_token: undefined,
     idempotency_key: "review:test",
   });
   assert.ok(newIdempotencyKey().length <= 120);
+});
+
+test("target manuale e prodotto non trapelano nelle altre azioni", () => {
+  for (const action of ["same", "variants", "different", "create", "snooze"] as const) {
+    const payload = decisionPayload({
+      action,
+      expectedVersion: 2,
+      targetProductId: 99,
+      snoozeDays: 7,
+      product: { name: "Inventato" },
+      previewToken: "token",
+      idempotencyKey: "review:leak",
+    });
+    assert.equal(payload.target_product_id, undefined);
+    assert.equal(payload.preview_token, "token");
+    if (action !== "create" && action !== "variants") {
+      assert.equal(payload.product, undefined);
+    }
+    if (action !== "snooze") assert.equal(payload.snooze_days, undefined);
+  }
+  assert.equal(
+    decisionPayload({
+      action: "assign",
+      expectedVersion: 2,
+      targetProductId: 99,
+      idempotencyKey: "review:assign",
+    }).target_product_id,
+    99,
+  );
+});
+
+test("signature payload, stati azionabili e paginazione", () => {
+  assert.equal(
+    decisionPayloadSignature({ b: 2, a: { d: 4, c: 3 } }),
+    decisionPayloadSignature({ a: { c: 3, d: 4 }, b: 2 }),
+  );
+  assert.notEqual(
+    decisionPayloadSignature({ reason: "uno" }),
+    decisionPayloadSignature({ reason: "due" }),
+  );
+  assert.equal(reviewCaseActionable({ status: "open" }, "shadow"), true);
+  assert.equal(reviewCaseActionable({ status: "resolved" }, "shadow"), false);
+  assert.equal(reviewCaseActionable({ status: "stale" }, "on"), false);
+  assert.equal(reviewCaseActionable({ status: "open" }, "off"), false);
+  assert.equal(reviewPaginationLabel(50, 50), "50–50 di 50");
+  assert.equal(reviewPaginationLabel(0, 0), "0 casi");
 });

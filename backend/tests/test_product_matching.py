@@ -1467,3 +1467,65 @@ def test_import_during_full_rebuild_is_queued_not_blocked(db, monkeypatch):
         time.sleep(0.05)
     assert match is not None
     assert _evidence(match)["band"] == "auto_high"
+
+
+def test_snooze_updates_impact_transfers_candidate_and_expires(db):
+    from datetime import datetime, timedelta
+
+    supplier = _supplier(db)
+    candidate = _complete_product(db)
+    _row(db, supplier, "Succo Marca Test fragola 200 ml x 1", total="20.00")
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    rebuild_product_candidates(db)
+    item = db.scalar(select(ProductReviewItem))
+    until = datetime.now() + timedelta(days=30)
+    item.status = "snoozed"
+    item.snoozed_until = until
+    db.commit()
+    _row(
+        db, supplier, "Succo Marca Test fragola 200 ml x 1",
+        total="7.00", invoice_date=date(2026, 2, 1),
+    )
+    db.commit()
+    rebuild_product_candidates(db)
+    db.refresh(item)
+    assert item.status == "snoozed"
+    assert item.snoozed_until == until
+    assert item.impact_rows == 2
+    assert item.impact_spend_eur == Decimal("27.00")
+
+    candidate.status = "inactive"
+    replacement = _complete_product(db)
+    db.commit()
+    rebuild_product_candidates(db)
+    db.refresh(item)
+    assert item.candidate_product_id == replacement.id
+    assert item.status == "snoozed"
+    assert item.snoozed_until == until
+    assert db.scalars(
+        select(ProductReviewItem).where(ProductReviewItem.status == "open")
+    ).all() == []
+
+    item.snoozed_until = datetime.now() - timedelta(minutes=1)
+    db.commit()
+    rebuild_product_candidates(db)
+    db.refresh(item)
+    assert item.status == "open"
+    assert item.snoozed_until is None
+
+
+def test_matcher_alias_keeps_normalized_beyond_300_chars(db):
+    supplier = _supplier(db)
+    long_name = "Prodotto inventato " + ("parola " * 60) + "fragola 200 ml"
+    _complete_product(db, long_name)
+    _row(db, supplier, long_name)
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    rebuild_product_candidates(db)
+    alias = db.scalar(
+        select(ProductAlias).where(ProductAlias.method == "matcher")
+    )
+    assert alias is not None
+    assert alias.normalized == normalize_text(long_name)
+    assert len(alias.normalized) > 300

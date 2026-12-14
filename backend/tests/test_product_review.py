@@ -32,14 +32,15 @@ def _supplier(db):
 
 
 def _product(db, name, **kwargs):
-    product = Product(
-        nome_canonico=name,
-        nome_normalizzato=normalize_text(name),
-        status="active",
-        identity_state="confirmed",
-        source="manual",
-        **kwargs,
-    )
+    values = {
+        "nome_canonico": name,
+        "nome_normalizzato": normalize_text(name),
+        "status": "active",
+        "identity_state": "confirmed",
+        "source": "manual",
+    }
+    values.update(kwargs)
+    product = Product(**values)
     db.add(product)
     db.flush()
     return product
@@ -145,13 +146,16 @@ def _case(db, *, mode="shadow", candidate_name="Succo Marca Test fragola 200 ml"
     return supplier, candidate, rows, alias, item
 
 
-def _payload(item, action="same", key="review:test-1", **kwargs):
-    return {
+def _payload(db, item, action="same", key="review:test-1", **kwargs):
+    payload = {
         "action": action,
         "expected_version": item.version,
         "idempotency_key": key,
         **kwargs,
     }
+    preview = preview_decision(db, item, payload)
+    payload["preview_token"] = preview["preview_token"]
+    return payload
 
 
 def test_off_blocks_preview_and_decisions(db):
@@ -160,7 +164,7 @@ def test_off_blocks_preview_and_decisions(db):
         preview_decision(db, item, {"action": "same"})
     assert preview_error.value.code == "identity_mode_off"
     with pytest.raises(ReviewError):
-        apply_decision(db, item, _payload(item), actor="sviluppatore")
+        apply_decision(db, item, _payload(db, item), actor="sviluppatore")
     assert db.scalar(select(func.count()).select_from(ProductMatchDecision)) == 0
 
 
@@ -176,13 +180,14 @@ def test_shadow_same_preview_idempotency_version_and_undo(db):
         apply_decision(
             db,
             item,
-            {**_payload(item, key="review:stale"), "expected_version": 99},
+            {**_payload(db, item, key="review:stale"), "expected_version": 99},
             actor="sviluppatore",
         )
     assert version_error.value.code == "version_conflict"
     db.rollback()
 
-    result = apply_decision(db, item, _payload(item), actor="sviluppatore")
+    payload = _payload(db, item)
+    result = apply_decision(db, item, payload, actor="sviluppatore")
     decision_id = result["decision"]["id"]
     assert result["case_status"] == "resolved"
     db.refresh(alias)
@@ -198,7 +203,7 @@ def test_shadow_same_preview_idempotency_version_and_undo(db):
         assert match.product_id == candidate.id
         assert match.decided_by == "sviluppatore"
 
-    replay = apply_decision(db, item, _payload(item), actor="sviluppatore")
+    replay = apply_decision(db, item, payload, actor="sviluppatore")
     assert replay["idempotent_replay"] is True
     assert db.scalar(select(func.count()).select_from(ProductMatchDecision)) == 1
 
@@ -223,7 +228,7 @@ def test_on_same_fills_rows_and_legacy_groups_then_undo(db):
     db.commit()
     preview = preview_decision(db, item, {"action": "same"})
     assert preview["legacy_groups_will_update"] is True
-    result = apply_decision(db, item, _payload(item), actor="supremo")
+    result = apply_decision(db, item, _payload(db, item), actor="supremo")
     for row in rows:
         db.refresh(row)
         assert row.product_id == candidate.id
@@ -251,7 +256,7 @@ def test_variants_creates_distinct_source_product_and_relationship(db):
     result = apply_decision(
         db,
         item,
-        _payload(item, action="variants", product={"name": "Succo Marca Test fragola 20 cl variante"}),
+        _payload(db, item, action="variants", product={"name": "Succo Marca Test fragola 20 cl variante"}),
         actor="sviluppatore",
     )
     source_id = result["decision"]["product_id"]
@@ -279,7 +284,7 @@ def test_variants_creates_distinct_source_product_and_relationship(db):
 def test_different_rejected_alias_prevents_reproposal(db):
     _supplier_obj, candidate, rows, alias, item = _case(db, mode="shadow")
     apply_decision(
-        db, item, _payload(item, action="different"), actor="sviluppatore"
+        db, item, _payload(db, item, action="different"), actor="sviluppatore"
     )
     db.refresh(alias)
     db.refresh(item)
@@ -306,7 +311,7 @@ def test_snooze_expiry_assign_create_and_api_roles(db, client):
     apply_decision(
         db,
         item,
-        _payload(item, action="snooze", snooze_days=7),
+        _payload(db, item, action="snooze", snooze_days=7),
         actor="sviluppatore",
     )
     response = client.get("/api/eye/product-identity/review-queue?status=open")
@@ -330,7 +335,7 @@ def test_snooze_expiry_assign_create_and_api_roles(db, client):
     result = apply_decision(
         db,
         item,
-        _payload(item, action="assign", key="review:assign", target_product_id=manual.id),
+        _payload(db, item, action="assign", key="review:assign", target_product_id=manual.id),
         actor="sviluppatore",
     )
     assert result["decision"]["product_id"] == manual.id
@@ -342,6 +347,7 @@ def test_create_product_from_queue_and_standalone(db):
         db,
         item,
         _payload(
+            db,
             item,
             action="create",
             product={"name": "Succo Nuovo Inventato fragola 200 ml"},
@@ -371,7 +377,7 @@ def test_create_product_from_queue_and_standalone(db):
 
 
 def test_undo_blocked_by_dependent_decision(db):
-    _supplier_obj, _candidate, _rows, _alias, item = _case(db, mode="shadow")
+    _supplier_obj, _candidate, _rows, _alias, item = _case(db, mode="on")
     created = create_product(
         db,
         {"name": "Prodotto Dipendente Inventato"},
@@ -382,6 +388,7 @@ def test_undo_blocked_by_dependent_decision(db):
         db,
         item,
         _payload(
+            db,
             item,
             action="assign",
             key="review:dependent",
@@ -420,7 +427,7 @@ def test_human_alias_conflict_rolls_back_decision(db):
     )
     db.commit()
     with pytest.raises(ReviewError) as conflict:
-        apply_decision(db, item, _payload(item), actor="sviluppatore")
+        apply_decision(db, item, _payload(db, item), actor="sviluppatore")
     assert conflict.value.code == "alias_conflict"
     db.rollback()
     db.refresh(item)
@@ -432,13 +439,13 @@ def test_mode_transition_syncs_human_links_and_api_history_undo(db, client):
     _supplier_obj, candidate, rows, _alias, item = _case(db, mode="shadow")
     preview = client.post(
         f"/api/eye/product-identity/review-queue/{item.id}/preview",
-        json={"action": "same"},
+        json={"action": "same", "expected_version": item.version},
     )
     assert preview.status_code == 200
     assert preview.json()["changed_rows"] == 2
     decided = client.post(
         f"/api/eye/product-identity/review-queue/{item.id}/decisions",
-        json=_payload(item, key="review:api-mode"),
+        json=_payload(db, item, key="review:api-mode"),
     )
     assert decided.status_code == 200
     decision_id = decided.json()["decision"]["id"]
@@ -478,3 +485,506 @@ def test_mode_transition_syncs_human_links_and_api_history_undo(db, client):
     assert undone.status_code == 200
     db.refresh(item)
     assert item.status == "open"
+
+
+def _match_for(db, row):
+    return db.scalar(
+        select(InvoiceRowMatch).where(InvoiceRowMatch.invoice_row_id == row.id)
+    )
+
+
+def _set_matcher_fill(db, rows, product):
+    for row in rows:
+        row.product_id = product.id
+        match = _match_for(db, row)
+        match.product_id = product.id
+        match.status = "confirmed"
+        match.method = "deterministic_text"
+        match.decided_by = "system"
+        match.evidence_json = json.dumps(
+            {
+                "source": "product_matcher",
+                "filled_product_id": True,
+                "filled_by": "product_identity_v1",
+            }
+        )
+    db.commit()
+
+
+def test_concurrent_sessions_second_decision_conflicts(db):
+    from app.database import SessionLocal
+
+    _supplier_obj, _candidate, _rows, _alias, item = _case(db, mode="shadow")
+    first_payload = _payload(db, item, action="snooze", key="review:race-1", snooze_days=7)
+    second_payload = _payload(db, item, action="different", key="review:race-2")
+    other = SessionLocal()
+    try:
+        other_item = other.get(ProductReviewItem, item.id)
+        apply_decision(db, item, first_payload, actor="sviluppatore")
+        with pytest.raises(ReviewError) as conflict:
+            apply_decision(other, other_item, second_payload, actor="supremo")
+        assert conflict.value.code == "version_conflict"
+        other.rollback()
+    finally:
+        other.close()
+    db.refresh(item)
+    assert item.status == "snoozed"
+
+
+def test_preview_token_binds_payload_mode_and_target_leak(db):
+    from app.product_review import set_identity_mode
+
+    _supplier_obj, candidate, _rows, _alias, item = _case(db, mode="shadow")
+    preview = preview_decision(
+        db, item, {"action": "same", "expected_version": item.version}
+    )
+    assert preview["mode"] == "shadow"
+    assert preview["source_name"]
+    assert preview["target_name"] == candidate.nome_canonico
+    payload = _payload(db, item, key="review:preview-bind")
+    with pytest.raises(ReviewError) as stale:
+        apply_decision(db, item, {**payload, "reason": "diversa"}, actor="sviluppatore")
+    assert stale.value.code == "stale_preview"
+    db.rollback()
+    with pytest.raises(ReviewError) as missing:
+        apply_decision(
+            db,
+            item,
+            {key: value for key, value in payload.items() if key != "preview_token"},
+            actor="sviluppatore",
+        )
+    assert missing.value.code == "preview_token_required"
+    db.rollback()
+    with pytest.raises(ReviewError) as leak:
+        preview_decision(
+            db,
+            item,
+            {"action": "same", "target_product_id": candidate.id},
+        )
+    assert leak.value.code == "target_not_allowed"
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:preview-bind")
+    with pytest.raises(ReviewError) as mode_stale:
+        apply_decision(db, item, payload, actor="sviluppatore")
+    assert mode_stale.value.code == "stale_preview"
+    db.rollback()
+
+
+def test_idempotency_payload_conflicts_and_replay_after_undo(db):
+    from app.product_review import set_identity_mode
+
+    _supplier_obj, _candidate, _rows, _alias, item = _case(db, mode="shadow")
+    payload = _payload(db, item, key="review:idem")
+    result = apply_decision(db, item, payload, actor="sviluppatore")
+    with pytest.raises(ReviewError) as conflict:
+        apply_decision(db, item, {**payload, "reason": "altro"}, actor="sviluppatore")
+    assert conflict.value.code == "idempotency_conflict"
+    db.rollback()
+    decision = db.get(ProductMatchDecision, result["decision"]["id"])
+    undo_decision(db, decision, actor="sviluppatore", idempotency_key="undo:idem")
+    with pytest.raises(ReviewError) as undone:
+        apply_decision(db, item, payload, actor="sviluppatore")
+    assert undone.value.code == "idempotency_decision_undone"
+    db.rollback()
+
+    created = create_product(
+        db, {"name": "Prodotto Idempotenza Uno"}, actor="sviluppatore",
+        idempotency_key="create:idem",
+    )
+    with pytest.raises(ReviewError) as create_conflict:
+        create_product(
+            db, {"name": "Prodotto Idempotenza Due"}, actor="sviluppatore",
+            idempotency_key="create:idem",
+        )
+    assert create_conflict.value.code == "idempotency_conflict"
+    db.rollback()
+    create_decision = db.get(ProductMatchDecision, created["decision"]["id"])
+    undo_decision(db, create_decision, actor="sviluppatore", idempotency_key="undo:create-idem")
+    with pytest.raises(ReviewError) as create_undone:
+        create_product(
+            db, {"name": "Prodotto Idempotenza Uno"}, actor="sviluppatore",
+            idempotency_key="create:idem",
+        )
+    assert create_undone.value.code == "idempotency_decision_undone"
+    db.rollback()
+
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:idem")
+    with pytest.raises(ReviewError) as mode_conflict:
+        set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:idem")
+    assert mode_conflict.value.code == "idempotency_conflict"
+    db.rollback()
+
+
+def test_different_preserves_correct_alias_and_then_assign_works(db):
+    supplier, candidate, rows, alias, item = _case(db, mode="shadow")
+    correct = _product(db, "Succo Corretto Inventato fragola 200 ml")
+    correct_alias = ProductAlias(
+        product_id=correct.id,
+        supplier_id=supplier.id,
+        descrizione=rows[0].descrizione_originale,
+        normalized=normalize_text(rows[0].descrizione_originale),
+        supplier_code="ABC-1",
+        supplier_code_normalized="ABC-1",
+        scope="supplier",
+        status="confirmed",
+        confirmed=True,
+        method="matcher",
+        algorithm_version="matcher-v3",
+    )
+    db.add(correct_alias)
+    db.commit()
+    apply_decision(db, item, _payload(db, item, action="different", key="review:diff"), actor="sviluppatore")
+    db.refresh(alias)
+    db.refresh(correct_alias)
+    assert alias.status == "rejected"
+    assert correct_alias.status == "confirmed"
+    assert correct_alias.method == "matcher"
+
+    db.refresh(item)
+    item.candidate_product_id = correct.id
+    item.status = "open"
+    item.decision_id = None
+    item.version += 1
+    db.commit()
+    result = apply_decision(
+        db,
+        item,
+        _payload(db, item, action="assign", key="review:diff-assign", target_product_id=correct.id),
+        actor="sviluppatore",
+    )
+    assert result["case_status"] == "resolved"
+    for row in rows:
+        match = _match_for(db, row)
+        assert match.status == "confirmed"
+        assert match.product_id == correct.id
+
+
+def test_zero_eligible_rows_never_mutates_or_closes(db):
+    _supplier_obj, _candidate, rows, _alias, item = _case(db, mode="on")
+    protected = _product(db, "Prodotto Preesistente Inventato")
+    for row in rows:
+        row.product_id = protected.id
+    db.commit()
+    with pytest.raises(ReviewError) as error:
+        preview_decision(db, item, {"action": "same", "expected_version": item.version})
+    assert error.value.code == "no_eligible_rows"
+    db.refresh(item)
+    assert item.status == "open"
+    assert db.scalar(select(func.count()).select_from(ProductMatchDecision)) == 0
+
+
+def test_undo_blocks_divergence_but_preserves_untouched_fields(db):
+    _supplier_obj, candidate, rows, _alias, item = _case(db, mode="on")
+    result = apply_decision(db, item, _payload(db, item, key="review:undo-div"), actor="sviluppatore")
+    decision = db.get(ProductMatchDecision, result["decision"]["id"])
+    candidate.nome_canonico = "Nome Rinominato Inventato"
+    db.commit()
+    undo_decision(db, decision, actor="sviluppatore", idempotency_key="undo:untouched")
+    db.refresh(candidate)
+    assert candidate.nome_canonico == "Nome Rinominato Inventato"
+
+    db.refresh(item)
+    result = apply_decision(db, item, _payload(db, item, key="review:undo-div-2"), actor="sviluppatore")
+    decision = db.get(ProductMatchDecision, result["decision"]["id"])
+    other = _product(db, "Altro Collegamento Inventato")
+    rows[0].product_id = other.id
+    db.commit()
+    with pytest.raises(ReviewError) as divergence:
+        undo_decision(db, decision, actor="sviluppatore", idempotency_key="undo:divergence")
+    assert divergence.value.code == "undo_state_changed"
+    db.rollback()
+    db.refresh(rows[0])
+    assert rows[0].product_id == other.id
+
+
+def test_undo_created_product_with_external_reference_blocks(db):
+    from app.models import ProductConfig
+
+    _case(db, mode="shadow")
+    created = create_product(
+        db, {"name": "Prodotto Riferito Inventato"}, actor="sviluppatore",
+        idempotency_key="create:referenced",
+    )
+    db.add(ProductConfig(product_id=created["product"]["id"], display_name="Inventato"))
+    db.commit()
+    decision = db.get(ProductMatchDecision, created["decision"]["id"])
+    with pytest.raises(ReviewError) as blocked:
+        undo_decision(db, decision, actor="sviluppatore", idempotency_key="undo:referenced")
+    assert blocked.value.code in {"undo_blocked_by_references", "undo_blocked_by_dependencies"}
+    db.rollback()
+
+
+def test_mode_transitions_sync_groups_and_preserve_manual(db):
+    from app.product_review import set_identity_mode
+
+    _supplier_obj, candidate, rows, _alias, item = _case(db, mode="shadow")
+    db.add(AppSetting(key="product_groups", value=json.dumps([["manuale uno", "manuale due"]])))
+    db.commit()
+    apply_decision(db, item, _payload(db, item, key="review:groups"), actor="sviluppatore")
+    assert json.loads(db.get(AppSetting, "product_groups").value) == [["manuale uno", "manuale due"]]
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:groups-on")
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id == candidate.id
+    groups = json.loads(db.get(AppSetting, "product_groups").value)
+    assert ["manuale uno", "manuale due"] in groups
+    assert any(candidate.nome_normalizzato in group for group in groups)
+    groups.append(["indipendente uno", "indipendente due"])
+    db.get(AppSetting, "product_groups").value = json.dumps(groups)
+    db.commit()
+    set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:groups-shadow")
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id is None
+    groups = json.loads(db.get(AppSetting, "product_groups").value)
+    assert ["manuale uno", "manuale due"] in groups
+    assert ["indipendente uno", "indipendente due"] in groups
+    assert not any(candidate.nome_normalizzato in group for group in groups)
+
+
+def test_manual_search_hides_legacy_and_review_products_in_shadow(db, client):
+    from app.product_review import set_identity_mode
+
+    _case(db, mode="shadow")
+    legacy = _product(db, "Ricerca Visibilita Legacy", source="legacy_group")
+    review = _product(db, "Ricerca Visibilita Review", source="review_queue")
+    manual = _product(db, "Ricerca Visibilita Manuale", source="manual")
+    db.commit()
+    response = client.get("/api/eye/product-identity/products/search", params={"q": "ricerca visibilita"})
+    ids = {item["id"] for item in response.json()["items"]}
+    assert manual.id in ids
+    assert legacy.id not in ids and review.id not in ids
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:search-on")
+    response = client.get("/api/eye/product-identity/products/search", params={"q": "ricerca visibilita"})
+    ids = {item["id"] for item in response.json()["items"]}
+    assert {legacy.id, review.id, manual.id} <= ids
+
+
+def test_alias_conflict_code_and_validity(db):
+    supplier, _candidate, rows, _alias, item = _case(db, mode="shadow")
+    other = _product(db, "Alias Conflitto Inventato")
+    alias = ProductAlias(
+        product_id=other.id,
+        supplier_id=supplier.id,
+        descrizione=rows[0].descrizione_originale,
+        normalized=normalize_text(rows[0].descrizione_originale),
+        supplier_code="VECCHIO",
+        supplier_code_normalized="VECCHIO",
+        scope="supplier",
+        status="confirmed",
+        confirmed=True,
+        method="human",
+    )
+    db.add(alias)
+    db.commit()
+    # Codice cambiato: il vecchio alias non blocca.
+    assert preview_decision(db, item, {"action": "same"})["affected_rows"] == 2
+    alias.supplier_code = "ABC-1"
+    alias.supplier_code_normalized = "ABC-1"
+    alias.valid_to = date(2025, 12, 31)
+    db.commit()
+    # Scaduto rispetto alle fatture: non blocca.
+    assert preview_decision(db, item, {"action": "same"})["affected_rows"] == 2
+    alias.valid_from = date(2026, 1, 2)
+    alias.valid_to = None
+    db.commit()
+    with pytest.raises(ReviewError) as conflict:
+        preview_decision(db, item, {"action": "same"})
+    assert conflict.value.code == "alias_conflict"
+
+
+def test_strict_validation_rejects_bool_float_and_bad_product_fields(db):
+    from app.product_review import set_identity_mode
+
+    _supplier_obj, candidate, _rows, _alias, item = _case(db, mode="shadow")
+    bad_payloads = [
+        {"action": "assign", "target_product_id": True},
+        {"action": "assign", "target_product_id": 1.9},
+        {"action": "same", "expected_version": True},
+        {"action": "same", "expected_version": 1.9},
+        {"action": "snooze", "snooze_days": True},
+        {"action": "create", "product": {"name": 123}},
+        {"action": "create", "product": {"name": "X", "unknown": 1}},
+        {"action": "create", "product": {"name": "X", "content_quantity": -1}},
+        {"action": "create", "product": {"name": "X", "content_quantity": float("nan")}},
+        {"action": "create", "product": {"name": "X", "content_quantity": float("inf")}},
+        {"action": "create", "product": {"name": "X", "pack_count": True}},
+        {"action": "create", "product": {"name": "X", "pack_count": 1.5}},
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(ReviewError) as error:
+            preview_decision(db, item, payload)
+        assert error.value.status_code == 422
+        db.rollback()
+    with pytest.raises(ReviewError):
+        apply_decision(
+            db, item,
+            {"action": "same", "expected_version": item.version, "idempotency_key": {"bad": 1}},
+            actor="sviluppatore",
+        )
+    db.rollback()
+    with pytest.raises(ReviewError):
+        set_identity_mode(db, ["on"], actor="sviluppatore")
+    db.rollback()
+    assert candidate.id
+
+
+def test_target_visibility_merged_and_archived_rejected(db):
+    _supplier_obj, candidate, _rows, _alias, item = _case(db, mode="shadow")
+    hidden = _product(db, "Target Nascosto Inventato", source="review_queue")
+    db.commit()
+    with pytest.raises(ReviewError) as invisible:
+        preview_decision(db, item, {"action": "assign", "target_product_id": hidden.id})
+    assert invisible.value.code == "target_not_visible"
+    merged = _product(db, "Target Fuso Inventato", status="merged", merged_into_id=candidate.id)
+    archived = _product(db, "Target Archiviato Inventato", status="archived")
+    db.commit()
+    for target in (merged, archived):
+        with pytest.raises(ReviewError) as inactive:
+            preview_decision(db, item, {"action": "assign", "target_product_id": target.id})
+        assert inactive.value.code == "target_not_active"
+
+
+def test_matcher_fill_provenance_adopted_and_different_clears_third(db):
+    from app.product_review import set_identity_mode
+
+    _supplier_obj, candidate, rows, _alias, item = _case(db, mode="on")
+    _set_matcher_fill(db, rows, candidate)
+    apply_decision(db, item, _payload(db, item, key="review:adopt"), actor="sviluppatore")
+    for row in rows:
+        evidence = json.loads(_match_for(db, row).evidence_json)
+        assert evidence["filled_by"] == "human_review"
+        assert evidence["previous_filled_by"] == "product_identity_v1"
+    set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:adopt-shadow")
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id is None
+
+    # Nuovo caso: matcher riempie verso P1, utente dice diversi dal candidato P2.
+    _supplier2, candidate2, rows2, _alias2, item2 = _case(db, mode="on")
+    third = _product(db, "Terzo Matcher Inventato")
+    db.commit()
+    _set_matcher_fill(db, rows2, third)
+    apply_decision(db, item2, _payload(db, item2, action="different", key="review:diff-third"), actor="sviluppatore")
+    for row in rows2:
+        db.refresh(row)
+        assert row.product_id is None
+        assert _match_for(db, row).status == "rejected"
+    set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:diff-shadow")
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:diff-on")
+    for row in rows2:
+        db.refresh(row)
+        assert row.product_id is None
+
+
+def test_mode_before_commit_failure_is_atomic_and_cache_unchanged(db):
+    from app.product_identity import get_product_identity_mode
+    from app.product_recognition import get_user_groups, set_user_groups
+    from app.product_review import set_identity_mode
+
+    _case(db, mode="shadow")
+    db.add(AppSetting(key="product_groups", value=json.dumps([["cache uno", "cache due"]])))
+    db.commit()
+    set_user_groups([["cache uno", "cache due"]])
+
+    def failing_import(session):
+        setting = session.get(AppSetting, "product_groups")
+        setting.value = json.dumps([["non committato uno", "non committato due"]])
+        session.flush()
+        raise RuntimeError("import inventato fallito")
+
+    with pytest.raises(RuntimeError):
+        set_identity_mode(
+            db, "on", actor="sviluppatore", idempotency_key="mode:atomic",
+            before_commit=failing_import,
+        )
+    db.rollback()
+    assert get_product_identity_mode(db) == "shadow"
+    assert json.loads(db.get(AppSetting, "product_groups").value) == [["cache uno", "cache due"]]
+    assert get_user_groups() == [["cache uno", "cache due"]]
+
+
+def test_review_alias_keeps_normalized_beyond_300_chars(db):
+    supplier, _candidate, rows, alias, item = _case(db, mode="shadow")
+    long_description = "Prodotto inventato " + ("parola " * 60) + "finale unico"
+    normalized = normalize_text(long_description)
+    assert len(normalized) > 300
+    for row in rows:
+        row.descrizione_originale = long_description
+        row.descrizione_normalizzata = normalized
+    _normalized, attributes = _row_attributes(rows[0])
+    item.source_key = _cluster_key(supplier.id, _normalized, attributes)
+    reasons = json.loads(item.reasons_json)
+    reasons["representative_description"] = long_description
+    reasons["source_attributes"] = attributes.evidence()
+    item.reasons_json = json.dumps(reasons)
+    alias.normalized = normalized
+    alias.descrizione = long_description
+    db.commit()
+    apply_decision(db, item, _payload(db, item, key="review:long-alias"), actor="sviluppatore")
+    db.refresh(alias)
+    assert alias.normalized == normalized
+    assert len(alias.normalized) > 300
+
+
+def test_preview_and_history_performance_invented(db):
+    import time
+
+    from sqlalchemy import insert
+
+    from app.product_review import serialize_decisions
+
+    supplier, _candidate, _rows, _alias, item = _case(db, mode="shadow")
+    invoice = Invoice(
+        supplier_id=supplier.id, numero="PERF-1", data=date(2026, 2, 1),
+        imponibile=Decimal("1"), totale=Decimal("1"),
+    )
+    db.add(invoice)
+    db.flush()
+    db.execute(
+        insert(InvoiceRow),
+        [
+            {
+                "invoice_id": invoice.id,
+                "descrizione_originale": f"Prodotto performance inventato {index}",
+                "descrizione_normalizzata": f"prodotto performance inventato {index}",
+                "quantita": Decimal("1"),
+                "unita_originale": "PZ",
+                "unita_normalizzata": "pz",
+                "prezzo_unitario": Decimal("1"),
+                "totale_riga": Decimal("1"),
+                "confidence": Decimal("1"),
+            }
+            for index in range(20000)
+        ],
+    )
+    db.commit()
+    started = time.perf_counter()
+    preview = preview_decision(db, item, {"action": "same", "expected_version": item.version})
+    preview_seconds = time.perf_counter() - started
+    assert preview["affected_rows"] == 2
+    assert preview_seconds < 2.0
+
+    db.execute(
+        insert(ProductMatchDecision),
+        [
+            {
+                "uuid": f"00000000-0000-4000-8000-{index:012d}",
+                "action": "confirm_same",
+                "actor": "inventato",
+                "source_key": f"source-{index}",
+                "evidence_json": json.dumps({"touched": {"products": [index], "legacy_names": [f"nome {index}"]}}),
+                "after_json": json.dumps({"summary": {"action": "same"}}),
+                "idempotency_key": f"perf:{index}",
+            }
+            for index in range(5000)
+        ],
+    )
+    db.commit()
+    decisions = db.scalars(
+        select(ProductMatchDecision).order_by(ProductMatchDecision.id.desc()).limit(30)
+    ).all()
+    started = time.perf_counter()
+    serialized = serialize_decisions(db, decisions, include_undoable=True)
+    history_seconds = time.perf_counter() - started
+    assert len(serialized) == 30
+    assert history_seconds < 2.0

@@ -60,15 +60,58 @@ export function decisionPayload(input: {
   snoozeDays?: number;
   reason?: string;
   product?: Record<string, unknown>;
+  previewToken?: string;
   idempotencyKey: string;
 }) {
   return {
     action: input.action,
     expected_version: input.expectedVersion,
-    target_product_id: input.targetProductId || undefined,
+    // Il prodotto scelto manualmente vale solo per assign: non deve mai
+    // trapelare in stesso/varianti/diversi/crea/rimanda.
+    target_product_id:
+      input.action === "assign" ? input.targetProductId || undefined : undefined,
     snooze_days: input.action === "snooze" ? input.snoozeDays || 30 : undefined,
     reason: input.reason?.trim() || undefined,
-    product: input.product,
+    product:
+      input.action === "create" || input.action === "variants"
+        ? input.product
+        : undefined,
+    preview_token: input.previewToken || undefined,
     idempotency_key: input.idempotencyKey,
   };
+}
+
+export function decisionPayloadSignature(payload: Record<string, unknown>) {
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(normalize);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .filter(([, item]) => item !== undefined)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, item]) => [key, normalize(item)]),
+      );
+    }
+    return value;
+  };
+  return JSON.stringify(normalize(payload));
+}
+
+export function reviewCaseActionable(detail: {
+  status?: string;
+  snoozed_until?: string | null;
+} | null | undefined, mode: IdentityMode) {
+  if (!detail || mode === "off") return false;
+  if (detail.status === "open" || detail.status === "applied") return true;
+  if (detail.status !== "snoozed") return false;
+  // Un caso rimandato può essere deciso prima della scadenza solo dalla
+  // sua scheda esplicita; la scadenza resta mostrata in UI.
+  return true;
+}
+
+export function reviewPaginationLabel(offset: number, total: number, pageSize = 50) {
+  if (!total) return "0 casi";
+  const start = Math.min(offset + 1, total);
+  const end = Math.min(offset + pageSize, total);
+  return `${start}–${Math.max(start, end)} di ${total}`;
 }

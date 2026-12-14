@@ -28,18 +28,24 @@ from ..models import (
     Supplier,
 )
 from ..normalization import normalize_text
-from ..product_identity import get_product_identity_mode, identity_diagnostics
+from ..product_identity import (
+    get_product_identity_mode,
+    identity_diagnostics,
+    visible_products_clause,
+)
 from ..product_matching import matcher_diagnostics, schedule_rebuild_product_candidates_if_stale
 from ..product_review import (
     ReviewError,
     apply_decision,
     create_product,
     preview_decision,
+    refresh_groups_cache,
     serialize_decision,
+    serialize_decisions,
     set_identity_mode,
     undo_decision,
 )
-from .eye import current_role
+from ..security import current_role
 
 router = APIRouter(prefix="/api/eye/product-identity", tags=["Eye Supremo"])
 
@@ -72,6 +78,19 @@ def _review_http(error: ReviewError) -> HTTPException:
         error.status_code,
         {"code": error.code, "message": error.message, **error.details},
     )
+
+
+def _like_pattern(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _require_payload_fields(payload: dict[str, Any], allowed: set[str]) -> None:
+    if set(payload) - allowed:
+        raise HTTPException(
+            422,
+            {"code": "invalid_payload", "message": "Campi non riconosciuti."},
+        )
 
 
 def _money(value: Any) -> float:
@@ -274,8 +293,11 @@ def product_identity_review_queue(
     if min_spend_eur is not None:
         stmt = stmt.where(ProductReviewItem.impact_spend_eur >= min_spend_eur)
     if q.strip():
-        needle = f"%{q.strip()}%"
-        stmt = stmt.where(ProductReviewItem.reasons_json.ilike(needle))
+        stmt = stmt.where(
+            ProductReviewItem.reasons_json.ilike(
+                _like_pattern(q.strip()), escape="\\"
+            )
+        )
     if category.strip():
         normalized_category = normalize_text(category)
         stmt = stmt.where(
@@ -362,6 +384,7 @@ def product_identity_preview(
     try:
         return preview_decision(db, item, payload)
     except ReviewError as error:
+        db.rollback()
         raise _review_http(error) from error
 
 
@@ -379,9 +402,11 @@ def product_identity_decide(
         return apply_decision(db, item, payload, actor=actor)
     except ReviewError as error:
         db.rollback()
+        refresh_groups_cache(db)
         raise _review_http(error) from error
     except Exception:
         db.rollback()
+        refresh_groups_cache(db)
         raise
 
 
@@ -408,10 +433,7 @@ def product_identity_decisions(
         stmt.order_by(ProductMatchDecision.id.desc()).limit(limit).offset(offset)
     ).all()
     return {
-        "items": [
-            serialize_decision(db, decision, include_undoable=True)
-            for decision in decisions
-        ],
+        "items": serialize_decisions(db, decisions, include_undoable=True),
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -429,18 +451,21 @@ def product_identity_undo(
     decision = db.get(ProductMatchDecision, decision_id)
     if decision is None:
         raise HTTPException(404, "Decisione identità prodotto non trovata")
+    _require_payload_fields(payload, {"idempotency_key"})
     try:
         return undo_decision(
             db,
             decision,
             actor=actor,
-            idempotency_key=str(payload.get("idempotency_key") or ""),
+            idempotency_key=payload.get("idempotency_key"),
         )
     except ReviewError as error:
         db.rollback()
+        refresh_groups_cache(db)
         raise _review_http(error) from error
     except Exception:
         db.rollback()
+        refresh_groups_cache(db)
         raise
 
 
@@ -454,12 +479,17 @@ def product_identity_product_search(
     """Ricerca locale prodotti attivi per assegnazione manuale."""
     _require_role(role)
     mode = get_product_identity_mode(db)
-    stmt = select(Product).where(Product.status == "active")
-    if mode != "on":
-        stmt = stmt.where(or_(Product.source.is_(None), Product.source != "legacy_group"))
+    stmt = select(Product).where(
+        Product.status == "active", Product.merged_into_id.is_(None)
+    )
+    visible = visible_products_clause(db)
+    if visible is not None:
+        stmt = stmt.where(visible)
     normalized = normalize_text(q)
     for token in normalized.split():
-        stmt = stmt.where(Product.nome_normalizzato.ilike(f"%{token}%"))
+        stmt = stmt.where(
+            Product.nome_normalizzato.ilike(_like_pattern(token), escape="\\")
+        )
     products = db.scalars(
         stmt.order_by(
             (Product.nome_normalizzato == normalized).desc(),
@@ -502,13 +532,15 @@ def product_identity_create_product(
             db,
             payload,
             actor=actor,
-            idempotency_key=str(payload.get("idempotency_key") or ""),
+            idempotency_key=payload.get("idempotency_key"),
         )
     except ReviewError as error:
         db.rollback()
+        refresh_groups_cache(db)
         raise _review_http(error) from error
     except Exception:
         db.rollback()
+        refresh_groups_cache(db)
         raise
 
 
@@ -518,21 +550,30 @@ def product_identity_set_mode(
     actor: str = Depends(current_actor),
     db: Session = Depends(get_db),
 ):
+    _require_payload_fields(payload, {"mode", "idempotency_key"})
+    from ..product_identity_import import import_legacy_product_identity
+
     try:
+        # Modalità, sync umana/gruppi e import legacy sono un'unica
+        # transazione: se l'import fallisce, il flag non risulta cambiato
+        # e la cache gruppi resta allo stato committato.
         result = set_identity_mode(
             db,
-            str(payload.get("mode") or ""),
+            payload.get("mode"),
             actor=actor,
-            idempotency_key=str(payload.get("idempotency_key") or "") or None,
+            idempotency_key=payload.get("idempotency_key"),
+            before_commit=lambda session: import_legacy_product_identity(
+                session, commit=False
+            ),
         )
     except ReviewError as error:
         db.rollback()
+        refresh_groups_cache(db)
         raise _review_http(error) from error
-    # Import legacy/rollback tracciato e candidati matcher seguono il nuovo
-    # flag. Il rebuild completo resta in background e idempotente.
-    from ..product_identity_import import import_legacy_product_identity
-
-    import_legacy_product_identity(db)
+    except Exception:
+        db.rollback()
+        refresh_groups_cache(db)
+        raise
     scheduled = False
     if result["mode"] != "off":
         scheduled = schedule_rebuild_product_candidates_if_stale()

@@ -14,9 +14,12 @@ import { Empty, Loading, PageHeader, Status } from "../components/UI";
 import { euro, eyeApi, shortDate } from "../lib/api";
 import {
   decisionPayload,
+  decisionPayloadSignature,
   identityModeLabel,
   newIdempotencyKey,
   reviewActionLabel,
+  reviewCaseActionable,
+  reviewPaginationLabel,
   reviewQueueQuery,
   type IdentityMode,
   type ReviewAction,
@@ -56,7 +59,7 @@ function Attributes({ title, value }: { title: string; value?: AnyRecord }) {
     ["Codice fornitore", value?.supplier_code],
   ].filter(([, item]) => item);
   return (
-    <div className="review-attributes">
+    <div className="product-review-attributes">
       <h4>{title}</h4>
       {rows.length ? (
         <dl>
@@ -88,7 +91,12 @@ export default function ProductReview() {
   const [offset, setOffset] = useState(0);
   const [action, setAction] = useState<ReviewAction>("same");
   const [preview, setPreview] = useState<AnyRecord>();
-  const [previewKey, setPreviewKey] = useState("");
+  const [previewPayload, setPreviewPayload] = useState<AnyRecord>();
+  const [previewCaseId, setPreviewCaseId] = useState<number>();
+  const [staleData, setStaleData] = useState(false);
+  const [debouncedQ, setDebouncedQ] = useState("");
+  const [debouncedCategory, setDebouncedCategory] = useState("");
+  const [debouncedMinSpend, setDebouncedMinSpend] = useState("");
   const [reason, setReason] = useState("");
   const [snoozeDays, setSnoozeDays] = useState(30);
   const [productQuery, setProductQuery] = useState("");
@@ -98,10 +106,25 @@ export default function ProductReview() {
   const [lastDecision, setLastDecision] = useState<AnyRecord>();
   const listRequest = useLatestRequest();
   const detailRequest = useLatestRequest();
+  const previewRequest = useLatestRequest();
+  const searchRequest = useLatestRequest();
+  const undoKeys = useRef(new Map<number, string>());
+  const selectedIdRef = useRef<number | undefined>(undefined);
+  selectedIdRef.current = selectedId;
   const actionRef = useRef<HTMLDivElement>(null);
 
   const mode: IdentityMode = summary?.mode || "off";
-  const decisionsEnabled = mode !== "off";
+  const decisionsEnabled = mode !== "off" && !staleData;
+  const caseActionable = reviewCaseActionable(detail, mode) && !staleData;
+  const invalidatePreview = useCallback(() => {
+    previewRequest.cancel();
+    setPreview(undefined);
+    setPreviewPayload(undefined);
+    setPreviewCaseId(undefined);
+  }, [previewRequest]);
+  const notifyReviewChanged = useCallback(() => {
+    window.dispatchEvent(new CustomEvent("eye-product-review-changed"));
+  }, []);
 
   const loadSummary = useCallback(async () => {
     const result = await eyeApi<AnyRecord>("/product-identity/summary");
@@ -114,43 +137,49 @@ export default function ProductReview() {
     setHistory(result.items || []);
   }, []);
 
-  const loadQueue = useCallback(async () => {
+  const loadQueue = useCallback(async (preferredId?: number) => {
     const request = listRequest.start();
-    setError("");
     try {
       const result = await eyeApi<AnyRecord>(
         reviewQueueQuery({
           status,
           caseType,
           band,
-          minSpend,
-          q,
-          category,
+          minSpend: debouncedMinSpend,
+          q: debouncedQ,
+          category: debouncedCategory,
           limit: 50,
           offset,
         }),
         { signal: request.signal },
       );
-      if (!request.current()) return;
-      setItems(result.items || []);
+      if (!request.current()) return undefined;
+      const nextItems: AnyRecord[] = result.items || [];
+      const nextSelected =
+        nextItems.find((item) => item.id === preferredId)?.id ??
+        nextItems.find((item) => item.id === selectedIdRef.current)?.id ??
+        nextItems[0]?.id;
+      setItems(nextItems);
       setTotal(result.total || 0);
-      setSelectedId((current) =>
-        result.items?.some((item: AnyRecord) => item.id === current)
-          ? current
-          : result.items?.[0]?.id,
-      );
+      setSelectedId(nextSelected);
+      setStaleData(false);
+      return { items: nextItems, total: result.total || 0, selectedId: nextSelected };
     } catch (err) {
       if (request.current()) {
-        setItems([]);
+        // I dati vecchi restano visibili ma non azionabili finché un
+        // ricaricamento non riesce.
+        setStaleData(true);
         setError(err instanceof Error ? err.message : "Coda non disponibile");
       }
+      return undefined;
     }
-  }, [band, caseType, category, listRequest, minSpend, offset, q, status]);
+  }, [band, caseType, debouncedCategory, debouncedMinSpend, debouncedQ, listRequest, offset, status]);
 
   const loadDetail = useCallback(async (caseId?: number) => {
     if (!caseId) {
       setDetail(undefined);
-      return;
+      invalidatePreview();
+      return undefined;
     }
     const request = detailRequest.start();
     try {
@@ -158,57 +187,129 @@ export default function ProductReview() {
         `/product-identity/review-queue/${caseId}`,
         { signal: request.signal },
       );
-      if (!request.current()) return;
+      if (!request.current()) return undefined;
       setDetail(result);
-      setPreview(undefined);
+      invalidatePreview();
       setTargetProduct(undefined);
       setProductResults([]);
       setProductQuery("");
+      setReason("");
       setNewProductName(result.representative_description || "");
-      setAction(result.case_type === "variant_or_same" ? "variants" : "same");
+      setAction(
+        !result.candidate_product_id
+          ? "assign"
+          : result.case_type === "variant_or_same"
+            ? "variants"
+            : "same",
+      );
+      setStaleData(false);
+      return result;
     } catch (err) {
       if (request.current()) {
+        setStaleData(true);
         setError(err instanceof Error ? err.message : "Dettaglio non disponibile");
       }
+      return undefined;
     }
-  }, [detailRequest]);
+  }, [detailRequest, invalidatePreview]);
 
-  const reloadAll = useCallback(async () => {
-    await Promise.all([loadSummary(), loadQueue(), loadHistory()]);
-  }, [loadHistory, loadQueue, loadSummary]);
+  const reloadAll = useCallback(async (preferredId?: number) => {
+    try {
+      const [, queue] = await Promise.all([
+        loadSummary(),
+        loadQueue(preferredId),
+        loadHistory(),
+      ]);
+      if (!queue) return false;
+      await loadDetail(queue.selectedId);
+      notifyReviewChanged();
+      return true;
+    } catch (err) {
+      setStaleData(true);
+      setError(err instanceof Error ? err.message : "Identità prodotti non disponibile");
+      return false;
+    }
+  }, [loadDetail, loadHistory, loadQueue, loadSummary, notifyReviewChanged]);
 
   useEffect(() => {
-    reloadAll().catch((err) =>
-      setError(err instanceof Error ? err.message : "Identità prodotti non disponibile"),
-    );
-  }, [reloadAll]);
+    const timer = window.setTimeout(() => {
+      setDebouncedQ(q);
+      setDebouncedCategory(category);
+      setDebouncedMinSpend(minSpend);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [category, minSpend, q]);
 
   useEffect(() => {
-    loadDetail(selectedId);
-  }, [loadDetail, selectedId]);
+    reloadAll();
+    // Solo montaggio: filtri/selezione hanno effetti dedicati sotto.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    loadQueue();
+  }, [loadQueue]);
+
+  useEffect(() => {
+    if (selectedId && detail?.id !== selectedId) loadDetail(selectedId);
+  }, [detail?.id, loadDetail, selectedId]);
+
+  useEffect(() => {
+    if (total > 0 && offset >= total) {
+      setOffset(Math.max(0, Math.floor((total - 1) / 50) * 50));
+    }
+  }, [offset, total]);
+
+  const selectCase = useCallback((caseId?: number, focus = false) => {
+    invalidatePreview();
+    setTargetProduct(undefined);
+    setProductResults([]);
+    setProductQuery("");
+    setSelectedId(caseId);
+    if (caseId && focus) {
+      window.requestAnimationFrame(() => {
+        const element = document.querySelector<HTMLElement>(
+          `[data-product-review-case-id="${caseId}"]`,
+        );
+        element?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        element?.focus();
+      });
+    }
+  }, [invalidatePreview]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!items?.length || (event.target as HTMLElement)?.matches("input,textarea,select")) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input,textarea,select") || target?.isContentEditable) return;
+      if (!items?.length) return;
       const index = items.findIndex((item) => item.id === selectedId);
       if (event.key.toLowerCase() === "j" && index < items.length - 1) {
-        setSelectedId(items[index + 1].id);
+        selectCase(items[index + 1].id, true);
       }
       if (event.key.toLowerCase() === "k" && index > 0) {
-        setSelectedId(items[index - 1].id);
+        selectCase(items[index - 1].id, true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [items, selectedId]);
+  }, [items, selectCase, selectedId]);
+
+  const chooseAction = useCallback((nextAction: ReviewAction) => {
+    invalidatePreview();
+    setAction(nextAction);
+    if (nextAction !== "assign") {
+      setTargetProduct(undefined);
+      setProductResults([]);
+    }
+  }, [invalidatePreview]);
 
   const currentPayload = useCallback(
     (idempotencyKey: string) =>
       decisionPayload({
         action,
         expectedVersion: detail?.version || 1,
-        targetProductId:
-          action === "assign" || targetProduct ? targetProduct?.id : undefined,
+        targetProductId: action === "assign" ? targetProduct?.id : undefined,
         snoozeDays,
         reason,
         product:
@@ -219,6 +320,14 @@ export default function ProductReview() {
       }),
     [action, detail?.version, newProductName, reason, snoozeDays, targetProduct],
   );
+  const currentPayloadRef = useRef(currentPayload);
+  currentPayloadRef.current = currentPayload;
+
+  // Qualsiasi modifica a payload/caso/modalità invalida l'anteprima: la
+  // conferma può applicare solo il payload esatto già mostrato.
+  useEffect(() => {
+    invalidatePreview();
+  }, [action, detail?.id, detail?.version, invalidatePreview, mode, newProductName, reason, snoozeDays, targetProduct?.id]);
 
   async function changeMode(nextMode: IdentityMode) {
     const messages: Record<IdentityMode, string> = {
@@ -227,6 +336,7 @@ export default function ProductReview() {
       on: "Attivare on? Le decisioni confermate riempiranno product_id e aggiorneranno i gruppi legacy.",
     };
     if (!window.confirm(messages[nextMode])) return;
+    invalidatePreview();
     setBusy(true);
     setError("");
     try {
@@ -238,12 +348,15 @@ export default function ProductReview() {
           idempotency_key: newIdempotencyKey("mode"),
         }),
       });
+      const reloaded = await reloadAll(selectedId);
       setNotice(
         result.rebuild_scheduled
           ? "Modalità aggiornata: generazione candidati avviata in background."
           : "Modalità aggiornata.",
       );
-      await reloadAll();
+      if (!reloaded) {
+        setError("Modalità aggiornata, ma ricaricamento non riuscito: dati mostrati non azionabili.");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Cambio modalità non riuscito");
     } finally {
@@ -271,90 +384,139 @@ export default function ProductReview() {
   }
 
   async function searchProducts() {
-    if (!productQuery.trim()) return;
+    const query = productQuery.trim();
+    if (!query) return;
+    const request = searchRequest.start();
     setBusy(true);
     setError("");
     try {
       const result = await eyeApi<AnyRecord>(
-        `/product-identity/products/search?q=${encodeURIComponent(productQuery)}&limit=20`,
+        `/product-identity/products/search?q=${encodeURIComponent(query)}&limit=20`,
+        { signal: request.signal },
       );
+      if (!request.current()) return;
       setProductResults(result.items || []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ricerca prodotto non riuscita");
+      if (request.current()) {
+        setError(err instanceof Error ? err.message : "Ricerca prodotto non riuscita");
+      }
     } finally {
-      setBusy(false);
+      if (request.current()) setBusy(false);
     }
   }
 
   async function showPreview() {
-    if (!detail) return;
+    if (!detail || !caseActionable) return;
     if (action === "assign" && !targetProduct) {
       setError("Cerca e seleziona prima il prodotto da assegnare.");
       return;
     }
-    const key = newIdempotencyKey("review");
+    if (["same", "variants", "different"].includes(action) && !detail.candidate_product_id) {
+      setError("Questo caso non ha un candidato: assegna manualmente o crea un prodotto.");
+      return;
+    }
+    const caseId = detail.id;
+    const payload = currentPayload(newIdempotencyKey("review"));
+    const signature = decisionPayloadSignature(payload);
+    const request = previewRequest.start();
     setBusy(true);
     setError("");
     try {
       const result = await eyeApi<AnyRecord>(
-        `/product-identity/review-queue/${detail.id}/preview`,
+        `/product-identity/review-queue/${caseId}/preview`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(currentPayload(key)),
+          body: JSON.stringify(payload),
+          signal: request.signal,
         },
       );
+      if (!request.current()) return;
+      if (
+        selectedIdRef.current !== caseId ||
+        decisionPayloadSignature(currentPayloadRef.current(payload.idempotency_key)) !== signature
+      ) {
+        return;
+      }
       setPreview(result);
-      setPreviewKey(key);
+      setPreviewPayload({ ...payload, preview_token: result.preview_token });
+      setPreviewCaseId(caseId);
       actionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Anteprima non riuscita");
+      if (request.current()) {
+        invalidatePreview();
+        setError(err instanceof Error ? err.message : "Anteprima non riuscita");
+      }
     } finally {
-      setBusy(false);
+      if (request.current()) setBusy(false);
     }
   }
 
   async function applyPreview() {
-    if (!detail || !preview || !previewKey) return;
+    if (!detail || !preview || !previewPayload || previewCaseId !== detail.id) return;
+    if (
+      decisionPayloadSignature(currentPayload(previewPayload.idempotency_key)) !==
+      decisionPayloadSignature({ ...previewPayload, preview_token: undefined })
+    ) {
+      invalidatePreview();
+      setError("Il payload è cambiato dopo l'anteprima: rigenerala prima di confermare.");
+      return;
+    }
+    const payload = previewPayload;
+    const caseId = detail.id;
     setBusy(true);
     setError("");
     try {
       const result = await eyeApi<AnyRecord>(
-        `/product-identity/review-queue/${detail.id}/decisions`,
+        `/product-identity/review-queue/${caseId}/decisions`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(currentPayload(previewKey)),
+          body: JSON.stringify(payload),
         },
       );
       setLastDecision(result.decision);
+      invalidatePreview();
+      setReason("");
+      const reloaded = await reloadAll();
       setNotice(
         `${reviewActionLabel(result.decision.action)} registrato: ${result.decision.summary?.changed_rows ?? preview.changed_rows} righe modificate.`,
       );
-      setPreview(undefined);
-      setReason("");
-      await reloadAll();
+      if (!reloaded) {
+        setError("Decisione registrata, ma ricaricamento non riuscito: dati mostrati non azionabili.");
+      }
     } catch (err) {
+      invalidatePreview();
       setError(err instanceof Error ? err.message : "Decisione non riuscita");
+      await reloadAll(caseId);
     } finally {
       setBusy(false);
     }
   }
 
   async function undo(decision: AnyRecord) {
+    if (!decisionsEnabled) return;
     if (!window.confirm("Annullare questa decisione e ripristinare lo stato precedente?")) return;
+    const key = undoKeys.current.get(decision.id) || newIdempotencyKey("undo");
+    undoKeys.current.set(decision.id, key);
     setBusy(true);
     setError("");
     try {
       await eyeApi(`/product-identity/decisions/${decision.id}/undo`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idempotency_key: newIdempotencyKey("undo") }),
+        body: JSON.stringify({ idempotency_key: key }),
       });
-      setNotice("Decisione annullata e stato precedente ripristinato.");
+      undoKeys.current.delete(decision.id);
       if (lastDecision?.id === decision.id) setLastDecision(undefined);
-      await reloadAll();
+      invalidatePreview();
+      const reloaded = await reloadAll(selectedId);
+      setNotice("Decisione annullata e stato precedente ripristinato.");
+      if (!reloaded) {
+        setError("Annullamento registrato, ma ricaricamento non riuscito: dati mostrati non azionabili.");
+      }
     } catch (err) {
+      // La chiave resta stabile: un retry dopo commit non crea un secondo undo.
       setError(err instanceof Error ? err.message : "Annullamento non riuscito");
     } finally {
       setBusy(false);
@@ -372,22 +534,23 @@ export default function ProductReview() {
         title="Da verificare"
         subtitle="Decisioni identità prodotti ordinate per impatto economico, reversibili e spiegate"
       >
-        <div className="review-header-actions">
+        <div className="product-review-header-actions">
           <Status tone={mode === "on" ? "ok" : mode === "shadow" ? "warn" : "neutral"}>
             {identityModeLabel(mode)}
           </Status>
-          <button className="secondary-btn" onClick={reloadAll} disabled={busy}>
+          <button className="secondary-btn" onClick={() => reloadAll(selectedId)} disabled={busy}>
             <RefreshCw size={16} /> Aggiorna
           </button>
         </div>
       </PageHeader>
 
       {error && <p className="data-quality-error" role="alert">{error}</p>}
+      {staleData && <p className="product-review-warning" role="alert"><ShieldAlert size={16} /> Dati non aggiornati: azioni disabilitate finché il ricaricamento non riesce.</p>}
       {notice && (
-        <div className="review-notice" role="status">
+        <div className="product-review-notice" role="status">
           <span>{notice}</span>
           {lastDecision?.undoable && (
-            <button className="secondary-btn" onClick={() => undo(lastDecision)} disabled={busy}>
+            <button className="secondary-btn" onClick={() => undo(lastDecision)} disabled={busy || !decisionsEnabled}>
               <Undo2 size={16} /> Annulla
             </button>
           )}
@@ -397,7 +560,7 @@ export default function ProductReview() {
         </div>
       )}
 
-      <section className="panel review-mode-panel">
+      <section className="panel product-review-mode-panel">
         <div>
           <h2>Modalità identità</h2>
           <p>
@@ -414,7 +577,7 @@ export default function ProductReview() {
             <b>{summary?.queue?.snoozed ?? 0}</b>
           </small>
         </div>
-        <div className="review-mode-actions">
+        <div className="product-review-mode-actions">
           {(["off", "shadow", "on"] as IdentityMode[]).map((nextMode) => (
             <button
               key={nextMode}
@@ -431,7 +594,7 @@ export default function ProductReview() {
         </div>
       </section>
 
-      <section className="panel review-filters" aria-label="Filtri coda">
+      <section className="panel product-review-filters" aria-label="Filtri coda">
         <label>Stato
           <select value={status} onChange={(event) => { setStatus(event.target.value); setOffset(0); }}>
             <option value="open">Aperti</option>
@@ -472,8 +635,8 @@ export default function ProductReview() {
       </section>
 
       {!items ? <Loading /> : (
-        <div className="review-layout">
-          <section className="panel review-list-panel">
+        <div className="product-review-layout">
+          <section className="panel product-review-list-panel">
             <div className="panel-title">
               <h2>Casi</h2>
               <span>{total} totali · tasti J/K per navigare</span>
@@ -484,22 +647,23 @@ export default function ProductReview() {
                 text={mode === "off" ? "Attiva shadow per generare i candidati." : "Nessun caso corrisponde ai filtri."}
               />
             ) : (
-              <div className="review-case-list">
+              <div className="product-review-case-list">
                 {items.map((item) => (
                   <button
                     key={item.id}
-                    className={item.id === selectedId ? "review-case active" : "review-case"}
-                    onClick={() => setSelectedId(item.id)}
+                    data-product-review-case-id={item.id}
+                    className={item.id === selectedId ? "product-review-case active" : "product-review-case"}
+                    onClick={() => selectCase(item.id)}
                     aria-current={item.id === selectedId ? "true" : undefined}
                   >
-                    <span className="review-case-top">
+                    <span className="product-review-case-top">
                       <b>{item.representative_description || "Descrizione non indicata"}</b>
                       <strong>{euro(item.impact_spend_eur)}</strong>
                     </span>
                     <span>
                       → {item.candidate_name || "nessun candidato"} · {item.supplier_name || "fornitore non indicato"}
                     </span>
-                    <span className="review-case-meta">
+                    <span className="product-review-case-meta">
                       {caseTypeLabel(item.case_type)} · {bandLabel(item.confidence_band)} · {item.impact_rows} righe
                       {item.last_seen_at ? ` · ultimo ${shortDate(item.last_seen_at)}` : ""}
                     </span>
@@ -507,18 +671,18 @@ export default function ProductReview() {
                 ))}
               </div>
             )}
-            <div className="review-pagination">
+            <div className="product-review-pagination">
               <button className="secondary-btn" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>
                 Precedenti
               </button>
-              <span>{total ? `${offset + 1}–${Math.min(offset + 50, total)} di ${total}` : "0 casi"}</span>
+              <span>{reviewPaginationLabel(offset, total)}</span>
               <button className="secondary-btn" disabled={offset + 50 >= total} onClick={() => setOffset(offset + 50)}>
                 Successivi
               </button>
             </div>
           </section>
 
-          <section className="panel review-detail-panel">
+          <section className="panel product-review-detail-panel">
             {!detail ? (
               <Empty title="Seleziona un caso" text="Il dettaglio mostra evidenze, esempi e azioni disponibili." />
             ) : (
@@ -529,6 +693,11 @@ export default function ProductReview() {
                     <p>
                       {detail.supplier_name || "Fornitore non indicato"} · {detail.impact_rows} righe · {euro(detail.impact_spend_eur)}
                     </p>
+                    <p>
+                      Stato: <b>{detail.status}</b>
+                      {detail.snoozed_until ? ` · rimandato fino al ${new Date(detail.snoozed_until).toLocaleString("it-IT")} (puoi decidere ora da questa scheda)` : ""}
+                      {!caseActionable && decisionsEnabled ? " · azioni non disponibili per questo stato" : ""}
+                    </p>
                   </div>
                   <Status tone={detail.confidence_band === "conflict" ? "warn" : "ok"}>
                     {bandLabel(detail.confidence_band)}
@@ -536,9 +705,9 @@ export default function ProductReview() {
                   </Status>
                 </div>
 
-                <div className="review-compare">
+                <div className="product-review-compare">
                   <Attributes title="Descrizione sorgente" value={detail.source_attributes} />
-                  <div className="review-candidate">
+                  <div className="product-review-candidate">
                     <h4>Prodotto candidato</h4>
                     <strong>{detail.candidate_name || "Nessun candidato"}</strong>
                     <Attributes title="Attributi candidato" value={detail.candidate_attributes} />
@@ -546,7 +715,7 @@ export default function ProductReview() {
                 </div>
 
                 {!!detail.explanations?.length && (
-                  <div className="review-evidence">
+                  <div className="product-review-evidence">
                     <h3>Perché è stato proposto</h3>
                     <ul>{detail.explanations.map((text: string) => <li key={text}>{text}</li>)}</ul>
                     {!!detail.equal_attributes?.length && <p><b>Coincidono:</b> {detail.equal_attributes.join(", ")}</p>}
@@ -557,8 +726,9 @@ export default function ProductReview() {
                 )}
 
                 {!!detail.examples?.length && (
-                  <div className="review-examples">
+                  <div className="product-review-examples">
                     <h3>Esempi fattura</h3>
+                    <p>Mostrati {detail.examples.length} di {detail.examples_total_rows ?? detail.examples.length} righe.</p>
                     <div className="table-wrap">
                       <table>
                         <thead><tr><th>Data</th><th>Fattura</th><th>Descrizione originale</th><th>Codice</th><th>Totale</th></tr></thead>
@@ -578,18 +748,18 @@ export default function ProductReview() {
                   </div>
                 )}
 
-                <div className="review-actions" ref={actionRef}>
+                <div className="product-review-actions" ref={actionRef}>
                   <h3>Decisione</h3>
                   {!decisionsEnabled && (
-                    <p className="review-warning"><ShieldAlert size={16} /> Attiva shadow oppure on per decidere.</p>
+                    <p className="product-review-warning"><ShieldAlert size={16} /> Attiva shadow oppure on per decidere.</p>
                   )}
-                  <div className="review-action-buttons" role="group" aria-label="Azioni decisione">
+                  <div className="product-review-action-buttons" role="group" aria-label="Azioni decisione">
                     {(["same", "variants", "different", "snooze"] as ReviewAction[]).map((nextAction) => (
                       <button
                         key={nextAction}
                         className={action === nextAction ? "primary-btn" : "secondary-btn"}
-                        disabled={!decisionsEnabled || busy}
-                        onClick={() => { setAction(nextAction); setPreview(undefined); }}
+                        disabled={!caseActionable || busy || (["same", "variants", "different"].includes(nextAction) && !detail.candidate_product_id)}
+                        onClick={() => chooseAction(nextAction)}
                       >
                         {nextAction === "snooze" && <Clock3 size={16} />}
                         {reviewActionLabel(nextAction)}
@@ -598,8 +768,8 @@ export default function ProductReview() {
                   </div>
 
                   {action === "snooze" && (
-                    <label className="review-field">Rimanda di
-                      <select value={snoozeDays} onChange={(event) => setSnoozeDays(Number(event.target.value))}>
+                    <label className="product-review-field">Rimanda di
+                      <select value={snoozeDays} disabled={!caseActionable || busy} onChange={(event) => { invalidatePreview(); setSnoozeDays(Number(event.target.value)); }}>
                         <option value={7}>7 giorni</option>
                         <option value={30}>30 giorni</option>
                         <option value={90}>90 giorni</option>
@@ -608,43 +778,50 @@ export default function ProductReview() {
                   )}
 
                   {(action === "create" || action === "variants") && (
-                    <label className="review-field">
+                    <label className="product-review-field">
                       {action === "create" ? "Nome nuovo prodotto" : "Nome prodotto variante"}
-                      <input value={newProductName} onChange={(event) => setNewProductName(event.target.value)} />
+                      <input value={newProductName} disabled={!caseActionable || busy} onChange={(event) => { invalidatePreview(); setNewProductName(event.target.value); }} />
                     </label>
                   )}
 
-                  <div className="review-manual">
+                  <div className="product-review-manual">
                     <h4>Altre possibilità</h4>
-                    <div className="review-search-row">
+                    <div className="product-review-search-row">
                       <input
                         value={productQuery}
-                        onChange={(event) => setProductQuery(event.target.value)}
+                        disabled={!caseActionable || busy}
+                        onChange={(event) => {
+                          invalidatePreview();
+                          setProductQuery(event.target.value);
+                          setProductResults([]);
+                          setTargetProduct(undefined);
+                        }}
                         onKeyDown={(event) => { if (event.key === "Enter") searchProducts(); }}
                         placeholder="Cerca un altro prodotto attivo"
                         aria-label="Cerca un altro prodotto attivo"
                       />
-                      <button className="secondary-btn" onClick={searchProducts} disabled={busy || !decisionsEnabled}>
+                      <button className="secondary-btn" onClick={searchProducts} disabled={busy || !caseActionable}>
                         <Search size={16} /> Cerca
                       </button>
                       <button
                         className={action === "create" ? "primary-btn" : "secondary-btn"}
-                        disabled={busy || !decisionsEnabled}
-                        onClick={() => { setAction("create"); setPreview(undefined); }}
+                        disabled={busy || !caseActionable}
+                        onClick={() => chooseAction("create")}
                       >
                         <PackagePlus size={16} /> Crea nuovo
                       </button>
                     </div>
                     {!!productResults.length && (
-                      <div className="review-product-results">
+                      <div className="product-review-product-results">
                         {productResults.map((product) => (
                           <button
                             key={product.id}
                             className={targetProduct?.id === product.id ? "active" : ""}
+                            disabled={busy || !caseActionable}
                             onClick={() => {
+                              invalidatePreview();
                               setTargetProduct(product);
                               setAction("assign");
-                              setPreview(undefined);
                             }}
                           >
                             <b>{product.name}</b>
@@ -662,18 +839,18 @@ export default function ProductReview() {
                     )}
                   </div>
 
-                  <label className="review-field">Nota facoltativa
-                    <textarea value={reason} onChange={(event) => setReason(event.target.value)} rows={2} />
+                  <label className="product-review-field">Nota facoltativa
+                    <textarea value={reason} disabled={!caseActionable || busy} onChange={(event) => { invalidatePreview(); setReason(event.target.value); }} rows={2} />
                   </label>
 
                   {!preview ? (
-                    <button className="primary-btn" onClick={showPreview} disabled={busy || !decisionsEnabled}>
+                    <button className="primary-btn" onClick={showPreview} disabled={busy || !caseActionable || (action === "assign" && !targetProduct)}>
                       Anteprima effetto
                     </button>
                   ) : (
-                    <div className="review-preview" role="region" aria-label="Anteprima effetto">
+                    <div className="product-review-preview" role="region" aria-label="Anteprima effetto">
                       <h4>Anteprima: {reviewActionLabel(preview.action)}</h4>
-                      <div className="review-preview-grid">
+                      <div className="product-review-preview-grid">
                         <span>Righe coinvolte <b>{preview.affected_rows}</b></span>
                         <span>Spesa coinvolta <b>{euro(preview.affected_spend_eur)}</b></span>
                         <span>Righe modificate <b>{preview.changed_rows}</b></span>
@@ -682,15 +859,15 @@ export default function ProductReview() {
                         <span>Gruppi legacy <b>{preview.legacy_groups_will_update ? "aggiornati" : "invariati"}</b></span>
                       </div>
                       {!!preview.warnings?.length && (
-                        <ul className="review-warnings">
+                        <ul className="product-review-warnings">
                           {preview.warnings.map((warning: string) => <li key={warning}>{warning}</li>)}
                         </ul>
                       )}
-                      <div className="review-preview-actions">
-                        <button className="primary-btn" onClick={applyPreview} disabled={busy}>
+                      <div className="product-review-pproduct-review-actions">
+                        <button className="primary-btn" onClick={applyPreview} disabled={busy || !caseActionable}>
                           <Check size={16} /> Conferma decisione
                         </button>
-                        <button className="secondary-btn" onClick={() => setPreview(undefined)} disabled={busy}>
+                        <button className="secondary-btn" onClick={invalidatePreview} disabled={busy}>
                           Modifica
                         </button>
                       </div>
@@ -706,7 +883,7 @@ export default function ProductReview() {
         </div>
       )}
 
-      <section className="panel review-history">
+      <section className="panel product-review-history">
         <div className="panel-title">
           <h2><History size={18} /> Cronologia decisioni</h2>
           <span>Ultime 30</span>

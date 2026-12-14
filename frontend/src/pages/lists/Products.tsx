@@ -11,6 +11,7 @@ import {
 } from "../../components/UI";
 import { Page } from "../../components/Shell";
 import {useLatestRequest} from "../../hooks/useLatestRequest";
+import { supabaseOnline } from "../../lib/supabaseDataService";
 import { HistoricalReportPage } from "../HistoricalReport";
 
 import {SortHeader, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
@@ -103,7 +104,7 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
         subtitle="Prodotti canonici, prezzi e storico"
       >
         <div className="list-header-controls"><div className="list-header-main">
-          <SearchBox value={q} onChange={setQ} placeholder="Nome, marca o codice…" />{go&&<button className="secondary-btn" onClick={()=>go("product-review")}>Da verificare</button>}
+          <SearchBox value={q} onChange={setQ} placeholder="Nome, marca o codice…" />{go&&<button className="secondary-btn" disabled={supabaseOnline} title={supabaseOnline?"Disponibile solo nell’app locale":""} onClick={()=>go("product-review")}>Da verificare{supabaseOnline?" (solo locale)":""}</button>}
           <label className="page-size-control"><span>Mostra</span><select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(0); }}><option value={50}>50</option><option value={100}>100</option><option value={150}>150</option></select></label>
         </div><div className="pagination header-pagination" aria-label="Paginazione prodotti"><span>{totalItems ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, totalItems)} di ${totalItems}` : "Nessun prodotto"}</span><button disabled={page === 0} onClick={() => setPage((value) => value - 1)}>← Precedenti</button><button disabled={(page + 1) * pageSize >= totalItems} onClick={() => setPage((value) => value + 1)}>Successivi →</button></div></div>
       </PageHeader>
