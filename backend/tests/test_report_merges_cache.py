@@ -64,8 +64,8 @@ def test_central_history_points_carry_invoice_id(db, monkeypatch):
 
     monkeypatch.setattr(reports_eye, "central_product_page", page)
     monkeypatch.setattr(reports_eye, "central_product_detail", detail)
-    monkeypatch.setattr(reports_eye, "historical_product_report", lambda db, q: {})
-    res = asyncio.run(reports_eye.history_product("crostata marmellata", db))
+    monkeypatch.setattr(reports_eye, "historical_product_report", lambda db, q, **kwargs: {})
+    res = asyncio.run(reports_eye.history_product("crostata marmellata", db=db))
     pts = [p for b in res.get("suppliers", res.get("blocks", [])) for p in b["points"]]
     assert pts and pts[0]["invoice_id"] == "abc123"
 
@@ -86,8 +86,8 @@ def test_pieces_per_pack_makes_price_per_piece(db, monkeypatch):
 
     monkeypatch.setattr(reports_eye, "central_product_page", page)
     monkeypatch.setattr(reports_eye, "central_product_detail", detail)
-    monkeypatch.setattr(reports_eye, "historical_product_report", lambda db, q: {})
-    res = asyncio.run(reports_eye.history_product("crostata marmellata", db))
+    monkeypatch.setattr(reports_eye, "historical_product_report", lambda db, q, **kwargs: {})
+    res = asyncio.run(reports_eye.history_product("crostata marmellata", db=db))
     p = res["suppliers"][0]["points"][0]
     assert p["price"] == 2.0 and p["unit"] == "pz" and p["quantity"] == 2
 
