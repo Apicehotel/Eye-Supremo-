@@ -874,7 +874,7 @@ def _import_configs(
             "subcategory": str(value.get("subcategory") or "").strip() or None,
             "pieces_per_pack": _decimal_or_none(value.get("pieces_per_pack")),
             "normalization_unit": str(value.get("normalization_unit") or "").strip() or None,
-            "source_name_legacy": source,
+            "source_name_legacy": str(value.get("source_name") or source) if source.startswith("product:") else source,
         }
         changed = is_new or any(
             getattr(config, field) != new_value
@@ -916,11 +916,12 @@ def _import_tracking(
     for source_name, value in raw.items():
         source = str(source_name)
         enabled = bool(value.get("enabled")) if isinstance(value, dict) else bool(value)
+        legacy_source = str(value.get("source_name") or source) if isinstance(value, dict) and source.startswith("product:") else source
         product = _resolve_stable_product_key(db, source)
         reason = None if product is not None else "non_trovato"
         if product is None and not source.startswith("product:"):
             product, reason = _resolve_product_by_name(db, candidates_by_name, source)
-        resolutions[source] = (product, reason, enabled)
+        resolutions[source] = (product, reason, (enabled, legacy_source))
         if product is not None:
             claims[product.id].append(source)
 
@@ -929,7 +930,8 @@ def _import_tracking(
         for source, (product, _reason, _enabled) in resolutions.items()
         if product is not None and source.startswith("product:")
     }
-    for source, (product, reason, enabled) in resolutions.items():
+    for source, (product, reason, enabled_and_source) in resolutions.items():
+        enabled, legacy_source = enabled_and_source
         if product is None:
             stats["unresolved"] += 1
             unresolved["product_tracking"].append({"source_name": source, "reason": reason})
@@ -950,11 +952,11 @@ def _import_tracking(
         changed = (
             is_new
             or tracking.enabled != enabled
-            or tracking.source_name_legacy != source
+            or tracking.source_name_legacy != legacy_source
         )
         if changed:
             tracking.enabled = enabled
-            tracking.source_name_legacy = source
+            tracking.source_name_legacy = legacy_source
             tracking.updated_at = datetime.now()
             tracking.version = 1 if is_new else int(tracking.version or 1) + 1
         stats["resolved"] += 1

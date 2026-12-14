@@ -101,7 +101,9 @@ async def local_auth_guard(request: Request, call_next):
     public_auth = path in {"/api/eye/auth/status", "/api/eye/auth/login-options", "/api/eye/auth/login",
                            "/api/eye/auth/bootstrap", "/api/eye/auth/me", "/api/eye/auth/logout"}
     eye_protected = path.startswith("/api/eye/") and not public_auth
-    legacy_admin = path.startswith(DEVELOPER_ONLY_PREFIXES)
+    legacy_admin = path.startswith(DEVELOPER_ONLY_PREFIXES) or (
+        request.method == "PUT" and path in {"/api/product-config", "/api/product-tracking"}
+    )
     central_protected = central_identity.enabled() and path.startswith("/api/") and not public_auth and path not in {"/api/health", "/api/docs", "/api/openapi.json"}
     identity_context = None
     if eye_protected or legacy_admin or central_protected:

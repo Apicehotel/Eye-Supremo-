@@ -35,6 +35,7 @@ from ..product_identity_integration import (
     product_identity_payloads,
     resolve_product_reference,
     row_identity_payload,
+    validate_central_identity_contract,
 )
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
                                 normalized_source, parse_review_document, review_identity, split_review_blocks)
@@ -840,6 +841,37 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
                     detail["product"] = {**detail["product"], "product_id": product.id, "product_uuid": product.uuid, "identity_state": product.identity_state}
                 else:
                     detail["identity"] = {**identity_mode_semantics(mode), "applied": mode == "on", "state": "unknown" if mode != "off" else "legacy", "source": "central_name", "fallback": "canonical_name"}
+                if mode == "on":
+                    # Dettaglio centrale per nome: storico/statistiche entrano
+                    # solo con contratto validato per lo stesso UUID locale
+                    # (o unico UUID validato se locale assente).
+                    expected_uuid = product.uuid if product is not None else None
+                    history = detail.get("history") or []
+                    validated_history = []
+                    excluded_history = []
+                    for row in history:
+                        validated = validate_central_identity_contract(
+                            row.get("product_identity"), expected_product_uuid=expected_uuid
+                        )
+                        item = {**row, "identity": validated}
+                        if validated["reliable"]:
+                            validated_history.append(item)
+                        else:
+                            excluded_history.append(item)
+                    uuids = {item["identity"]["product_uuid"] for item in validated_history}
+                    if len(uuids) > 1:
+                        excluded_history.extend(validated_history)
+                        validated_history = []
+                    detail["history_unverified"] = excluded_history
+                    detail["history"] = validated_history
+                    product_detail = dict(detail.get("product") or {})
+                    for field in ("purchases", "min_price", "max_price", "avg_price"):
+                        if field in product_detail:
+                            product_detail[f"{field}_unverified"] = product_detail[field]
+                    if not validated_history:
+                        product_detail["purchases"] = 0
+                        product_detail["min_price"] = product_detail["max_price"] = product_detail["avg_price"] = None
+                    detail["product"] = product_detail
                 detail["source"] = "central"
             finally:
                 db.close()
@@ -853,18 +885,29 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
             .where(Product.nome_canonico.ilike(canonical_name))
             .order_by(Product.id)
         ).all()
+        mode = get_product_identity_mode(db)
         visible_candidates = [
             candidate
             for candidate in candidates
-            if candidate.source not in {"legacy_group", "review_queue"} or get_product_identity_mode(db) == "on"
+            if normalize_text(candidate.nome_canonico) == normalize_text(canonical_name)
+            and (candidate.source not in {"legacy_group", "review_queue"} or mode == "on")
+            and (mode != "on" or candidate.status == "active")
         ]
-        product = visible_candidates[0] if visible_candidates else resolve_product_reference(db, source_name=canonical_name)
+        product = visible_candidates[0] if len(visible_candidates) == 1 else resolve_product_reference(db, source_name=canonical_name)
         if product is not None and product.source in {"legacy_group", "review_queue"} and get_product_identity_mode(db) != "on":
             product = None
         if not product:
             raise HTTPException(404, "Prodotto non trovato nella cache locale")
-        mode = get_product_identity_mode(db)
-        history = db.execute(select(InvoiceRow, Invoice, Supplier).select_from(InvoiceRow).join(Invoice, InvoiceRow.invoice_id == Invoice.id).join(Supplier, Invoice.supplier_id == Supplier.id).where(InvoiceRow.product_id == product.id).order_by(Invoice.data)).all()
+        from ..models import InvoiceRowMatch
+        history = db.execute(
+            select(InvoiceRow, Invoice, Supplier)
+            .select_from(InvoiceRow)
+            .join(Invoice, InvoiceRow.invoice_id == Invoice.id)
+            .join(Supplier, Invoice.supplier_id == Supplier.id)
+            .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
+            .where((InvoiceRow.product_id == product.id) | (InvoiceRowMatch.product_id == product.id))
+            .order_by(Invoice.data)
+        ).all()
         identities = load_row_identities(db, [r.id for r, _i, _s in history]) if mode != "off" else {}
         identity = product_identity_payloads(db, [product.id], mode=mode, include_aliases=True).get(product.id)
         history_items = []
@@ -872,9 +915,9 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
             item = {"date": i.data.isoformat(), "supplier": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": float(r.quantita), "price": float(r.prezzo_unitario), "normalized_price": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id, "row_id": r.id}
             if mode != "off":
                 match, matched_product = identities.get(r.id, (None, None))
-                item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product or product, supplier=s)
+                item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product, supplier=s)
             history_items.append(item)
-        return {"offline": True, "source": "local", "identity": identity, "aliases": (identity or {}).get("aliases", []), "product": {"nome_canonico": product.nome_canonico, "categoria": product.categoria, "marca": product.marca, "unita_base": product.unita_base, "product_id": product.id, "product_uuid": product.uuid, "identity_state": product.identity_state}, "history": history_items}
+        return {"offline": True, "source": "local", "identity": identity, "aliases": (identity or {}).get("aliases", []), "history_reliable": [item for item in history_items if (item.get("identity") or {}).get("reliable")], "history_excluded": [item for item in history_items if mode == "on" and not (item.get("identity") or {}).get("reliable")], "product": {"nome_canonico": product.nome_canonico, "categoria": product.categoria, "marca": product.marca, "unita_base": product.unita_base, "product_id": product.id, "product_uuid": product.uuid, "identity_state": product.identity_state}, "history": history_items}
     finally:
         db.close()
 

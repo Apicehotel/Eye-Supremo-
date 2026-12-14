@@ -23,6 +23,7 @@ from ..product_identity_integration import (
     reliability_summary,
     resolve_product_reference,
     stable_product_configs,
+    validate_central_identity_contract,
 )
 from ..report_service import historical_product_report, local_variant_matches, report_from_entries
 
@@ -47,27 +48,108 @@ def _central_report_identity(db: Session, rows: list[dict], *, product_name: str
     if mode == "off":
         return {**identity_mode_semantics(mode), "applied": False, "source": "central_name"}
     entries = []
+    validated_uuids = set()
     for row in rows:
         contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else {}
-        verified = bool(contract.get("reliable") and contract.get("product_uuid"))
+        validated = validate_central_identity_contract(contract)
+        verified = bool(validated["reliable"])
+        if verified:
+            validated_uuids.add(validated["product_uuid"])
+        spend = row.get("line_total") or row.get("totale_riga") or row.get("spend_eur")
+        if spend is None:
+            spend = float(row.get("quantity") or 0) * float(row.get("unit_price") or 0)
         entries.append({
-            "spend_eur": row.get("line_total") or row.get("totale_riga") or row.get("spend_eur") or 0,
+            "spend_eur": spend,
             "identity": {
-                "state": contract.get("match_band") or contract.get("match_status") or "unknown",
-                "would_include_in_on": verified,
+                **validated,
+                "reliable": verified if mode == "on" else False,
+                "would_be_reliable": verified,
+                "would_include_in_on": verified and len(validated_uuids) <= 1,
                 "exclusion_reason": None if verified else "central_identity_unverified",
             },
         })
-    product = resolve_product_reference(db, source_name=product_name) if product_name else None
+    if len(validated_uuids) > 1:
+        for entry in entries:
+            if entry["identity"].get("would_include_in_on"):
+                entry["identity"]["would_include_in_on"] = False
+                entry["identity"]["exclusion_reason"] = "identity_multiple_candidates"
     return {
         **reliability_summary(entries, mode=mode),
         "source": "central_name",
         "fallback": "canonical_name",
-        "product_id": product.id if product else None,
-        "product_uuid": product.uuid if product else None,
-        "canonical_name": product.nome_canonico if product else product_name,
-        "identity_state": product.identity_state if product else None,
+        "product_id": None,
+        "product_uuid": next(iter(validated_uuids)) if len(validated_uuids) == 1 else None,
+        "canonical_name": product_name,
+        "identity_state": None,
+        "validated_product_uuids": sorted(validated_uuids),
     }
+
+
+def _central_entries_for_mode(db: Session, entries: list[dict], *, product_name: str | None = None):
+    """In on tiene solo contratti validati di un unico UUID.
+
+    Restituisce (entries_incluse, identity, matches, excluded_points).
+    In off/shadow le entries restano legacy e identity è solo preview.
+    """
+    mode = get_product_identity_mode(db)
+    identity = _central_report_identity(db, entries, product_name=product_name)
+    if mode != "on":
+        return entries, identity, [], []
+    included = []
+    excluded = []
+    by_uuid: dict[str, list[dict]] = defaultdict(list)
+    for entry in entries:
+        validated = validate_central_identity_contract(entry.get("product_identity"))
+        entry = {**entry, "identity": validated}
+        if validated["reliable"]:
+            by_uuid[validated["product_uuid"]].append(entry)
+        else:
+            excluded.append({
+                "row_id": entry.get("row_id"), "invoice_id": entry.get("invoice_id"),
+                "invoice": entry.get("invoice"), "date": entry.get("date"),
+                "supplier": entry.get("supplier"), "description": entry.get("description"),
+                "spend_eur": float(entry.get("spend_eur") or 0), "identity": validated,
+                "source": "central",
+            })
+    if len(by_uuid) != 1:
+        matches = []
+        for uuid_value, values in sorted(by_uuid.items()):
+            name = values[0]["identity"].get("canonical_name") or product_name or uuid_value
+            matches.append({
+                "canonical_name": name, "canonical_names": [name], "purchases": len(values),
+                "avg_price": round(sum(float(v["price"]) for v in values) / len(values), 4),
+                "product_uuid": uuid_value, "identity": values[0]["identity"],
+            })
+            for entry in values:
+                excluded.append({
+                    "row_id": entry.get("row_id"), "invoice_id": entry.get("invoice_id"),
+                    "invoice": entry.get("invoice"), "date": entry.get("date"),
+                    "supplier": entry.get("supplier"), "description": entry.get("description"),
+                    "spend_eur": float(entry.get("spend_eur") or 0),
+                    "identity": {**entry["identity"], "exclusion_reason": "identity_multiple_candidates"},
+                    "source": "central",
+                })
+        return [], identity, matches, excluded
+    included = next(iter(by_uuid.values()))
+    # Unità dominante: le altre sono escluse e dichiarate, non mediate.
+    unit_counts: dict[str, int] = defaultdict(int)
+    for entry in included:
+        unit_counts[str(entry.get("unit") or "pz").lower()] += 1
+    dominant = max(unit_counts, key=unit_counts.get)
+    comparable = []
+    for entry in included:
+        if str(entry.get("unit") or "pz").lower() == dominant:
+            comparable.append(entry)
+        else:
+            excluded.append({
+                "row_id": entry.get("row_id"), "invoice_id": entry.get("invoice_id"),
+                "invoice": entry.get("invoice"), "date": entry.get("date"),
+                "supplier": entry.get("supplier"), "description": entry.get("description"),
+                "spend_eur": float(entry.get("spend_eur") or 0),
+                "identity": {**entry["identity"], "exclusion_reason": "unit_incompatible"},
+                "source": "central",
+            })
+    return comparable, identity, [], excluded
 
 
 @router.get("/reports/history-product")
@@ -77,14 +159,28 @@ async def history_product(
     product_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
+    if not isinstance(product_uuid, str) or not product_uuid.strip():
+        product_uuid = None
+    if isinstance(product_id, bool) or not isinstance(product_id, int):
+        product_id = None
     result = historical_product_report(db, q, product_uuid=product_uuid, product_id=product_id)
     # Family searches must pass through the same semantic guards for both the
     # local database and the central catalogue. Otherwise an old local broad
     # match could reintroduce ``lampada`` when the user asked for ``lampadine``.
     normalized_query = q.strip().lower()
     mode = get_product_identity_mode(db)
+    if product_uuid or product_id:
+        # Explicit è terminale in ogni modalità: in off/shadow viene ignorato
+        # dal servizio legacy e non deve deviare verso il centrale; in on un
+        # UUID inesistente non viene sostituito da un prodotto per nome.
+        return result
     if mode == "on" and len(result.get("identity_matches") or []) > 1:
         return {**result, "summary": None, "suppliers": [], "dates": [], "matches": sort_variants(result["identity_matches"], name_key="canonical_name")}
+    if mode == "on" and result.get("summary"):
+        variants = local_variant_matches(result)
+        if variants:
+            return {**result, "summary": None, "suppliers": [], "dates": [], "matches": sort_variants(variants, name_key="canonical_name")}
+        return result
     if result.get("summary") and not (product_uuid or product_id) and normalized_query not in {"lampadine", "a4", "carta a4", "acqua"}:
         # Gusti o formati diversi non vanno mescolati in un solo storico: prima si sceglie la variante.
         variants = local_variant_matches(result)
@@ -116,11 +212,14 @@ async def history_product(
             price = row.get("unit_price")
             if price is None or float(price) <= 0:
                 continue
-            entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": str(row.get("normalized_unit") or row.get("original_unit") or "unità").lower(), "date": row.get("invoice_date"), "price": float(price), "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "description": row.get("original_description") or q})
-        note = "Confronto famiglia Acqua: sono incluse le righe acqua compatibili di tutti i fornitori." if q.strip().lower() == "acqua" else "Confronto famiglia A4: sono incluse le righe prodotto A4 di tutti i fornitori."
-        family_report = report_from_entries(q, entries, product=q.strip().upper(), manufacturers=[], note=note, identity=_central_report_identity(db, list(merged_matches.values()), product_name=q.strip()))
+            entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": str(row.get("normalized_unit") or row.get("original_unit") or "unità").lower(), "date": row.get("invoice_date"), "price": float(price), "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "row_id": row.get("id"), "description": row.get("original_description") or q, "spend_eur": row.get("line_total") or row.get("totale_riga") or float(row.get("quantity") or 0) * float(price), "product_identity": row.get("product_identity")})
+        note = "Confronto famiglia A4: in modalità identità attiva entrano solo righe con contratto validato e unico UUID; le altre sono escluse e dichiarate." if mode == "on" else "Confronto famiglia A4: sono incluse le righe prodotto A4 di tutti i fornitori."
+        included, identity, matches, excluded = _central_entries_for_mode(db, entries, product_name=q.strip())
+        if mode == "on" and not included:
+            return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": excluded}
+        family_report = report_from_entries(q, included, product=q.strip().upper(), manufacturers=[], note=note, identity=identity)
         if family_report:
-            return family_report
+            return {**family_report, "excluded_identity_points": excluded}
     # Local-first installations may have no Invoice rows while the shared
     # catalogue is already populated. Adapt the central product detail to the
     # same report contract used by the Excel-inspired UI.
@@ -132,7 +231,7 @@ async def history_product(
     for page_item in pages:
         for item in page_item.get("items", []):
             if item.get("nome_canonico") and is_catalog_product(item["nome_canonico"]) and is_product_search_match(item["nome_canonico"], q):
-                merged[item["nome_canonico"]] = item
+                merged[(item.get("product_uuid") or (item.get("identity") or {}).get("product_uuid") or "", item["nome_canonico"])] = item
     # The historical report has its own variant picker. Keep it aligned with
     # the product catalogue: equivalent descriptions with the same content
     # must appear as one product, while the source names remain available for
@@ -179,12 +278,15 @@ async def history_product(
             if pieces and row.get("unit_price"):
                 price = float(row["unit_price"]) / pieces
                 unit = configured_unit
-            entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("id"), "description": product_name})
-        built = report_from_entries(q, entries, product=product_name, manufacturers=[], note="Storico costruito direttamente sulle righe fattura centrali; identità locale non verificata.", identity=_central_report_identity(db, rows, product_name=product_name))
+            entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("id"), "row_id": row.get("id"), "description": product_name, "spend_eur": row.get("line_total") or row.get("totale_riga") or float(row.get("quantity") or 0) * float(row.get("unit_price") or price), "product_identity": row.get("product_identity")})
+        included, identity, matches, excluded = _central_entries_for_mode(db, entries, product_name=product_name)
+        if mode == "on" and not included:
+            return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": excluded}
+        built = report_from_entries(q, included, product=product_name, manufacturers=[], note="Storico centrale: in modalità identità attiva solo contratti validati e unico UUID.", identity=identity)
         if built:
-            return built
+            return {**built, "excluded_identity_points": excluded}
         return result
-    matches = [{"canonical_name": x.get("nome_canonico"), "canonical_names": x.get("canonical_names") or [x.get("nome_canonico")], "brand": x.get("marca"), "purchases": x.get("purchases"), "avg_price": x.get("avg_price"), "recognition": x.get("recognition"), "identity": x.get("identity") or _central_report_identity(db, [], product_name=x.get("nome_canonico")), "product_uuid": (x.get("identity") or {}).get("product_uuid")} for x in page.get("items", []) if x.get("nome_canonico")]
+    matches = [{"canonical_name": x.get("nome_canonico"), "canonical_names": x.get("canonical_names") or [x.get("nome_canonico")], "brand": x.get("marca"), "purchases": x.get("purchases"), "avg_price": x.get("avg_price"), "recognition": x.get("recognition"), "identity": x.get("identity") or _central_report_identity(db, [], product_name=x.get("nome_canonico")), "product_uuid": x.get("product_uuid") or ((x.get("identity") or {}).get("product_uuid") if validate_central_identity_contract((x.get("identity") or {}).get("contract") or x.get("identity"))["reliable"] else None)} for x in page.get("items", []) if x.get("nome_canonico")]
     matches = sort_variants(annotate_variants(matches, name_key="canonical_name"), name_key="canonical_name")
     # A one-word family search (for example "acqua") is intentionally not
     # collapsed into the first catalogue row: let the user choose the exact
@@ -217,14 +319,17 @@ async def history_product(
             # la quantità resta quella riportata in fattura.
             price = float(row["unit_price"]) / pieces
             unit = "pz"
-        entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "description": product["nome_canonico"]})
-    built = report_from_entries(q, entries, product=product["nome_canonico"], manufacturer=product.get("marca"), note="Fallback centrale per nome: identità locale dichiarata separatamente; confronti solo stessa unità.", identity=_central_report_identity(db, history, product_name=product["nome_canonico"]))
-    return built or result
+        entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "row_id": row.get("id"), "description": product["nome_canonico"], "spend_eur": row.get("line_total") or row.get("totale_riga") or float(row.get("quantity") or 0) * float(row.get("unit_price") or price or 0), "product_identity": row.get("product_identity")})
+    included, identity, matches, excluded = _central_entries_for_mode(db, entries, product_name=product["nome_canonico"])
+    if mode == "on" and not included:
+        return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": excluded}
+    built = report_from_entries(q, included, product=product["nome_canonico"], manufacturer=product.get("marca"), note="Fallback centrale: in modalità identità attiva solo contratti validati e unico UUID; confronti solo stessa unità.", identity=identity)
+    return {**built, "excluded_identity_points": excluded} if built else result
 
 
 
 def _product_configs(db: Session) -> dict:
-    return stable_product_configs(db)
+    return stable_product_configs(db, include_stable=(get_product_identity_mode(db) == "on"))
 
 
 def _normalization_config(db: Session, names: list[str]) -> tuple[float | None, str]:
@@ -232,7 +337,10 @@ def _normalization_config(db: Session, names: list[str]) -> tuple[float | None, 
     configs = _product_configs(db)
     for name in names:
         product = resolve_product_reference(db, source_name=name)
-        config = config_for_product_or_row(db, configs, product=product, description=name)
+        config = config_for_product_or_row(
+            db, configs, product=product, description=name,
+            allow_stable=(get_product_identity_mode(db) == "on"),
+        )
         value = config.get("pieces_per_pack") if isinstance(config, dict) else None
         if value and float(value) > 0:
             return float(value), str(config.get("normalization_unit") or "pz")

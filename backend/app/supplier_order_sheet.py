@@ -127,11 +127,11 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         })
 
     # Riepilogo per articolo (per codice, come il foglio).
-    by_code: dict[str, list[dict]] = defaultdict(list)
+    by_code: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rows:
-        by_code[r["code"] or r["article"]].append(r)
+        by_code[(r["code"] or r["article"], str(r["unit"] or "").strip().lower())].append(r)
     summary = []
-    for code, items in by_code.items():
+    for (code, _unit_key), items in by_code.items():
         order_dates = sorted(i["order_date"] for i in items if i["order_date"])
         summary.append({
             "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
@@ -156,7 +156,8 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         if not r["date"] or chosen is None or int(r["date"][:4]) != chosen:
             continue
         key = r["code"] or r["article"]
-        entry = grid.setdefault(key, {
+        grid_key = (key, str(r["unit"] or "").strip().lower())
+        entry = grid.setdefault(grid_key, {
             "code": r["code"], "article": r["article"], "unit": r["unit"], "days": {}, "prices": {}, "invoice_date_days": [],
             "key": key, "original_key": key, "stable_key": key,
             "proposed_key": r.get("proposed_key") or key,
@@ -236,7 +237,8 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         state = (identity or {}).get("state") or "unknown"
         identity_states[state] = identity_states.get(state, 0) + 1
     checks = {
-        "distinct_articles": len(by_code), "movements": len(rows), "undated_movements": len(undated),
+        "distinct_articles": len({code for code, _unit in by_code}),
+        "distinct_article_units": len(by_code), "movements": len(rows), "undated_movements": len(undated),
         "credit_notes": sum(1 for r in rows if r["document_type"].lower().startswith("nota")),
         "invoices": len(invoice_rows), "price_rows": len(prices),
         "invoices_balanced": sum(1 for r in invoice_rows if r["outcome"] == "OK"),
@@ -252,6 +254,10 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         "identity_suggested_articles": identity_states.get("suggested", 0),
         "identity_unknown_articles": identity_states.get("unknown", 0),
         "identity_conflict_articles": identity_states.get("conflict", 0),
+        "identity_rejected_articles": identity_states.get("rejected", 0),
+        "identity_superseded_articles": identity_states.get("superseded", 0),
+        "identity_archived_articles": identity_states.get("archived", 0),
+        "identity_expired_articles": identity_states.get("expired", 0),
     }
     rows.sort(key=lambda r: (r["date"] or "", r["article"].lower()))
     return {
@@ -264,7 +270,8 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
 
 def article_page(data: dict, code: str, identity_by_key: dict | None = None, identity_mode: str = "off") -> dict:
     views = build_sheet_views(data, identity_by_key=identity_by_key, identity_mode=identity_mode)
-    items = [m for m in views["movements"] if (m["code"] or m["article"]) == code or m.get("proposed_key") == code]
+    # Solo chiave originale: product:<uuid> non ri-aggrega chiavi foglio diverse.
+    items = [m for m in views["movements"] if (m["code"] or m["article"]) == code]
     if not items:
         return {"code": code, "movements": []}
     return {

@@ -3,7 +3,8 @@ import { AlertTriangle, CheckCircle2, Database, Download, HardDrive, RefreshCw }
 import { euro, eyeApi, eyeBlob } from "../lib/api";
 import { useLatestRequest } from "../hooks/useLatestRequest";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
-import { excludedSummaryText, identityModeLabel, identityStateLabel } from "../lib/productIdentity";
+import { excludedSummaryText, identityExcludedHeading, identityModeLabel, identityStateLabel, identitySummaryText, identityTone, isIdentityPreview, isIdentityVisible } from "../lib/productIdentity";
+import { supabaseOnline } from "../lib/supabaseDataService";
 
 type Health = {
   generated_at: string;
@@ -47,6 +48,11 @@ type DataQuality = {
     mode: string;
     economic_effect?: string;
     applied?: boolean;
+    excluded_are_preview?: boolean;
+    fallback?: string | boolean | null;
+    fallback_unverified?: boolean;
+    unverified_fallback?: boolean;
+    source?: string;
     included_rows: number;
     included_absolute_spend_eur: number;
     confirmed_rows: number;
@@ -258,6 +264,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
   const requests = useLatestRequest();
 
   async function load() {
+    if (supabaseOnline) return;
     const request = requests.start();
     setBusy(true);
     try {
@@ -291,6 +298,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
   }
 
   async function exportQuality(format: "json" | "csv") {
+    if (supabaseOnline) { setQualityError("Export qualità dati non disponibile nella versione online: usa l’app locale."); return; }
     setExporting(format);
     setQualityError("");
     try {
@@ -304,6 +312,9 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
   }
 
   useEffect(() => { load(); }, []);
+  if (supabaseOnline) {
+    return <><PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione" /><section className="panel" role="status"><Empty title="Salute dati non disponibile online" text="Diagnostica ed export leggono l’archivio locale: apri Eye Supremo sul PC locale." /></section></>;
+  }
   if (error && !data) {
     return <section className="panel" role="alert"><p>{error}</p><button className="primary-btn" onClick={load}>Riprova</button></section>;
   }
@@ -318,6 +329,9 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
     ? quality.suspected_duplicates.same_file_hash.groups +
       quality.suspected_duplicates.same_supplier_number_date_total.groups
     : 0;
+  const coverage = quality?.product_identity_coverage;
+  const coverageVisible = isIdentityVisible(coverage as any);
+  const coveragePreview = isIdentityPreview(coverage as any);
 
   return <>
     <PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione">
@@ -339,6 +353,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
           <p className="health-note">
             Fotografia in sola lettura dell’archivio locale. Non corregge, non sincronizza e non invia dati all’esterno.
             {quality && <> Generata il {when(quality.generated_at)} in {number(Math.round(quality.duration_ms))} ms.</>}
+            {" "}Ambito export JSON/CSV: intero archivio locale; in questa pagina non ci sono filtri da applicare.
           </p>
         </div>
         <div className="button-row">
@@ -355,7 +370,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
       {!quality && !qualityError && <Loading />}
       {quality && <>
         <section className="data-health-grid data-quality-kpis">
-          <article className="kpi"><div><span>Identità affidabile</span><strong>{quality.product_identity_coverage?.reliable_percent_rows != null ? percent(quality.product_identity_coverage.reliable_percent_rows) : percent(quality.product_identity.with_product_id.percent_rows)}</strong><small>{quality.product_identity_coverage ? `${number(quality.product_identity_coverage.included_rows)} righe confermate/automatiche · ${euro(quality.product_identity_coverage.included_absolute_spend_eur)} · ${identityModeLabel(quality.product_identity_coverage.mode)}` : `${number(quality.product_identity.with_product_id.rows)} su ${number(quality.product_identity.total_product_rows)} righe`}</small></div></article>
+          <article className="kpi"><div><span>{coverageVisible ? (coveragePreview ? "Identità che sarebbe affidabile" : "Identità affidabile inclusa") : "Righe con product_id · legacy"}</span><strong>{coverageVisible && coverage?.reliable_percent_rows != null ? percent(coverage.reliable_percent_rows) : percent(quality.product_identity.with_product_id.percent_rows)}</strong><small>{coverageVisible && coverage ? `${coveragePreview ? "includerebbe" : "incluse"} ${number(coverage.included_rows)} righe confermate/automatiche · ${euro(coverage.included_absolute_spend_eur)} · ${identityModeLabel(coverage.mode)}` : `${number(quality.product_identity.with_product_id.rows)} su ${number(quality.product_identity.total_product_rows)} righe · comportamento legacy`}</small></div></article>
           <article className="kpi"><div><span>Senza product_id</span><strong>{number(quality.product_identity.without_product_id.rows)}</strong><small>{percent(quality.product_identity.without_product_id.percent_rows)} delle righe · {euro(quality.product_identity.without_product_id.spend_eur)}</small></div></article>
           <article className="kpi"><div><span>Prezzo normalizzato presente</span><strong>{percent(quality.normalized_prices.stored_present.percent_rows)}</strong><small>{number(quality.normalized_prices.stored_present.rows)} righe · mancano {number(quality.normalized_prices.stored_missing_or_zero.rows)}</small></div></article>
           <article className="kpi"><div><span>Fatture da verificare</span><strong>{number(quality.invoices.attention.distinct_invoices_to_verify)}</strong><small>fatture distinte, senza doppi conteggi · dettaglio segnali: {number(reconciliationOutside)} quadrature fuori tolleranza · {number(duplicateGroups)} gruppi duplicati sospetti · {number(quality.invoices.without_rows)} senza righe</small></div></article>
@@ -363,7 +378,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
 
         <section className="dashboard-grid data-health-columns">
           <article className="panel">
-            <div className="panel-title"><h2>Identità prodotti</h2>{go&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={quality.product_identity_coverage?.excluded_rows ? "warn" : "ok"}>{quality.product_identity_coverage ? identityModeLabel(quality.product_identity_coverage.mode) : `${percent(quality.product_identity.with_product_id.percent_rows)} collegato`}</Status></div>
+            <div className="panel-title"><h2>Identità prodotti</h2>{go&&coverageVisible&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={coverageVisible ? identityTone(coverage as any) : "ok"}>{coverage ? identityModeLabel(coverage.mode) : `${percent(quality.product_identity.with_product_id.percent_rows)} collegato`}</Status></div>{coverageVisible && <p className="health-note" role="status" aria-live="polite">{identitySummaryText(coverage as any)}{excludedSummaryText(coverage as any) ? ` · ${excludedSummaryText(coverage as any)}` : ""}</p>}
             <div className="health-list">
               <div><span>Righe prodotto</span><b>{number(quality.product_identity.total_product_rows)}</b></div>
               <div><span>Spesa righe prodotto</span><b>{euro(quality.product_identity.total_product_spend_eur)}</b></div>
@@ -375,17 +390,19 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
               <div><span>Alias confermati / totali</span><b>{number(quality.aliases.confirmed)} / {number(quality.aliases.total)}</b></div>
               <div><span>Alias non confermati</span><b>{number(quality.aliases.unconfirmed)}</b></div>
               <div><span>Prodotti senza alias</span><b>{number(quality.aliases.products_without_aliases)}</b></div>
-              {quality.product_identity_coverage && <>
-                <div><span>Righe confermate</span><b>{number(quality.product_identity_coverage.confirmed_rows)}</b></div>
-                <div><span>Righe automatiche affidabili</span><b>{number(quality.product_identity_coverage.auto_high_rows)}</b></div>
-                <div><span>Righe escluse dai confronti affidabili</span><b>{number(quality.product_identity_coverage.excluded_rows)} · {euro(quality.product_identity_coverage.excluded_absolute_spend_eur)}</b></div>
+              {coverageVisible && quality.product_identity_coverage && <>
+                <div><span>{coveragePreview ? "Righe confermate che includerebbe" : "Righe confermate incluse"}</span><b>{number(quality.product_identity_coverage.confirmed_rows)}</b></div>
+                <div><span>{coveragePreview ? "Righe automatiche affidabili che includerebbe" : "Righe automatiche affidabili incluse"}</span><b>{number(quality.product_identity_coverage.auto_high_rows)}</b></div>
+                <div><span>{identityExcludedHeading(coverage as any)}</span><b>{number(quality.product_identity_coverage.excluded_rows)} · {euro(quality.product_identity_coverage.excluded_absolute_spend_eur)}</b></div>
                 {(quality.product_identity_coverage.by_state || []).map(item => <div key={item.state}><span>{identityStateLabel(item.state)}</span><b>{number(item.rows)} righe · {percent(item.percent_rows)} · {euro(item.absolute_spend_eur)}</b></div>)}
-                {excludedSummaryText(quality.product_identity_coverage as any) && <div><span>Motivi esclusione</span><b>{excludedSummaryText(quality.product_identity_coverage as any)}</b></div>}
+                {excludedSummaryText(quality.product_identity_coverage as any) && <div><span>{coveragePreview ? "Motivi per cui escluderebbe" : "Motivi esclusione"}</span><b>{excludedSummaryText(quality.product_identity_coverage as any)}</b></div>}
                 <div><span>Alias per ambito</span><b>{Object.entries(quality.product_identity_coverage.aliases?.by_scope || {}).map(([scope, count]) => `${scope === "supplier" ? "fornitore" : "globale"} ${number(count)}`).join(" · ") || "—"}</b></div>
                 <div><span>Conflitti alias / codice fornitore</span><b>{number(quality.product_identity_coverage.aliases?.conflicts || 0)} / {number(quality.product_identity_coverage.aliases?.supplier_code_conflicts || 0)}</b></div>
                 <div><span>Copertura codice articolo</span><b>{percent(quality.product_identity_coverage.supplier_code_coverage?.percent_rows || 0)} · {number(quality.product_identity_coverage.supplier_code_coverage?.rows_with_code || 0)} righe</b></div>
                 <div><span>Casi Da verificare aperti/rimandati</span><b>{number((quality.product_identity_coverage.review_items?.by_status.open || 0) + (quality.product_identity_coverage.review_items?.by_status.snoozed || 0))} · {euro(quality.product_identity_coverage.review_items?.open_spend_eur || 0)}</b></div>
                 <div><span>Configurazioni / monitoraggio stabili</span><b>{number(quality.product_identity_coverage.configs || 0)} / {number(quality.product_identity_coverage.tracking || 0)}</b></div>
+                {quality.product_identity_coverage.products?.by_identity_state && <div><span>Prodotti per stato identità</span><b>{Object.entries(quality.product_identity_coverage.products.by_identity_state).map(([state, count]) => `${identityStateLabel(state)} ${number(count)}`).join(" · ") || "—"}</b></div>}
+                {quality.product_identity_coverage.products?.by_status && <div><span>Prodotti per stato archivio</span><b>{Object.entries(quality.product_identity_coverage.products.by_status).map(([state, count]) => `${identityStateLabel(state)} ${number(count)}`).join(" · ") || "—"}</b></div>}
               </>}
             </div>
           </article>

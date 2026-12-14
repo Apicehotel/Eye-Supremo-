@@ -223,7 +223,9 @@ def test_catalog_identity_alias_codes_and_reliability(client, db):
     assert item["identity"]["reliability"]["excluded_rows"] >= 1
     assert variant.id in item["identity"]["not_same_product_ids"]
     # Statistiche economiche locali: solo righe affidabili collegate.
-    assert item["purchases"] == 3
+    assert item["purchases"] == 2
+    assert item["purchases_all_units"] == 3
+    assert item["price_unit"] == "pz"
 
 
 def test_orders_keys_shadow_on_and_supplier_code_scope(db):
@@ -257,7 +259,10 @@ def test_orders_keys_shadow_on_and_supplier_code_scope(db):
                                 "supplier_code": "X1", "supplier_code_normalized": "X1"}}]},
     ]
     built = build_supplier_orders(invoices, identity_mode="on")
-    assert {item["key"] for item in built["summary"]} == {"supplier-code:1:X1", "supplier-code:2:X1"}
+    assert {item["key"] for item in built["summary"]} == {
+        "supplier-code:uno:X1:suggested:articolo uno",
+        "supplier-code:due:X1:suggested:articolo due",
+    }
 
 
 def test_sheet_identity_confirmed_suggested_and_original_key(db):
@@ -362,7 +367,7 @@ def test_diagnostics_and_central_contract(db):
     assert suggested_contract["candidate_product_uuid"] == suggested_product.uuid
     assert suggested_contract["reliable"] is False
     agent_report = _report_from_rows([
-        {"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "identity": {"reliable": True, "product_uuid": product.uuid}},
+        {"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "identity": {"mode": "on", "state": "confirmed", "product_status": "active", "reliable": True, "product_uuid": product.uuid}},
         {"supplier": "Altro Inventato", "description": "Prodotto inventato", "date": "2026-01-02", "unit": "pz", "unit_price": 1, "identity": {"reliable": False, "product_uuid": product.uuid}},
     ], "prodotto inventato", identity_mode="on")
     assert [block["supplier"] for block in agent_report["suppliers"]] == ["Fornitore Inventato"]

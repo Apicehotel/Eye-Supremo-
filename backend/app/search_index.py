@@ -159,30 +159,35 @@ def _product_match_clauses(needle: str):
 def _identity_candidate_rows(db: Session, query: str, year: str | None):
     """Righe aggiuntive in modalità on da alias/nome/codice fornitore.
 
-    Un codice trova solo righe dello stesso fornitore dell'alias confermato
-    (o suggerito, etichettato come tale): codici uguali di fornitori diversi
-    restano separati. Alias rifiutati non sono candidati.
+    Ricerca per codice: solo righe con quel codice e ambito fornitore
+    dell'alias; una riga rifiutata/conflitto non viene presentata come
+    ``supplier_code_exact``. La ragione è calcolata per riga/alias/fornitore,
+    non per solo prodotto.
     """
-    candidates = identity_search_candidates(db, query, limit=100)
+    candidates = identity_search_candidates(db, query, limit=50)
     if not candidates:
         return [], {}
     clauses = []
-    reasons: dict[int, dict] = {}
     for candidate in candidates:
-        reasons.setdefault(candidate["product_id"], candidate)
         alias = candidate.get("alias")
+        reason = candidate["reason"]
         match_clause = InvoiceRow.id.in_(
             select(InvoiceRowMatch.invoice_row_id).where(
                 InvoiceRowMatch.product_id == candidate["product_id"],
                 InvoiceRowMatch.status.in_(("confirmed", "auto_high", "suggested")),
             )
         )
+        if reason in {"supplier_code_exact", "supplier_code_suggested"} and alias is not None:
+            code_clause = InvoiceRow.codice_articolo_normalizzato == alias.supplier_code_normalized
+            if alias.supplier_id:
+                clauses.append(and_(Invoice.supplier_id == alias.supplier_id, code_clause))
+            else:
+                # Codice senza fornitore: serve anche match al prodotto, mai
+                # unione libera tra fornitori con lo stesso codice.
+                clauses.append(and_(code_clause, match_clause))
+            continue
         if alias is not None and alias.scope == "supplier" and alias.supplier_id:
-            # Alias/codice di fornitore: mai righe di altri fornitori, anche
-            # se abbinate allo stesso prodotto canonico.
             supplier_clauses = [match_clause]
-            if alias.supplier_code_normalized:
-                supplier_clauses.append(InvoiceRow.codice_articolo_normalizzato == alias.supplier_code_normalized)
             if alias.normalized:
                 supplier_clauses.append(InvoiceRow.descrizione_normalizzata == alias.normalized)
             clauses.append(and_(Invoice.supplier_id == alias.supplier_id, or_(*supplier_clauses)))
@@ -193,7 +198,56 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
     stmt = _base_stmt().where(or_(*clauses))
     if year:
         stmt = stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
-    return db.execute(stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())).all(), reasons
+    # Tetto reale alle righe aggiunte dall'identità (la ricerca legacy resta
+    # quella dichiarata full-archive).
+    rows = db.execute(stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc()).limit(1000)).all()
+    matches = {
+        match.invoice_row_id: match
+        for match in db.scalars(
+            select(InvoiceRowMatch).where(
+                InvoiceRowMatch.invoice_row_id.in_([row.id for row, _inv, _supplier in rows] or [0])
+            )
+        ).all()
+    }
+    reasons: dict[int, dict] = {}
+    for row, _inv, supplier in rows:
+        match = matches.get(row.id)
+        best = None
+        for candidate in candidates:
+            alias = candidate.get("alias")
+            reason = candidate["reason"]
+            if reason in {"supplier_code_exact", "supplier_code_suggested"}:
+                if alias is None or row.codice_articolo_normalizzato != alias.supplier_code_normalized:
+                    continue
+                if alias.supplier_id and supplier.id != alias.supplier_id:
+                    continue
+                if not alias.supplier_id and not (
+                    match is not None and match.product_id == candidate["product_id"]
+                    and match.status in {"confirmed", "auto_high", "suggested"}
+                ):
+                    continue
+                if match is not None and match.status in {"rejected", "conflict"}:
+                    continue
+            elif alias is not None and alias.scope == "supplier" and alias.supplier_id:
+                if supplier.id != alias.supplier_id:
+                    continue
+                if not (
+                    (match is not None and match.product_id == candidate["product_id"] and match.status in {"confirmed", "auto_high", "suggested"})
+                    or row.descrizione_normalizzata == alias.normalized
+                ):
+                    continue
+            else:
+                if not (
+                    (match is not None and match.product_id == candidate["product_id"] and match.status in {"confirmed", "auto_high", "suggested"})
+                    or (alias is not None and row.descrizione_normalizzata == alias.normalized)
+                    or (alias is None and match is not None and match.product_id == candidate["product_id"])
+                ):
+                    continue
+            if best is None or candidate["rank"] < best["rank"]:
+                best = candidate
+        if best is not None:
+            reasons[row.id] = best
+    return [(row, inv, supplier) for row, inv, supplier in rows if row.id in reasons], reasons
 
 
 def _collect_all_matches(
@@ -288,9 +342,12 @@ def _collect_all_matches(
         if mode != "off":
             match, product = identities.get(row.id, (None, None))
             identity = row_identity_payload(mode=mode, row=row, match=match, product=product, supplier=supplier)
-            candidate = candidate_reasons.get(identity.get("product_id"))
+            candidate = candidate_reasons.get(row.id)
             if candidate:
-                identity["search_reason"] = candidate["reason"]
+                reason = candidate["reason"]
+                if reason == "supplier_code_exact" and identity.get("state") != "confirmed":
+                    reason = "supplier_code_unverified"
+                identity["search_reason"] = reason
                 identity["search_rank"] = candidate["rank"]
         result.append(_serialize_row(row, inv, supplier, identity))
     if mode == "on":
@@ -336,10 +393,21 @@ def invoice_search_page(
     for record in records:
         state = (record.get("identity") or {}).get("state") or "legacy"
         identity_counts[state] = identity_counts.get(state, 0) + 1
+    reliable_records = [
+        record for record in records
+        if (record.get("identity") or {}).get("reliable") is True
+    ]
+    reliable_ids = {id(record) for record in reliable_records}
+    unverified_records = [record for record in records if id(record) not in reliable_ids]
     return {
         "query": query,
         "identity": {**identity_mode_semantics(mode), "counts": identity_counts},
-        "summary": invoice_search_summary(records),
+        "summary": invoice_search_summary(reliable_records if mode == "on" else records),
+        "summary_all": invoice_search_summary(records),
+        "summary_reliable": invoice_search_summary(reliable_records),
+        "summary_unverified": invoice_search_summary(unverified_records),
+        "suppliers_reliable": supplier_breakdown(reliable_records, supplier_key="supplier"),
+        "suppliers_unverified": supplier_breakdown(unverified_records, supplier_key="supplier"),
         "results": page,
         "count": len(page),
         "total": len(records),

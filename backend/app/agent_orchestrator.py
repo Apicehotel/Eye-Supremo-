@@ -16,6 +16,7 @@ from .eye_services import invoice_search_summary, review_rankings
 from .model_layers import AiRuntime, generate_with_layers, resolve_ai_runtime
 from .models import CentralInvoiceCache, Hotel, Invoice, Review, Room, Supplier
 from .product_identity import get_product_identity_mode
+from .product_identity_integration import reliability_summary, validate_central_identity_contract
 from .report_service import _cache_complete, historical_product_report
 from .review_cache import cached_review_search
 from .product_taxonomy import (
@@ -209,6 +210,29 @@ def classify_intent(question: str, *, area: str = "all") -> list[str]:
     return ordered
 
 
+def _slim_identity(row: dict[str, Any]) -> dict[str, Any] | None:
+    identity = row.get("identity") if isinstance(row.get("identity"), dict) else None
+    contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else None
+    if contract:
+        validated = validate_central_identity_contract(contract)
+        return {
+            "state": validated["state"], "reliable": validated["reliable"],
+            "product_uuid": validated["product_uuid"],
+            "candidate_product_uuid": validated["candidate_product_uuid"],
+            "exclusion_reason": validated["exclusion_reason"],
+        }
+    if not identity:
+        return None
+    return {
+        "mode": identity.get("mode"), "state": identity.get("state"),
+        "reliable": identity.get("reliable"),
+        "would_be_reliable": identity.get("would_be_reliable"),
+        "product_uuid": identity.get("product_uuid"),
+        "canonical_name": identity.get("canonical_name"),
+        "exclusion_reason": identity.get("exclusion_reason"),
+    }
+
+
 def _slim_invoice_rows(rows: list[dict[str, Any]], limit: int = ASK_ROW_LIMIT) -> list[dict[str, Any]]:
     slim: list[dict[str, Any]] = []
     for row in rows[:limit]:
@@ -222,13 +246,29 @@ def _slim_invoice_rows(rows: list[dict[str, Any]], limit: int = ASK_ROW_LIMIT) -
             "normalized_price": row.get("normalized_price"),
             "unit": row.get("unit"),
             "row_total": row.get("row_total"),
+            "identity": _slim_identity(row),
         })
     return slim
 
 
 def _slim_historical(report: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not report or not report.get("summary"):
+    if not report:
         return None
+    if not report.get("summary"):
+        return {
+            "summary": None,
+            "identity": report.get("identity"),
+            "identity_matches": [
+                {
+                    "canonical_name": item.get("canonical_name"),
+                    "product_uuid": item.get("product_uuid"),
+                    "purchases": item.get("purchases"),
+                }
+                for item in (report.get("identity_matches") or report.get("matches") or [])[:12]
+            ],
+            "excluded_identity_points": (report.get("excluded_identity_points") or [])[:12],
+            "comparison_note": report.get("comparison_note"),
+        }
     suppliers = []
     # Fino a 12 fornitori: Ask non deve collassare su un solo vendor dominante.
     for block in (report.get("suppliers") or [])[:12]:
@@ -247,6 +287,8 @@ def _slim_historical(report: dict[str, Any] | None) -> dict[str, Any] | None:
         "supplier_count": len(report.get("suppliers") or []),
         "units": report.get("units") or [],
         "comparison_note": report.get("comparison_note"),
+        "identity": report.get("identity"),
+        "excluded_identity_points": (report.get("excluded_identity_points") or [])[:12],
     }
 
 
@@ -255,6 +297,10 @@ def _compact_for_llm(context: dict[str, Any]) -> dict[str, Any]:
     compact: dict[str, Any] = {}
     if context.get("invoice_summary"):
         compact["invoice_summary"] = context["invoice_summary"]
+    if context.get("identity_totals"):
+        compact["identity_totals"] = context["identity_totals"]
+    if context.get("invoice_summary_unverified"):
+        compact["invoice_summary_unverified"] = context["invoice_summary_unverified"]
     if context.get("invoice_rows"):
         compact["invoice_rows"] = _slim_invoice_rows(context["invoice_rows"])
     if context.get("suppliers"):
@@ -381,12 +427,24 @@ def _filter_product_rows(rows: list[dict[str, Any]], product_needle: str) -> lis
     return out
 
 
-def _row_identity_reliable(row: dict[str, Any]) -> bool:
+def _row_identity_uuid(row: dict[str, Any]) -> str | None:
     identity = row.get("identity") if isinstance(row.get("identity"), dict) else {}
-    if identity.get("reliable") and identity.get("product_uuid"):
-        return True
+    if (
+        identity.get("mode") == "on"
+        and identity.get("reliable") is True
+        and identity.get("state") in {"confirmed", "auto_high"}
+        and identity.get("product_status", "active") == "active"
+        and isinstance(identity.get("product_uuid"), str)
+        and identity.get("product_uuid")
+    ):
+        return identity["product_uuid"]
     contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else {}
-    return bool(contract.get("reliable") and contract.get("product_uuid"))
+    validated = validate_central_identity_contract(contract)
+    return validated["product_uuid"] if validated["reliable"] else None
+
+
+def _row_identity_reliable(row: dict[str, Any]) -> bool:
+    return _row_identity_uuid(row) is not None
 
 
 def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identity_mode: str = "off") -> dict[str, Any] | None:
@@ -396,10 +454,13 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
     il gate del report storico: entrano solo righe locali affidabili o righe
     cache/centrali con contratto identità affidabile.
     """
+    original_rows = list(rows)
+    original_index = {id(row): index for index, row in enumerate(original_rows)}
     if identity_mode == "on":
         rows = [row for row in rows if _row_identity_reliable(row)]
     priced: list[dict[str, Any]] = []
     for row in rows:
+        row = {**row, "_source_index": original_index.get(id(row))}
         price = row.get("normalized_price")
         if price is None:
             price = row.get("unit_price")
@@ -420,6 +481,44 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         dominant_unit = max(unit_counts, key=lambda unit: unit_counts[unit])
         priced = [row for row in priced if str(row.get("unit") or "pz").lower() == dominant_unit]
 
+    if identity_mode == "on":
+        uuids = {_row_identity_uuid(row) for row in priced}
+        uuids.discard(None)
+        if len(uuids) > 1:
+            matches = []
+            for uuid_value in sorted(uuids):
+                values = [row for row in priced if _row_identity_uuid(row) == uuid_value]
+                identity = _slim_identity(values[0]) or {}
+                matches.append({
+                    "canonical_name": identity.get("canonical_name") or values[0].get("description") or product_needle,
+                    "canonical_names": [identity.get("canonical_name") or values[0].get("description") or product_needle],
+                    "purchases": len(values),
+                    "avg_price": round(sum(row["_price"] for row in values) / len(values), 4),
+                    "product_uuid": uuid_value,
+                    "identity": identity,
+                })
+            entries = []
+            excluded = []
+            for row in original_rows:
+                reliable = _row_identity_reliable(row)
+                entries.append({
+                    "spend_eur": row.get("row_total") or row.get("line_total") or 0,
+                    "identity": {
+                        "state": (_slim_identity(row) or {}).get("state") or "unknown",
+                        "product_uuid": _row_identity_uuid(row),
+                        "product_status": "active",
+                        "would_include_in_on": False,
+                        "exclusion_reason": "identity_multiple_candidates" if reliable else "central_identity_unverified",
+                    },
+                })
+                excluded.append({**row, "identity": _slim_identity(row)})
+            return {
+                "query": product_needle, "summary": None, "suppliers": [], "units": [],
+                "identity": {**reliability_summary(entries, mode="on"), "source": "identity_selector"},
+                "identity_matches": matches, "matches": matches,
+                "excluded_identity_points": excluded,
+                "comparison_note": "Più prodotti affidabili: scegli la variante prima del confronto.",
+            }
     by_supplier: dict[str, list[dict[str, Any]]] = {}
     for row in priced:
         key = str(row.get("supplier") or "—")
@@ -457,11 +556,40 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         "best_supplier_average": best_supplier["average_price"],
         "best_supplier_observations": best_supplier["observations"],
     }
+    identity = None
+    excluded = []
+    if identity_mode == "on":
+        uuid_value = next(iter({_row_identity_uuid(row) for row in priced if _row_identity_uuid(row)}), None)
+        entries = []
+        priced_indexes = {row.get("_source_index") for row in priced}
+        for index, row in enumerate(original_rows):
+            reliable = _row_identity_reliable(row) and _row_identity_uuid(row) == uuid_value
+            in_priced = index in priced_indexes
+            entries.append({
+                "spend_eur": row.get("row_total") or row.get("line_total") or 0,
+                "identity": {
+                    "state": (_slim_identity(row) or {}).get("state") or "unknown",
+                    "product_uuid": _row_identity_uuid(row),
+                    "product_status": "active",
+                    "would_include_in_on": bool(reliable and in_priced),
+                    "exclusion_reason": None if reliable and in_priced else (
+                        "unit_incompatible" if reliable else "central_identity_unverified"
+                    ),
+                },
+            })
+            if not (reliable and in_priced):
+                excluded.append({**row, "identity": _slim_identity(row)})
+        identity = {
+            **reliability_summary(entries, mode="on"),
+            "product_uuid": uuid_value, "source": "rows",
+        }
     return {
         "query": product_needle,
         "summary": summary,
         "suppliers": supplier_blocks,
         "units": sorted({b["unit"] for b in supplier_blocks}),
+        "identity": identity,
+        "excluded_identity_points": excluded,
         "comparison_note": "Confronto costruito da cache/centrale e fatture locali trovate.",
     }
 
@@ -516,8 +644,14 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
             filtered = _filter_product_rows(all_rows, product_needle)
         all_rows = filtered
         # Contesto LLM: sample diversificato per fornitore (non solo il più frequente).
+        identity_mode = get_product_identity_mode(db)
+        reliable_rows = [row for row in all_rows if _row_identity_reliable(row)]
+        unverified_rows = [row for row in all_rows if not _row_identity_reliable(row)]
         rows = diversify_by_supplier(all_rows, supplier_key="supplier", limit=ASK_ROW_LIMIT)
-        suppliers = supplier_breakdown(all_rows, supplier_key="supplier")
+        suppliers = supplier_breakdown(
+            reliable_rows if identity_mode == "on" else all_rows, supplier_key="supplier"
+        )
+        suppliers_unverified = supplier_breakdown(unverified_rows, supplier_key="supplier")
 
         report = None
         # Per OGNI prodotto trovato: confronta i fornitori su tutto il match set
@@ -532,15 +666,37 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
                 report = historical_product_report(db, search_query, limit=ASK_HISTORY_LIMIT)
             except Exception:
                 report = None
-            row_report = _report_from_rows(all_rows, product_needle, identity_mode=get_product_identity_mode(db)) if all_rows else None
+            row_report = _report_from_rows(all_rows, product_needle, identity_mode=identity_mode) if all_rows else None
             if not (report and report.get("summary")):
-                report = row_report
-            elif row_report and row_report.get("suppliers"):
+                # Un report locale vuoto per esclusioni/selettore non viene
+                # sostituito da un altro prodotto cache/centrale.
+                report_identity = (report or {}).get("identity") or {}
+                if identity_mode == "on" and report and (
+                    report.get("identity_matches") or report.get("excluded_identity_points")
+                ):
+                    pass
+                elif identity_mode == "on" and report_identity.get("product_uuid") and (
+                    not row_report
+                    or (row_report.get("identity") or {}).get("product_uuid") != report_identity.get("product_uuid")
+                ):
+                    pass
+                else:
+                    report = row_report or report
+            elif row_report and row_report.get("suppliers") and (
+                identity_mode != "on"
+                or (
+                    (row_report.get("identity") or {}).get("product_uuid")
+                    and (row_report.get("identity") or {}).get("product_uuid") == ((report.get("identity") or {}).get("product_uuid"))
+                    and (row_report.get("summary") or {}).get("unit") == (report.get("summary") or {}).get("unit")
+                )
+            ):
                 # Unisci fornitori presenti solo in cache/centrale.
                 known = {str(b.get("supplier")) for b in (report.get("suppliers") or [])}
                 merged = list(report.get("suppliers") or [])
                 for block in row_report["suppliers"]:
-                    if block.get("supplier") not in known:
+                    if block.get("supplier") not in known and (
+                        identity_mode != "on" or block.get("unit") == (report.get("summary") or {}).get("unit")
+                    ):
                         merged.append(block)
                 merged.sort(key=lambda b: (float(b.get("average_price") or 0), str(b.get("supplier") or "").lower()))
                 report = {**report, "suppliers": merged}
@@ -556,9 +712,19 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
                     }
         return {
             "invoice_rows": rows,
-            "invoice_summary": invoice_search_summary(all_rows),
-            "match_total": len(all_rows),
+            "invoice_summary": invoice_search_summary(reliable_rows if identity_mode == "on" else all_rows),
+            "invoice_summary_unverified": invoice_search_summary(unverified_rows),
+            "identity_totals": {
+                "mode": identity_mode,
+                "reliable_rows": len(reliable_rows),
+                "unverified_rows": len(unverified_rows),
+                "reliable_spend_eur": round(sum(float(row.get("row_total") or row.get("line_total") or 0) for row in reliable_rows), 2),
+                "unverified_spend_eur": round(sum(float(row.get("row_total") or row.get("line_total") or 0) for row in unverified_rows), 2),
+            },
+            "match_total": len(reliable_rows) if identity_mode == "on" else len(all_rows),
+            "match_total_all": len(all_rows),
             "suppliers": suppliers,
+            "suppliers_unverified": suppliers_unverified,
             "supplier_count": len(suppliers),
             "historical_product": report,
             "product_query": product_needle or None,

@@ -21,6 +21,7 @@ from .product_identity_integration import (
     resolve_product_reference,
     row_identity_payload,
     stable_product_configs,
+    validate_central_identity_contract,
 )
 from .product_variants import variant_info
 from .product_taxonomy import extract_product_query, is_product_search_match, product_stem, row_matches_product_query, search_terms
@@ -49,11 +50,12 @@ def _point_order(point: dict) -> tuple:
     return (point["date"], isinstance(row_id, str), row_id if isinstance(row_id, int) else 0, str(row_id))
 
 
-def _config_for_row(configs: dict, row: InvoiceRow, product: Product | None, db: Session | None = None) -> dict | None:
+def _config_for_row(configs: dict, row: InvoiceRow, product: Product | None, db: Session | None = None, *, allow_stable: bool = True) -> dict | None:
     if db is not None:
-        # Configurazione stabile per prodotto/UUID prima del fallback nome:
-        # sopravvive alla rinomina del canonico.
-        return config_for_product_or_row(db, configs, product=product, description=row.descrizione_originale)
+        return config_for_product_or_row(
+            db, configs, product=product, description=row.descrizione_originale,
+            allow_stable=allow_stable,
+        )
     if product and product.nome_canonico and isinstance(configs.get(product.nome_canonico), dict):
         return configs[product.nome_canonico]
     description = normalize_text(row.descrizione_originale or row.descrizione_normalizzata or "")
@@ -126,7 +128,9 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
             "quantity": _money(item.get("quantity")),
             "unit": str(item.get("normalized_unit") or item.get("original_unit") or "pz").lower(),
             "description": description,
-            "spend_eur": item.get("line_total") or item.get("totale_riga") or 0,
+            "spend_eur": item.get("line_total") or item.get("totale_riga") or (
+                float(item.get("quantity") or 0) * float(item.get("unit_price") or 0)
+            ),
             "supplier_code": item.get("supplier_code") or item.get("codice_articolo_fornitore"),
             "central_identity": item.get("product_identity") if isinstance(item.get("product_identity"), dict) else None,
         })
@@ -198,7 +202,7 @@ def historical_product_report(
                     identity_candidates.append(candidate)
                     seen_candidate_products.add(candidate["product_id"])
     explicit_product = None
-    if mode != "off" and (product_uuid or product_id):
+    if mode == "on" and (product_uuid or product_id):
         explicit_product = resolve_product_reference(db, product_id=product_id, product_uuid=product_uuid)
         if explicit_product is not None and explicit_product.status == "active":
             identity_candidates = [{
@@ -220,9 +224,10 @@ def historical_product_report(
                 "excluded_identity_points": [],
             }
     candidate_product_ids = {candidate["product_id"] for candidate in identity_candidates}
-    selected_product = identity_candidates[0]["product"] if len(identity_candidates) == 1 else None
+    selected_product = identity_candidates[0]["product"] if mode == "on" and len(identity_candidates) == 1 else None
+    preview_product = identity_candidates[0]["product"] if mode == "shadow" and len(identity_candidates) == 1 else None
     identity_clauses = []
-    if candidate_product_ids:
+    if mode == "on" and candidate_product_ids:
         identity_clauses.extend([
             InvoiceRow.product_id.in_(candidate_product_ids),
             InvoiceRowMatch.product_id.in_(candidate_product_ids),
@@ -258,7 +263,7 @@ def historical_product_report(
         stmt = stmt.limit(limit)
     records = db.execute(stmt).all()
 
-    product_configs = stable_product_configs(db)
+    product_configs = stable_product_configs(db, include_stable=(mode == "on"))
 
     row_identities = load_row_identities(db, [row.id for row, *_rest in records]) if mode != "off" else {}
     identity_entries: list[dict] = []
@@ -271,50 +276,61 @@ def historical_product_report(
     local_hashes: set[str] = set()
     local_invoice_keys: set[tuple[str, str, str]] = set()
     local_points = 0
+    reliable_products: dict[str, Product] = {}
+    point_candidates: dict[Any, dict] = {}
     for row, invoice, supplier, product, _policy, match in records:
-        description = row.descrizione_originale or row.descrizione_normalizzata or ""
-        matched_product = row_identities.get(row.id, (match, product))[1] if mode != "off" else product
-        effective_product = matched_product or product
-        identity = row_identity_payload(mode=mode, row=row, match=match, product=effective_product, supplier=supplier) if mode != "off" else None
+        legacy_product = product
+        matched_product = row_identities.get(row.id, (match, None))[1] if mode != "off" else None
+        # In off/shadow il prodotto legacy decide match/config/numeri; il
+        # prodotto identità è solo annotazione. In on decide l'identità.
+        effective_product = matched_product if mode == "on" else legacy_product
+        identity_product = matched_product
+        identity = row_identity_payload(mode=mode, row=row, match=match, product=identity_product, supplier=supplier) if mode != "off" else None
+        target_product = selected_product or preview_product
         identity_relevant = bool(
-            selected_product is not None
+            target_product is not None
             and (
-                (effective_product is not None and effective_product.id == selected_product.id)
-                or row.product_id == selected_product.id
-                or (match is not None and match.product_id == selected_product.id)
+                (identity_product is not None and identity_product.id == target_product.id)
+                or (match is not None and match.product_id == target_product.id)
             )
         )
-        if not _row_matches_search(row, effective_product, product_query) and not identity_relevant:
+        search_product = effective_product if mode == "on" else legacy_product
+        if not _row_matches_search(row, search_product, product_query) and not (mode == "on" and identity_relevant):
             continue
         if mode != "off":
             entry_identity = dict(identity or {})
-            if selected_product is not None and effective_product is not None and effective_product.id != selected_product.id:
-                # Variante/prodotto diverso: separato, non un suggerito del selezionato.
+            if target_product is not None and identity_product is not None and identity_product.id != target_product.id:
                 entry_identity["would_include_in_on"] = False
+                entry_identity["would_be_reliable"] = False
                 entry_identity["exclusion_reason"] = "identity_other_product"
+            elif mode == "shadow" and len(identity_candidates) > 1:
+                entry_identity["would_include_in_on"] = False
+                entry_identity["exclusion_reason"] = "identity_multiple_candidates"
             identity_entries.append({"spend_eur": row.totale_riga, "identity": entry_identity, "row_id": row.id})
+            point_candidates[row.id] = {
+                "row_id": row.id, "invoice_id": invoice.id, "invoice": invoice.numero,
+                "date": invoice.data.isoformat(), "supplier": supplier.ragione_sociale,
+                "description": row.descrizione_originale,
+                "spend_eur": float(row.totale_riga or 0), "identity": entry_identity,
+            }
+            if mode == "shadow" and not entry_identity.get("would_include_in_on"):
+                excluded_identity_points.append(point_candidates[row.id])
             if mode == "on" and not (
                 is_reliable_match(match)
-                and effective_product is not None
-                and effective_product.status == "active"
+                and identity_product is not None
+                and identity_product.status == "active"
+                and bool(identity_product.uuid)
                 and (selected_product is None or identity_relevant)
             ):
-                excluded_identity_points.append({
-                    "row_id": row.id,
-                    "invoice_id": invoice.id,
-                    "invoice": invoice.numero,
-                    "date": invoice.data.isoformat(),
-                    "supplier": supplier.ragione_sociale,
-                    "description": row.descrizione_originale,
-                    "spend_eur": float(row.totale_riga or 0),
-                    "identity": entry_identity,
-                })
+                excluded_identity_points.append(point_candidates[row.id])
                 continue
+            if mode == "on" and identity_product is not None and identity_product.uuid:
+                reliable_products[identity_product.uuid] = identity_product
         product = effective_product
         unit = (row.unita_normalizzata or row.unita_originale or (product.unita_base if product else None) or "pz").lower()
         raw_price = row.prezzo_normalizzato if row.prezzo_normalizzato not in (None, Decimal("0")) else row.prezzo_unitario
         price = _money(raw_price)
-        product_config = _config_for_row(product_configs, row, product, db)
+        product_config = _config_for_row(product_configs, row, product, db, allow_stable=(mode == "on"))
         pieces = float(product_config.get("pieces_per_pack") or 0) if isinstance(product_config, dict) else 0
         if pieces > 0 and row.prezzo_unitario:
             price = _money(Decimal(str(row.prezzo_unitario)) / Decimal(str(pieces)))
@@ -360,29 +376,37 @@ def historical_product_report(
         central_identity = item.get("central_identity") or {}
         cache_identity = None
         if mode != "off":
-            verified = bool(
-                central_identity.get("reliable")
-                and central_identity.get("product_uuid")
-                and (selected_product is None or central_identity.get("product_uuid") == selected_product.uuid)
+            expected_uuid = (selected_product or preview_product).uuid if (selected_product or preview_product) else None
+            validated = validate_central_identity_contract(
+                central_identity, expected_product_uuid=expected_uuid
             )
+            verified = bool(validated["reliable"])
             cache_identity = {
                 **identity_mode_semantics(mode),
-                "state": central_identity.get("match_band") or central_identity.get("match_status") or "unknown",
-                "product_uuid": central_identity.get("product_uuid"),
-                "canonical_name": central_identity.get("canonical_name"),
-                "reliable": verified,
+                **validated,
+                "reliable": verified if mode == "on" else False,
+                "would_be_reliable": verified,
                 "would_include_in_on": verified,
                 "exclusion_reason": None if verified else "central_identity_unverified",
                 "source": "cache",
             }
+            if mode == "shadow" and len(identity_candidates) > 1:
+                cache_identity["would_include_in_on"] = False
+                cache_identity["exclusion_reason"] = "identity_multiple_candidates"
             identity_entries.append({"spend_eur": item.get("spend_eur") or 0, "identity": cache_identity, "row_id": item.get("row_id")})
+            cache_candidate = {
+                "row_id": item.get("row_id"), "invoice_id": item["hash"], "invoice": item["invoice"],
+                "date": item["date"], "supplier": item["supplier"], "description": item["description"],
+                "spend_eur": float(item.get("spend_eur") or 0), "identity": cache_identity, "source": "cache",
+            }
+            point_candidates[item.get("row_id")] = cache_candidate
+            if mode == "shadow" and not cache_identity.get("would_include_in_on"):
+                excluded_identity_points.append(cache_candidate)
             if mode == "on" and not verified:
-                excluded_identity_points.append({
-                    "row_id": item.get("row_id"), "invoice_id": item["hash"], "invoice": item["invoice"],
-                    "date": item["date"], "supplier": item["supplier"], "description": item["description"],
-                    "spend_eur": float(item.get("spend_eur") or 0), "identity": cache_identity, "source": "cache",
-                })
+                excluded_identity_points.append(cache_candidate)
                 continue
+            if mode == "on" and verified and cache_identity.get("product_uuid"):
+                reliable_products.setdefault(cache_identity["product_uuid"], selected_product)  # type: ignore[arg-type]
         supplier_names.setdefault(skey, item["supplier"])
         supplier_ids.setdefault(skey, item["supplier"])
         cache_points += 1
@@ -401,6 +425,63 @@ def historical_product_report(
             "spend_eur": float(item.get("spend_eur") or 0),
             "identity": cache_identity,
         })
+
+    # In on un report generico con più UUID affidabili si ferma al selettore:
+    # varianti/gusti/omonimi non vengono mai fusi in un'unica media.
+    reliable_uuids = {
+        point["identity"]["product_uuid"]
+        for points in grouped.values() for point in points
+        if isinstance(point.get("identity"), dict)
+        and point["identity"].get("reliable")
+        and point["identity"].get("product_uuid")
+    }
+    if mode == "on" and len(reliable_uuids) > 1:
+        for entry in identity_entries:
+            identity = entry.get("identity") or {}
+            if identity.get("would_include_in_on"):
+                identity["would_include_in_on"] = False
+                identity["exclusion_reason"] = "identity_multiple_candidates"
+        excluded_ids = {point.get("row_id") for point in excluded_identity_points}
+        for points in grouped.values():
+            for point in points:
+                if point.get("row_id") not in excluded_ids and point.get("row_id") in point_candidates:
+                    excluded_identity_points.append(point_candidates[point["row_id"]])
+        matches = _identity_candidate_matches(db, identity_candidates, mode)
+        if len(matches) < 2:
+            matches = []
+            for uuid_value in sorted(reliable_uuids):
+                product = reliable_products.get(uuid_value)
+                points = [
+                    point for group in grouped.values() for point in group
+                    if (point.get("identity") or {}).get("product_uuid") == uuid_value
+                ]
+                identity = points[0].get("identity") if points else {}
+                matches.append({
+                    "canonical_name": (product.nome_canonico if product else identity.get("canonical_name")) or query,
+                    "canonical_names": [(product.nome_canonico if product else identity.get("canonical_name")) or query],
+                    "brand": product.marca if product else None,
+                    "flavor": product.gusto if product else None,
+                    "purchases": len(points),
+                    "avg_price": round(sum(point["price"] for point in points) / len(points), 4) if points else None,
+                    "product_id": product.id if product else identity.get("product_id"),
+                    "product_uuid": uuid_value,
+                    "identity": identity,
+                    "recognition": None,
+                })
+        return {
+            "query": query, "summary": None, "suppliers": [], "dates": [], "units": [],
+            "identity": {
+                **reliability_summary(identity_entries, mode=mode),
+                "source": "identity_selector", "product_uuid": None,
+            },
+            "identity_matches": matches,
+            "matches": matches,
+            "excluded_identity_points": excluded_identity_points,
+            "comparison_note": "Più prodotti affidabili corrispondono alla ricerca: scegli la variante prima del confronto economico.",
+            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error},
+        }
+    if mode == "on" and selected_product is None and len(reliable_uuids) == 1:
+        selected_product = reliable_products.get(next(iter(reliable_uuids)))
 
     supplier_blocks = []
     all_points = []
@@ -468,7 +549,10 @@ def historical_product_report(
     best_point = min(comparable_points, key=lambda p: p["price"])
     best_supplier = min(comparable, key=lambda b: b["average_price"])
     summary = {
-        "product": selected_product.nome_canonico if selected_product else (product_names[0] if product_names else query.strip()),
+        "product": selected_product.nome_canonico if selected_product else (
+            next((p["identity"].get("canonical_name") for _b, p in all_points if isinstance(p.get("identity"), dict) and p["identity"].get("canonical_name")), None)
+            or (product_names[0] if product_names else query.strip())
+        ),
         "manufacturers": sorted(manufacturers),
         "unit": dominant_unit,
         "initial_price": first_point["price"],
@@ -489,20 +573,26 @@ def historical_product_report(
     if mode != "off":
         comparable_row_ids = {p.get("row_id") for p in comparable_points}
         point_row_ids = {p.get("row_id") for _block, p in all_points}
+        excluded_ids = {point.get("row_id") for point in excluded_identity_points}
         for entry in identity_entries:
             identity = entry.get("identity") or {}
+            changed = False
             if identity.get("would_include_in_on") and entry.get("row_id") in point_row_ids and entry.get("row_id") not in comparable_row_ids:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "unit_incompatible"
+                changed = True
             elif identity.get("would_include_in_on") and entry.get("row_id") not in point_row_ids:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "invalid_price"
+                changed = True
+            if changed and entry.get("row_id") not in excluded_ids and entry.get("row_id") in point_candidates:
+                excluded_identity_points.append(point_candidates[entry["row_id"]])
         selected_payload = product_identity_payloads(db, [selected_product.id], mode=mode, include_aliases=True).get(selected_product.id) if selected_product else {}
         identity = {
             **reliability_summary(identity_entries, mode=mode),
             "product_id": selected_product.id if selected_product else None,
-            "product_uuid": selected_product.uuid if selected_product else None,
-            "canonical_name": selected_product.nome_canonico if selected_product else None,
+            "product_uuid": selected_product.uuid if selected_product else (next(iter(reliable_uuids)) if len(reliable_uuids) == 1 else None),
+            "canonical_name": selected_product.nome_canonico if selected_product else summary.get("product"),
             "identity_state": selected_product.identity_state if selected_product else None,
             "aliases": selected_payload.get("aliases", []),
             "supplier_codes": selected_payload.get("supplier_codes", []),
@@ -546,7 +636,7 @@ def local_variant_matches(report: dict) -> list[dict]:
                 continue
             info = variant_info(description)
             identity = point.get("identity") if isinstance(point.get("identity"), dict) else {}
-            key = ("product", identity.get("product_uuid")) if identity.get("product_uuid") else (info["flavor"], info["content_label"])
+            key = ("product", identity.get("product_uuid")) if identity.get("mode") == "on" and identity.get("reliable") and identity.get("product_uuid") else (info["flavor"], info["content_label"])
             groups[key].append({**point, "_info": info})
     if len(groups) < 2:
         return []

@@ -14,7 +14,7 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 import { HistoricalReportPage } from "../HistoricalReport";
 
-import {excludedSummaryText, identityModeLabel, identityStateLabel, identitySummaryText, stableConfigFor, stableTrackingFor} from "../../lib/productIdentity";
+import {excludedSummaryText, identityModeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, isIdentityVisible, stableConfigFor, stableTrackingFor} from "../../lib/productIdentity";
 import {SortHeader, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
 export function Products({go}:{go?:(page:Page)=>void}={}) {
   const [items, setItems] = useState<any[]>(),
@@ -30,22 +30,33 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
     [manufacturer, setManufacturer] = useState(""),
     [piecesPerPack, setPiecesPerPack] = useState(""),
     [configSaved, setConfigSaved] = useState(false),
-    [tracked, setTracked] = useState(false);
+    [tracked, setTracked] = useState(false),
+    [actionMessage, setActionMessage] = useState("");
   const productsRequest = useLatestRequest();
   const [selected, setSelected] = useState<Record<string, string[]>>({}),
     [reloadTick, setReloadTick] = useState(0);
   const selectedKeys = Object.keys(selected);
+  const productsIdentityMode = items?.find((item) => item.identity?.mode)?.identity?.mode;
   async function mergeSelected() {
-    const names = selectedKeys.flatMap((k) => selected[k]);
-    await eyeApi("/product-groups", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names }) });
-    setSelected({});
-    setReloadTick((t) => t + 1);
+    if (supabaseOnline) { setActionMessage("Unione prodotti non disponibile nella versione online: usa l’app locale."); return; }
+    try {
+      const names = selectedKeys.flatMap((k) => selected[k]);
+      await eyeApi("/product-groups", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names }) });
+      setSelected({});
+      setActionMessage("");
+      setReloadTick((t) => t + 1);
+    } catch (e: any) { setActionMessage(e?.message || "Unione prodotti non riuscita"); }
   }
   async function splitItem(p: any) {
-    for (const n of p.canonical_names || []) await eyeApi(`/product-groups?name=${encodeURIComponent(n)}`, { method: "DELETE" });
-    setReloadTick((t) => t + 1);
+    if (supabaseOnline) { setActionMessage("Separazione prodotti non disponibile nella versione online: usa l’app locale."); return; }
+    try {
+      for (const n of p.canonical_names || []) await eyeApi(`/product-groups?name=${encodeURIComponent(n)}`, { method: "DELETE" });
+      setActionMessage("");
+      setReloadTick((t) => t + 1);
+    } catch (e: any) { setActionMessage(e?.message || "Separazione prodotti non riuscita"); }
   }
   useEffect(() => {
+    if (supabaseOnline) { setConfigs({}); setTracking({}); return; }
     api<Record<string, any>>("/product-config").then(setConfigs).catch(() => setConfigs({}));
     api<Record<string, any>>("/product-tracking").then(setTracking).catch(() => setTracking({}));
   }, []);
@@ -80,11 +91,11 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
       const productId = item?.product_id || item?.identity?.product_id || product.product_id;
       const productUuid = item?.product_uuid || item?.uuid || item?.identity?.product_uuid || product.product_uuid;
       setDetail({ ...details[0], product, history, sourceName: name, sourceNames: aliases, identity, aliases: item?.aliases || details.find((entry) => entry.aliases)?.aliases || identity?.aliases || [], productId, productUuid });
-      const config = stableConfigFor(configs, { product_uuid: productUuid, nome_canonico: name });
+      const config = stableConfigFor(configs, { product_uuid: productUuid, nome_canonico: name }, identity?.mode);
       setConfiguredName(config?.configured_name || name);
       setManufacturer(config?.manufacturer || product.brand || product.marca || "");
       setPiecesPerPack(config?.pieces_per_pack ? String(config.pieces_per_pack) : "");
-      setTracked(stableTrackingFor(tracking, { product_uuid: productUuid, nome_canonico: name }));
+      setTracked(stableTrackingFor(tracking, { product_uuid: productUuid, nome_canonico: name }, identity?.mode));
       setConfigSaved(false);
     } catch {
       setDetail({ error: "Dettaglio prodotto non disponibile" });
@@ -92,14 +103,25 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
   }
   async function saveProductConfig() {
     if (!detail?.sourceName || !configuredName.trim()) return;
-    const saved = await api<any>("/product-config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, product_id: detail.productId, product_uuid: detail.productUuid, configured_name: configuredName.trim(), manufacturer: manufacturer.trim(), pieces_per_pack: Number(piecesPerPack.replace(",", ".")) || null }) });
-    setConfigs(current => ({ ...current, [detail.sourceName]: saved, ...(saved.stable_key ? { [saved.stable_key]: saved } : {}) })); setConfigSaved(true);
+    if (supabaseOnline) { setActionMessage("Configurazione prodotto non modificabile nella versione online: usa l’app locale."); return; }
+    try {
+      const identityOff = detail.identity?.mode === "off";
+      const saved = await api<any>("/product-config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, product_id: identityOff ? null : detail.productId, product_uuid: identityOff ? null : detail.productUuid, configured_name: configuredName.trim(), manufacturer: manufacturer.trim(), pieces_per_pack: Number(piecesPerPack.replace(",", ".")) || null }) });
+      setConfigs(current => ({ ...current, [detail.sourceName]: saved, ...(saved.stable_key ? { [saved.stable_key]: saved } : {}) }));
+      setConfigSaved(true);
+      setActionMessage("");
+    } catch (e: any) { setConfigSaved(false); setActionMessage(e?.message || "Configurazione prodotto non salvata"); }
   }
   async function saveTracking(enabled: boolean) {
     if (!detail?.sourceName) return;
-    const saved: any = await api("/product-tracking", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, product_id: detail.productId, product_uuid: detail.productUuid, enabled }) });
-    setTracked(enabled);
-    setTracking(current => ({ ...current, [detail.sourceName]: enabled, ...(saved?.stable_key ? { [saved.stable_key]: saved } : {}) }));
+    if (supabaseOnline) { setActionMessage("Monitoraggio prodotto non modificabile nella versione online: usa l’app locale."); return; }
+    try {
+      const identityOff = detail.identity?.mode === "off";
+      const saved: any = await api("/product-tracking", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, product_id: identityOff ? null : detail.productId, product_uuid: identityOff ? null : detail.productUuid, enabled }) });
+      setTracked(enabled);
+      setTracking(current => ({ ...current, [detail.sourceName]: enabled, ...(saved?.stable_key ? { [saved.stable_key]: saved } : {}) }));
+      setActionMessage("");
+    } catch (e: any) { setActionMessage(e?.message || "Monitoraggio prodotto non salvato"); }
   }
   return (
     <>
@@ -109,14 +131,15 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
         subtitle="Prodotti canonici, prezzi e storico"
       >
         <div className="list-header-controls"><div className="list-header-main">
-          <SearchBox value={q} onChange={setQ} placeholder="Nome, marca o codice…" />{go&&<button className="secondary-btn" disabled={supabaseOnline} title={supabaseOnline?"Disponibile solo nell’app locale":""} onClick={()=>go("product-review")}>Da verificare{supabaseOnline?" (solo locale)":""}</button>}
+          <SearchBox value={q} onChange={setQ} placeholder="Nome, marca o codice…" />{go&&productsIdentityMode!=="off"&&<button className="secondary-btn" disabled={supabaseOnline} title={supabaseOnline?"Disponibile solo nell’app locale":""} onClick={()=>go("product-review")}>Da verificare{supabaseOnline?" (solo locale)":""}</button>}
           <label className="page-size-control"><span>Mostra</span><select value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(0); }}><option value={50}>50</option><option value={100}>100</option><option value={150}>150</option></select></label>
         </div><div className="pagination header-pagination" aria-label="Paginazione prodotti"><span>{totalItems ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, totalItems)} di ${totalItems}` : "Nessun prodotto"}</span><button disabled={page === 0} onClick={() => setPage((value) => value - 1)}>← Precedenti</button><button disabled={(page + 1) * pageSize >= totalItems} onClick={() => setPage((value) => value + 1)}>Successivi →</button></div></div>
       </PageHeader>
       <section className="panel list-panel">
+        {actionMessage && <div role="status" style={{ padding: "8px 12px" }}>{actionMessage}</div>}
         {selectedKeys.length >= 2 && (
           <div className="screen-only" style={{ padding: "8px 12px" }}>
-            <button type="button" onClick={mergeSelected}>Unisci {selectedKeys.length} selezionati in un solo prodotto</button>{" "}
+            <button type="button" disabled={supabaseOnline} title={supabaseOnline ? "Disponibile solo nell’app locale" : undefined} onClick={mergeSelected}>Unisci {selectedKeys.length} selezionati in un solo prodotto</button>{" "}
             <button type="button" onClick={() => setSelected({})}>Annulla</button>
           </div>
         )}
@@ -138,17 +161,17 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
                 </tr>
               </thead>
               <tbody>
-                {visibleItems.map((p) => { const config = stableConfigFor(configs, p); const identity = p.identity; const configured = config?.configured_name; return (
-                  <tr key={p.product_uuid || p.uuid || p.id || p.nome_canonico} onClick={() => openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p)} style={{ cursor: "pointer" }}>
+                {visibleItems.map((p) => { const config = stableConfigFor(configs, p, p.identity?.mode); const identity = p.identity; const configured = config?.configured_name; return (
+                  <tr key={p.product_uuid || p.uuid || p.id || p.nome_canonico} tabIndex={0} aria-label={`Apri dettaglio ${configured || p.nome_canonico}`} onClick={() => openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p)} onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); void openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p); } }} style={{ cursor: "pointer" }}>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <input type="checkbox" aria-label="Seleziona per unire" checked={p.nome_canonico in selected} onChange={(e) => setSelected((cur) => { const next = { ...cur }; if (e.target.checked) next[p.nome_canonico] = p.canonical_names || [p.nome_canonico]; else delete next[p.nome_canonico]; return next; })} />
+                      <input type="checkbox" disabled={supabaseOnline} title={supabaseOnline ? "Unione disponibile solo nell’app locale" : undefined} aria-label={`Seleziona ${p.nome_canonico} per unire`} checked={p.nome_canonico in selected} onChange={(e) => setSelected((cur) => { const next = { ...cur }; if (e.target.checked) next[p.nome_canonico] = p.canonical_names || [p.nome_canonico]; else delete next[p.nome_canonico]; return next; })} />
                     </td>
                     <td>
                       <b>{configured || p.nome_canonico}</b>
                       {configured && configured !== p.nome_canonico && <small className="recognized-tag">canonico: {p.nome_canonico}</small>}
-                      {identity && identity.mode !== "off" && <small className="recognized-tag">{identityStateLabel(identity.identity_state || identity.state)} · {identityModeLabel(identity.mode)}{identity.alias_count != null ? ` · ${identity.alias_count} alias (${identity.confirmed_alias_count || 0} confermati)` : ""}{identity.supplier_codes?.length ? ` · codici ${identity.supplier_codes.map((entry: any) => entry.code).filter(Boolean).join(", ")}` : ""}</small>}
-                      {identity?.reliability && <small className="recognized-tag">{identitySummaryText(identity)}</small>}
-                      {p.user_group && <small className="recognized-tag" onClick={(e) => e.stopPropagation()}> {(p.canonical_names || []).length} nomi uniti <button type="button" onClick={() => splitItem(p)}>separa</button></small>}
+                      {isIdentityVisible(identity) && <small className="recognized-tag">{identityStateLabelFor(identity)} · {identityModeLabel(identity.mode)}{identityReliabilityLabel(identity) ? ` · ${identityReliabilityLabel(identity)}` : ""}{identity.alias_count != null ? ` · ${identity.alias_count} alias (${identity.confirmed_alias_count || 0} confermati)` : ""}{identity.supplier_codes?.length ? ` · codici ${identity.supplier_codes.map((entry: any) => entry.code).filter(Boolean).join(", ")}` : ""}</small>}
+                      {isIdentityVisible(identity) && identity?.reliability && <small className="recognized-tag">{identitySummaryText(identity)}</small>}
+                      {p.user_group && <small className="recognized-tag" onClick={(e) => e.stopPropagation()}> {(p.canonical_names || []).length} nomi uniti <button type="button" disabled={supabaseOnline} title={supabaseOnline ? "Disponibile solo nell’app locale" : undefined} onClick={() => splitItem(p)}>separa</button></small>}
                     </td>
                     <td data-label="Categoria">{p.categoria || "—"}</td>
                     <td data-label="Marca">{config?.manufacturer || p.marca || p.recognition?.brand || "—"}{p.recognition?.category && <small className="recognized-tag" title="Riconosciuto da Open Food Facts">{[p.recognition.category, p.recognition.subcategory].filter(Boolean).join(" › ")}</small>}</td>
@@ -172,10 +195,10 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
         <article className="panel detail-panel detail-preview-panel">
           {detail.error ? <Empty title="Dettaglio prodotto non disponibile" text={detail.error} /> : <>
             <div className="panel-title"><h2>Anteprima · {detail.product?.canonical_name || "Dettaglio prodotto"}</h2><button className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={() => setDetail(undefined)}>×</button></div>
-            {detail.identity && detail.identity.mode !== "off" && <div className="product-config"><h3>Identità prodotto</h3><p><Status tone={detail.identity.identity_state === "confirmed" ? "ok" : "warn"}>{identityStateLabel(detail.identity.identity_state || detail.identity.state)}</Status> {identitySummaryText(detail.identity)}</p>{excludedSummaryText(detail.identity) && <p><small>Esclusi dai confronti affidabili: {excludedSummaryText(detail.identity)}</small></p>}{detail.aliases?.length ? <ul>{detail.aliases.map((alias: any, index: number) => <li key={alias.alias_uuid || index}>{alias.description} · {alias.scope === "supplier" ? `fornitore ${alias.supplier_name || ""}` : "globale"} · {identityStateLabel(alias.status)}{alias.supplier_code ? ` · codice ${alias.supplier_code}` : ""}</li>)}</ul> : <p><small>Nessun alias locale dichiarato; fallback per nome canonico.</small></p>}</div>}
-            <div className="product-config"><h3>Configurazione prodotto</h3><div className="product-config-grid"><label>Nome visualizzato<input value={configuredName} onChange={e => setConfiguredName(e.target.value)} /></label><label>Produttore<input value={manufacturer} onChange={e => setManufacturer(e.target.value)} placeholder="Produttore / marca" /></label><label>Pezzi per confezione<input inputMode="decimal" value={piecesPerPack} onChange={e => setPiecesPerPack(e.target.value)} placeholder="es. 6 (per cartone)" title="Quanti pezzi contiene ogni unità acquistata: il report calcola il prezzo al pezzo" /></label></div><button className="primary-btn" onClick={saveProductConfig} disabled={!configuredName.trim()}>Salva configurazione</button>{configSaved && <span className="success">Configurazione salvata</span>}<label className="product-track-toggle"><input type="checkbox" checked={tracked} onChange={e => saveTracking(e.target.checked)} /> Monitora questo prodotto e segnala variazioni di prezzo</label></div>
+            {isIdentityVisible(detail.identity) && <div className="product-config" role="status" aria-live="polite"><h3>Identità prodotto</h3><p><Status tone={identityTone(detail.identity)}>{identityStateLabelFor(detail.identity)}</Status> {identitySummaryText(detail.identity)}{identityReliabilityLabel(detail.identity) ? ` · ${identityReliabilityLabel(detail.identity)}` : ""}</p>{excludedSummaryText(detail.identity) && <p><small>{excludedSummaryText(detail.identity)}</small></p>}{detail.aliases?.length ? <ul>{detail.aliases.map((alias: any, index: number) => <li key={alias.alias_uuid || index}>{alias.description} · {alias.scope === "supplier" ? `fornitore ${alias.supplier_name || ""}` : "globale"} · {identityStateLabel(alias.status)}{alias.supplier_code ? ` · codice ${alias.supplier_code}` : ""}</li>)}</ul> : <p><small>Nessun alias locale dichiarato; fallback per nome canonico non verificato.</small></p>}</div>}
+            <div className="product-config"><h3>Configurazione prodotto</h3>{supabaseOnline && <p role="status"><small>Versione online in sola lettura: configurazione e monitoraggio si modificano nell’app locale.</small></p>}<div className="product-config-grid"><label>Nome visualizzato<input disabled={supabaseOnline} value={configuredName} onChange={e => setConfiguredName(e.target.value)} /></label><label>Produttore<input disabled={supabaseOnline} value={manufacturer} onChange={e => setManufacturer(e.target.value)} placeholder="Produttore / marca" /></label><label>Pezzi per confezione<input disabled={supabaseOnline} inputMode="decimal" value={piecesPerPack} onChange={e => setPiecesPerPack(e.target.value)} placeholder="es. 6 (per cartone)" title="Quanti pezzi contiene ogni unità acquistata: il report calcola il prezzo al pezzo" /></label></div><button className="primary-btn" onClick={saveProductConfig} disabled={supabaseOnline || !configuredName.trim()}>Salva configurazione</button>{configSaved && <span className="success" role="status">Configurazione salvata</span>}<label className="product-track-toggle"><input type="checkbox" disabled={supabaseOnline} checked={tracked} onChange={e => saveTracking(e.target.checked)} /> Monitora questo prodotto e segnala variazioni di prezzo</label></div>
             <p><b>Acquisti:</b> {detail.product?.purchases ?? 0} · <b>Prezzo medio:</b> {detail.product?.avg_price != null ? euro(Number(detail.product.avg_price)) : "—"}</p>
-            {detail.history?.length ? <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Fornitore</th><th>Quantità</th><th>Prezzo unit.</th><th>Prezzo normalizzato</th><th>Totale</th><th>Codice</th><th>Identità</th><th>Fattura</th></tr></thead><tbody>{detail.history.map((h: any, i: number) => <tr key={`${h.source_hash}-${i}`}><td>{shortDate(h.invoice_date)}</td><td>{h.invoice_number}</td><td>{h.supplier_name}</td><td>{h.quantity ?? "—"} {h.original_unit || h.normalized_unit || ""}</td><td>{h.unit_price != null ? euro(Number(h.unit_price)) : "—"}</td><td>{h.normalized_price != null ? `${euro(Number(h.normalized_price))} / ${h.normalized_unit || h.original_unit || "unità"}` : "—"}</td><td>{h.line_total != null ? euro(Number(h.line_total)) : "—"}</td><td>{h.supplier_code || "—"}</td><td>{h.identity ? identityStateLabel(h.identity.state) : "—"}</td><td><OpenInvoiceButton id={h.source_hash} highlight={detail.product?.canonical_name} onOpen={setInvoiceRef} /></td></tr>)}</tbody></table></div> : <p>Nessun acquisto collegato.</p>}
+            {detail.history?.length ? (() => { const showIdentity = isIdentityVisible(detail.identity) || detail.history.some((h: any) => isIdentityVisible(h.identity)); return <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Fornitore</th><th>Quantità</th><th>Prezzo unit.</th><th>Prezzo normalizzato</th><th>Totale</th><th>Codice</th>{showIdentity && <th>Identità</th>}<th>Fattura</th></tr></thead><tbody>{detail.history.map((h: any, i: number) => { const rowIdentity = h.identity ? { ...h.identity, mode: h.identity.mode || detail.identity?.mode } : null; return <tr key={`${h.source_hash}-${i}`}><td>{shortDate(h.invoice_date)}</td><td>{h.invoice_number}</td><td>{h.supplier_name}</td><td>{h.quantity ?? "—"} {h.original_unit || h.normalized_unit || ""}</td><td>{h.unit_price != null ? euro(Number(h.unit_price)) : "—"}</td><td>{h.normalized_price != null ? `${euro(Number(h.normalized_price))} / ${h.normalized_unit || h.original_unit || "unità"}` : "—"}</td><td>{h.line_total != null ? euro(Number(h.line_total)) : "—"}</td><td>{h.supplier_code || "—"}</td>{showIdentity && <td>{isIdentityVisible(rowIdentity) ? `${identityStateLabelFor(rowIdentity)}${identityReliabilityLabel(rowIdentity) ? ` · ${identityReliabilityLabel(rowIdentity)}` : ""}` : "—"}</td>}<td><OpenInvoiceButton id={h.source_hash} highlight={detail.product?.canonical_name} onOpen={setInvoiceRef} /></td></tr>; })}</tbody></table></div>; })() : <p>Nessun acquisto collegato.</p>}
           </>}
         </article>
       )}

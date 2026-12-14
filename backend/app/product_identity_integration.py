@@ -26,7 +26,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from .db_migrations import normalize_supplier_code
@@ -183,10 +183,12 @@ def row_identity_payload(
     if mode == "off":
         return {"mode": "off", "state": "legacy", "reliable": None, "applied": False}
     reliability = match_reliability(match)
-    product_usable = product is None or product.status == "active"
-    reliable = is_reliable_match(match) and product_usable
+    # Un match senza prodotto risolvibile non è mai affidabile, anche se lo
+    # status storico dice confirmed/auto_high.
+    product_usable = product is not None and product.status == "active" and bool(product.uuid)
+    reliable = mode == "on" and is_reliable_match(match) and product_usable
     proposed = is_proposed_reliable_match(match) and product_usable
-    if not product_usable and reliability in RELIABLE_MATCH_STATUSES:
+    if reliability in RELIABLE_MATCH_STATUSES and not product_usable:
         reliability = "archived" if product is not None and product.status == "archived" else "unknown"
     return {
         "mode": mode,
@@ -195,8 +197,9 @@ def row_identity_payload(
         "match_status": match.status if match else "unmatched",
         "match_method": match.method if match else None,
         "match_score": _score(match.score) if match else None,
-        "reliable": reliable if mode == "on" else proposed,
-        "applied": reliable and mode == "on",
+        "reliable": reliable,
+        "would_be_reliable": proposed,
+        "applied": reliable,
         "would_include_in_on": proposed,
         "exclusion_reason": None if proposed else ("identity_archived" if reliability == "archived" else exclusion_reason(match)),
         "supplier_id": supplier.id if supplier else None,
@@ -209,6 +212,61 @@ def row_identity_payload(
             "product_status": None,
             "identity_state": None,
         }),
+    }
+
+
+def validate_central_identity_contract(
+    contract: Any, *, expected_product_uuid: str | None = None
+) -> dict[str, Any]:
+    """Valida un contratto centrale/cache prima di usarlo economicamente.
+
+    ``reliable=true`` da solo non basta: servono versione nota, modalità
+    ``on``, banda/stato applicati confirmed/auto_high, UUID coerente e
+    prodotto attivo. Qualsiasi campo mancante o incoerente rende la riga
+    non verificata (mai un'eccezione e mai un'inclusione silenziosa).
+    """
+    raw = contract if isinstance(contract, dict) else {}
+    product_uuid = raw.get("product_uuid")
+    candidate_uuid = raw.get("candidate_product_uuid")
+    match_status = str(raw.get("match_status") or "")
+    match_band_value = str(raw.get("match_band") or match_status)
+    identity_state = str(raw.get("identity_state") or "")
+    product_status = str(raw.get("product_status") or "")
+    reliable = bool(
+        raw.get("contract_version") == CENTRAL_IDENTITY_CONTRACT_VERSION
+        and raw.get("mode") == "on"
+        and raw.get("reliable") is True
+        and isinstance(product_uuid, str)
+        and bool(product_uuid.strip())
+        and (candidate_uuid is None or candidate_uuid == product_uuid)
+        and match_status in RELIABLE_MATCH_STATUSES
+        and match_band_value == match_status
+        and identity_state in {"confirmed", "provisional", "legacy"}
+        and product_status == "active"
+        and (expected_product_uuid is None or product_uuid == expected_product_uuid)
+    )
+    state = match_band_value if match_band_value in RELIABLE_MATCH_STATUSES | {"suggested", "conflict", "rejected", "legacy_unknown"} else "unknown"
+    if match_status == "suggested" or match_band_value.startswith("suggested"):
+        state = "suggested"
+    return {
+        "mode": raw.get("mode") if raw.get("mode") in {"off", "shadow", "on"} else "unknown",
+        "state": state if reliable or state != "unknown" else "unknown",
+        "band": match_band_value or "unknown",
+        "match_status": match_status or "unmatched",
+        "reliable": reliable,
+        "would_be_reliable": bool(raw.get("would_be_reliable")) and not reliable,
+        "would_include_in_on": reliable,
+        "applied": reliable,
+        "exclusion_reason": None if reliable else "central_identity_unverified",
+        "product_uuid": product_uuid if isinstance(product_uuid, str) and product_uuid else None,
+        "candidate_product_uuid": candidate_uuid if isinstance(candidate_uuid, str) and candidate_uuid else None,
+        "canonical_name": raw.get("canonical_name") if reliable else raw.get("candidate_canonical_name"),
+        "identity_state": identity_state or None,
+        "product_status": product_status or None,
+        "supplier_id": raw.get("supplier_id_local") if isinstance(raw.get("supplier_id_local"), int) else None,
+        "supplier_code": raw.get("supplier_code"),
+        "supplier_code_normalized": raw.get("supplier_code_normalized"),
+        "source": "central_contract",
     }
 
 
@@ -268,11 +326,28 @@ def reliability_summary(entries: Iterable[dict[str, Any]], *, mode: str) -> dict
         match = entry.get("match")
         if match is not None:
             reliability = match_reliability(match)
-            proposed = is_proposed_reliable_match(match)
-            reason = exclusion_reason(match)
+            product = entry.get("product")
+            # suggested con banda auto_high è solo una proposta shadow: non è
+            # incluso finché lo status applicato non diventa auto_high.
+            proposed = bool(
+                (is_reliable_match(match) if mode == "on" else is_proposed_reliable_match(match))
+                and product is not None
+                and getattr(product, "status", None) == "active"
+                and getattr(product, "uuid", None)
+            )
+            if reliability in RELIABLE_MATCH_STATUSES and not proposed:
+                reliability = "archived" if product is not None and getattr(product, "status", None) == "archived" else "unknown"
+            reason = "identity_archived" if reliability == "archived" else exclusion_reason(match)
+            if match.status == "suggested" and match_band(match) == "auto_high":
+                reason = "identity_suggested"
         else:
             reliability = str(identity.get("state") or "unknown")
-            proposed = bool(identity.get("would_include_in_on", identity.get("reliable")))
+            proposed = bool(
+                identity.get("would_include_in_on")
+                and reliability in RELIABLE_MATCH_STATUSES
+                and identity.get("product_uuid")
+                and identity.get("product_status", "active") == "active"
+            )
             reason = str(identity.get("exclusion_reason") or "identity_unknown")
         if mode == "off":
             # Legacy: tutto ciò che il vecchio flusso includeva resta incluso.
@@ -354,6 +429,8 @@ def _alias_payload(alias: ProductAlias, supplier_names: dict[int, str]) -> dict[
         "score": _score(alias.score),
         "valid_from": alias.valid_from.isoformat() if alias.valid_from else None,
         "valid_to": alias.valid_to.isoformat() if alias.valid_to else None,
+        "valid": _alias_valid(alias),
+        "validity_state": "valid" if _alias_valid(alias) else ("expired" if alias.valid_to and alias.valid_to < date.today() else "future"),
     }
 
 
@@ -403,30 +480,65 @@ def product_identity_payloads(
 
     # Includi predecessori fusi e righe legacy con product_id ma senza match:
     # le prime risolvono al successore, le seconde sono ignote, non affidabili.
-    predecessor_to_active: dict[int, int] = {}
-    for merged in db.scalars(select(Product).where(Product.status == "merged")).all():
-        active = resolve_active_product(db, merged)
-        if active is not None and active.id in active_ids:
-            predecessor_to_active[merged.id] = active.id
+    # Grafo merged in una query su colonne leggere, niente resolve N+1.
+    merged_edges = {
+        int(pid): int(target)
+        for pid, target in db.execute(
+            select(Product.id, Product.merged_into_id).where(
+                Product.status == "merged", Product.merged_into_id.is_not(None)
+            )
+        ).all()
+        if target
+    }
+    def _active_id(pid: int) -> int | None:
+        seen: set[int] = set()
+        current = pid
+        while current in merged_edges and current not in seen:
+            seen.add(current)
+            current = merged_edges[current]
+        return current if current in active_ids else None
+    predecessor_to_active = {
+        pid: active_id
+        for pid in merged_edges
+        if (active_id := _active_id(pid)) is not None
+    }
     related_ids = sorted(set(active_ids) | set(predecessor_to_active))
     match_rows = db.execute(
-        select(InvoiceRow, InvoiceRowMatch)
+        select(
+            InvoiceRow.id,
+            InvoiceRow.totale_riga,
+            InvoiceRow.product_id,
+            InvoiceRowMatch.product_id,
+            InvoiceRowMatch.status,
+            InvoiceRowMatch.evidence_json,
+        )
         .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
-        .where(or_(InvoiceRow.product_id.in_(related_ids), InvoiceRowMatch.product_id.in_(related_ids)))
+        .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
+        .where(
+            or_(InvoiceRow.product_id.in_(related_ids), InvoiceRowMatch.product_id.in_(related_ids)),
+            or_(InvoiceRowPolicy.analysis_status.is_(None), InvoiceRowPolicy.analysis_status == "product"),
+        )
     ).all()
     entries_by_product: dict[int, list[dict[str, Any]]] = defaultdict(list)
     seen_rows: set[int] = set()
-    for row, match in match_rows:
-        if row.id in seen_rows:
+    active_products = {p.id: p for p in active_by_requested.values() if p is not None}
+    for row_id, spend, row_product_id, match_product_id, match_status, evidence_json in match_rows:
+        if row_id in seen_rows:
             continue
-        seen_rows.add(row.id)
-        raw_product_id = match.product_id if match and match.product_id else row.product_id
+        seen_rows.add(row_id)
+        raw_product_id = match_product_id or row_product_id
         active_id = predecessor_to_active.get(raw_product_id, raw_product_id)
         if active_id in active_ids:
-            entries_by_product[active_id].append({"spend_eur": row.totale_riga, "match": match})
+            match = InvoiceRowMatch(
+                invoice_row_id=row_id, product_id=match_product_id,
+                status=match_status or "unmatched", evidence_json=evidence_json,
+            ) if match_status else None
+            entries_by_product[active_id].append({
+                "spend_eur": spend, "match": match, "product": active_products.get(active_id),
+            })
 
-    relationships = db.scalars(
-        select(ProductRelationship).where(
+    relationships = db.execute(
+        select(ProductRelationship.source_product_id, ProductRelationship.target_product_id, ProductRelationship.relation_type).where(
             or_(
                 ProductRelationship.source_product_id.in_(active_ids),
                 ProductRelationship.target_product_id.in_(active_ids),
@@ -435,14 +547,17 @@ def product_identity_payloads(
         )
     ).all()
     relation_counts: dict[int, Counter] = defaultdict(Counter)
-    for relation in relationships:
-        for pid in {relation.source_product_id, relation.target_product_id} & set(active_ids):
-            relation_counts[pid][relation.relation_type] += 1
+    not_same_by_product: dict[int, set[int]] = defaultdict(set)
+    for source_id, target_id, relation_type in relationships:
+        for pid in {source_id, target_id} & set(active_ids):
+            relation_counts[pid][relation_type] += 1
+            if relation_type == "not_same":
+                not_same_by_product[pid].add(target_id if pid == source_id else source_id)
 
     review_counts: Counter = Counter()
     review_spend: dict[int, Decimal] = defaultdict(Decimal)
-    for item in db.scalars(
-        select(ProductReviewItem).where(
+    for candidate_id, related_id, impact in db.execute(
+        select(ProductReviewItem.candidate_product_id, ProductReviewItem.related_product_id, ProductReviewItem.impact_spend_eur).where(
             or_(
                 ProductReviewItem.candidate_product_id.in_(active_ids),
                 ProductReviewItem.related_product_id.in_(active_ids),
@@ -450,9 +565,9 @@ def product_identity_payloads(
             ProductReviewItem.status.in_(("open", "snoozed")),
         )
     ).all():
-        for pid in {item.candidate_product_id, item.related_product_id} & set(active_ids):
+        for pid in {candidate_id, related_id} & set(active_ids):
             review_counts[pid] += 1
-            review_spend[pid] += Decimal(str(item.impact_spend_eur or 0))
+            review_spend[pid] += Decimal(str(impact or 0))
 
     configs = {
         config.product_id: config
@@ -478,6 +593,9 @@ def product_identity_payloads(
         product_aliases = aliases_by_product.get(product.id, [])
         alias_counts = Counter(alias.status for alias in product_aliases)
         alias_scope_counts = Counter(alias.scope for alias in product_aliases)
+        valid_aliases = [alias for alias in product_aliases if _alias_valid(alias)]
+        expired_alias_count = sum(1 for alias in product_aliases if alias.valid_to and alias.valid_to < date.today())
+        future_alias_count = sum(1 for alias in product_aliases if alias.valid_from and alias.valid_from > date.today())
         codes = [
             {
                 "supplier_id": alias.supplier_id,
@@ -485,6 +603,9 @@ def product_identity_payloads(
                 "code": alias.supplier_code,
                 "code_normalized": alias.supplier_code_normalized,
                 "status": alias.status,
+                "valid": _alias_valid(alias),
+                "valid_from": alias.valid_from.isoformat() if alias.valid_from else None,
+                "valid_to": alias.valid_to.isoformat() if alias.valid_to else None,
             }
             for alias in product_aliases
             if alias.supplier_code_normalized
@@ -502,12 +623,18 @@ def product_identity_payloads(
             "confirmed_alias_count": int(alias_counts.get("confirmed", 0)),
             "suggested_alias_count": int(alias_counts.get("suggested", 0)),
             "rejected_alias_count": int(alias_counts.get("rejected", 0)),
+            "valid_alias_count": len(valid_aliases),
+            "expired_alias_count": expired_alias_count,
+            "future_alias_count": future_alias_count,
+            "valid_confirmed_alias_count": sum(1 for alias in valid_aliases if alias.status == "confirmed"),
+            "valid_suggested_alias_count": sum(1 for alias in valid_aliases if alias.status == "suggested"),
             "alias_by_status": dict(alias_counts),
             "alias_by_scope": dict(alias_scope_counts),
             "supplier_codes": codes,
             "relationships": dict(relation_counts.get(product.id, {})),
             "variant_count": int(relation_counts.get(product.id, {}).get("variant_of", 0)),
             "not_same_count": int(relation_counts.get(product.id, {}).get("not_same", 0)),
+            "not_same_product_ids": sorted(not_same_by_product.get(product.id, set())),
             "open_review_cases": int(review_counts.get(product.id, 0)),
             "open_review_spend_eur": _money(review_spend.get(product.id, Decimal("0"))),
             "reliability": reliability_summary(entries_by_product.get(product.id, []), mode=mode),
@@ -562,7 +689,7 @@ def identity_search_candidates(
     normalized_query = normalize_text(query)
     code_query = normalize_supplier_code(query)
     tokens = _query_tokens(query)
-    candidates: dict[tuple[int, int | None, str], dict[str, Any]] = {}
+    candidates: dict[tuple[int, int | None, str, int | None], dict[str, Any]] = {}
 
     def add(product: Product, *, rank: int, reason: str, alias: ProductAlias | None = None, supplier: int | None = None):
         active = resolve_active_product(db, product)
@@ -571,7 +698,7 @@ def identity_search_candidates(
         # In shadow i provvisori legacy/coda restano nascosti come in PR 3.
         if mode != "on" and active.source in {"legacy_group", "review_queue"}:
             return
-        key = (active.id, supplier, reason)
+        key = (active.id, supplier, reason, alias.id if alias else None)
         current = candidates.get(key)
         item = {
             "product": active,
@@ -583,6 +710,9 @@ def identity_search_candidates(
             "alias": alias,
             "supplier_id": supplier,
             "supplier_code": alias.supplier_code if alias else None,
+            "supplier_code_normalized": alias.supplier_code_normalized if alias else None,
+            "alias_id": alias.id if alias else None,
+            "alias_scope": alias.scope if alias else None,
             "alias_status": alias.status if alias else None,
         }
         if current is None or rank < current["rank"]:
@@ -599,6 +729,14 @@ def identity_search_candidates(
             Product.nome_canonico.ilike(pattern),
             Product.marca.ilike(pattern),
         ))
+    # Tetto SQL reale anche per token comuni (acqua/olio/carta): gli esatti
+    # sono ordinati prima, poi nome stabile; niente materializzazione totale.
+    scan_limit = max(200, min(1000, int(limit or 50) * 20))
+    product_stmt = product_stmt.order_by(
+        case((Product.nome_normalizzato == normalized_query, 0), else_=1),
+        Product.nome_normalizzato,
+        Product.id,
+    ).limit(scan_limit)
     products = db.scalars(product_stmt).all()
     for product in products:
         names = {
@@ -623,6 +761,15 @@ def identity_search_candidates(
         alias_clauses.append(ProductAlias.supplier_code_normalized == code_query)
     if alias_clauses:
         alias_stmt = alias_stmt.where(or_(*alias_clauses))
+    alias_stmt = alias_stmt.order_by(
+        case(
+            (ProductAlias.supplier_code_normalized == code_query, 0) if code_query else (ProductAlias.normalized == normalized_query, 0),
+            (ProductAlias.normalized == normalized_query, 1),
+            else_=2,
+        ),
+        ProductAlias.normalized,
+        ProductAlias.id,
+    ).limit(scan_limit)
     aliases = db.scalars(alias_stmt).all()
     product_by_id = {product.id: product for product in products}
     missing_product_ids = {alias.product_id for alias in aliases} - set(product_by_id)
@@ -727,15 +874,67 @@ def resolve_product_reference(
     product_uuid: Any = None,
     source_name: str | None = None,
 ) -> Product | None:
-    """Risoluzione stabile prima, nome legacy solo come fallback univoco."""
+    """Risoluzione stabile prima, nome legacy solo come fallback univoco.
+
+    Riferimenti espliciti incoerenti o di tipo sbagliato sono respinti:
+    UUID bogus non ricade su ID/nome, UUID A + ID B non sceglie A, bool/float
+    non diventano ID 1.
+    """
     product: Product | None = None
-    if product_uuid:
-        product = db.scalar(select(Product).where(Product.uuid == str(product_uuid)))
-    if product is None and product_id not in (None, ""):
-        try:
-            product = db.get(Product, int(product_id))
-        except (TypeError, ValueError):
-            product = None
+    by_uuid: Product | None = None
+    by_id: Product | None = None
+    if product_uuid not in (None, ""):
+        if not isinstance(product_uuid, str) or not product_uuid.strip():
+            return None
+        by_uuid = db.scalar(select(Product).where(Product.uuid == product_uuid.strip()))
+        if by_uuid is None:
+            return None
+    if product_id not in (None, ""):
+        if isinstance(product_id, bool) or not isinstance(product_id, int):
+            # Le query HTTP arrivano già int; JSON float/stringhe non sono ID.
+            if not (isinstance(product_id, str) and product_id.strip().isdigit()):
+                return None
+            product_id = int(product_id.strip())
+        by_id = db.get(Product, int(product_id))
+        if by_id is None:
+            return None
+    if by_uuid is not None and by_id is not None:
+        active_uuid = resolve_active_product(db, by_uuid)
+        active_id = resolve_active_product(db, by_id)
+        if active_uuid is None or active_id is None or active_uuid.id != active_id.id:
+            return None
+    product = by_uuid or by_id
+    if product is not None and source_name:
+        normalized_source = normalize_text(str(source_name))
+        active = resolve_active_product(db, product)
+        coherent_names = {
+            normalize_text(product.nome_canonico or ""),
+            product.nome_normalizzato or "",
+        }
+        if active is not None:
+            coherent_names.add(normalize_text(active.nome_canonico or ""))
+            coherent_names.add(active.nome_normalizzato or "")
+            for legacy_source in db.scalars(
+                select(ProductConfig.source_name_legacy).where(ProductConfig.product_id == active.id)
+            ).all():
+                if legacy_source:
+                    coherent_names.add(normalize_text(legacy_source))
+            for legacy_source in db.scalars(
+                select(ProductTracking.source_name_legacy).where(ProductTracking.product_id == active.id)
+            ).all():
+                if legacy_source:
+                    coherent_names.add(normalize_text(legacy_source))
+            for alias in db.scalars(
+                select(ProductAlias).where(
+                    ProductAlias.product_id == active.id,
+                    ProductAlias.normalized == normalized_source,
+                    ProductAlias.status == "confirmed",
+                )
+            ).all():
+                if _alias_valid(alias):
+                    coherent_names.add(alias.normalized)
+        if normalized_source not in coherent_names:
+            return None
     if product is None and source_name:
         normalized = normalize_text(source_name)
         candidates: dict[int, Product] = {}
@@ -779,49 +978,115 @@ def resolve_product_reference(
     return active if active is not None and active.status == "active" else None
 
 
-def stable_product_configs(db: Session) -> dict[str, dict[str, Any]]:
-    """Config JSON legacy + chiavi stabili ``product:<uuid>`` dalla tabella."""
-    setting = db.get(AppSetting, "product_configs")
+class _ConfigDict(dict):
+    """Dict config con indice normalizzato precalcolato (niente scan per riga)."""
+    normalized_index: dict[str, dict[str, Any]]
+
+
+def _legacy_json_setting(db: Session, key: str) -> dict[str, Any]:
+    setting = db.get(AppSetting, key)
     try:
-        configs = json.loads(setting.value) if setting and setting.value else {}
+        value = json.loads(setting.value) if setting and setting.value else {}
     except (TypeError, ValueError):
-        configs = {}
-    if not isinstance(configs, dict):
-        configs = {}
-    out: dict[str, dict[str, Any]] = {
-        str(key): value for key, value in configs.items() if isinstance(value, dict)
-    }
-    for config in db.scalars(select(ProductConfig)).all():
-        product = resolve_active_product(db, db.get(Product, config.product_id))
-        if product is None or not product.uuid:
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _active_product_map(db: Session) -> tuple[dict[int, Product], Counter]:
+    products = db.scalars(select(Product).where(Product.status.in_(("active", "merged")))).all()
+    by_id = {product.id: product for product in products}
+    active_by_id: dict[int, Product] = {}
+    for product in products:
+        seen: set[int] = set()
+        current: Product | None = product
+        while current is not None and current.status == "merged" and current.merged_into_id:
+            if current.id in seen:
+                current = None
+                break
+            seen.add(current.id)
+            current = by_id.get(current.merged_into_id)
+        if current is not None and current.status == "active":
+            active_by_id[product.id] = current
+    canonical_counts = Counter(
+        normalize_text(product.nome_canonico or "")
+        for product in products if product.status == "active"
+    )
+    return active_by_id, canonical_counts
+
+
+def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[str, dict[str, Any]]:
+    """Config JSON legacy + chiavi stabili ``product:<uuid>`` dalla tabella.
+
+    Con ``include_stable=False`` (off/shadow nei calcoli economici) resta solo
+    il JSON legacy. Il successore ha priorità sul predecessore; nomi duplicati
+    non espongono chiave-nome ambigua e vecchie chiavi dopo rinomina sono rimosse.
+    """
+    configs = _legacy_json_setting(db, "product_configs")
+    out = _ConfigDict({str(key): value for key, value in configs.items() if isinstance(value, dict)})
+    if include_stable:
+        active_by_id, canonical_counts = _active_product_map(db)
+        rows = []
+        for config in db.scalars(select(ProductConfig)).all():
+            product = active_by_id.get(config.product_id)
+            if product is None or not product.uuid:
+                continue
+            rows.append((config.product_id != product.id, config, product))
+        for _is_predecessor, config, product in sorted(rows, key=lambda item: not item[0]):
+            payload = config_payload(config, product)
+            payload["product_id"] = product.id
+            out[payload["stable_key"]] = payload
+            source = config.source_name_legacy
+            if source and normalize_text(source) != normalize_text(product.nome_canonico or ""):
+                for key in list(out):
+                    if not key.startswith("product:") and normalize_text(key) == normalize_text(source):
+                        out.pop(key, None)
+            if canonical_counts.get(normalize_text(product.nome_canonico or ""), 0) == 1:
+                out[product.nome_canonico] = payload
+            else:
+                for key in list(out):
+                    if not key.startswith("product:") and normalize_text(key) == normalize_text(product.nome_canonico or ""):
+                        out.pop(key, None)
+    out.normalized_index = {}
+    for key, value in out.items():
+        if key.startswith("product:") or not isinstance(value, dict):
             continue
-        payload = config_payload(config, product)
-        out[payload["stable_key"]] = payload
-        # Anche il nome corrente punta alla config stabile: dopo una rinomina
-        # la UI/report non devono dipendere dal vecchio source_name.
-        out.setdefault(product.nome_canonico, payload)
+        normalized = normalize_text(key)
+        if normalized in out.normalized_index and out.normalized_index[normalized] is not value:
+            out.normalized_index[normalized] = {}
+        else:
+            out.normalized_index[normalized] = value
     return out
 
 
-def stable_product_tracking(db: Session) -> dict[str, Any]:
-    setting = db.get(AppSetting, "product_tracking")
-    try:
-        tracking = json.loads(setting.value) if setting and setting.value else {}
-    except (TypeError, ValueError):
-        tracking = {}
-    if not isinstance(tracking, dict):
-        tracking = {}
-    out: dict[str, Any] = dict(tracking)
+def stable_product_tracking(db: Session, *, include_stable: bool = True) -> dict[str, Any]:
+    out: dict[str, Any] = dict(_legacy_json_setting(db, "product_tracking"))
+    if not include_stable:
+        return out
+    active_by_id, canonical_counts = _active_product_map(db)
+    rows = []
     for item in db.scalars(select(ProductTracking)).all():
-        product = resolve_active_product(db, db.get(Product, item.product_id))
+        product = active_by_id.get(item.product_id)
         if product is None or not product.uuid:
             continue
+        rows.append((item.product_id != product.id, item, product))
+    for _is_predecessor, item, product in sorted(rows, key=lambda item: not item[0]):
         payload = tracking_payload(item, product)
+        payload["product_id"] = product.id
         out[payload["stable_key"]] = payload
-        if item.enabled:
-            out[product.nome_canonico] = True
-        elif out.get(product.nome_canonico) is True and item.source_name_legacy == product.nome_canonico:
-            out.pop(product.nome_canonico, None)
+        source = item.source_name_legacy
+        if source and normalize_text(source) != normalize_text(product.nome_canonico or ""):
+            for key in list(out):
+                if not key.startswith("product:") and normalize_text(key) == normalize_text(source):
+                    out.pop(key, None)
+        if canonical_counts.get(normalize_text(product.nome_canonico or ""), 0) == 1:
+            if item.enabled:
+                out[product.nome_canonico] = True
+            else:
+                out.pop(product.nome_canonico, None)
+        else:
+            for key in list(out):
+                if not key.startswith("product:") and normalize_text(key) == normalize_text(product.nome_canonico or ""):
+                    out.pop(key, None)
     return out
 
 
@@ -831,18 +1096,35 @@ def config_for_product_or_row(
     *,
     product: Product | None,
     description: str | None = None,
+    allow_stable: bool = True,
 ) -> dict[str, Any] | None:
-    """Config stabile per prodotto, poi fallback JSON legacy per nome."""
-    if product is not None:
+    """Config stabile per prodotto, poi fallback JSON legacy per nome.
+
+    Se il prodotto è noto non si ricade sulla config di un altro prodotto;
+    in off/shadow (``allow_stable=False``) vale solo il JSON legacy.
+    """
+    if product is not None and allow_stable:
         active = resolve_active_product(db, product) or product
+        stable_key = f"product:{active.uuid}" if active.uuid else None
+        if stable_key and isinstance(configs.get(stable_key), dict):
+            return configs[stable_key]
         config = db.get(ProductConfig, active.id)
         if config is not None:
             return config_payload(config, active)
-        for key in (f"product:{active.uuid}" if active.uuid else None, active.nome_canonico):
-            if key and isinstance(configs.get(key), dict):
-                return configs[key]
+        return None
+    names = []
+    if product is not None and product.nome_canonico:
+        names.append(product.nome_canonico)
     if description:
-        normalized = normalize_text(description)
+        names.append(description)
+    index = getattr(configs, "normalized_index", None)
+    for name in names:
+        normalized = normalize_text(name)
+        if isinstance(index, dict):
+            value = index.get(normalized)
+            if isinstance(value, dict) and value:
+                return value
+            continue
         for source_name, config in configs.items():
             if str(source_name).startswith("product:"):
                 continue
@@ -878,11 +1160,13 @@ def central_identity_contract(
         "candidate_canonical_name": None if applied else payload.get("canonical_name"),
         "fallback_name": row.descrizione_originale,
         "identity_state": payload.get("identity_state"),
+        "product_status": payload.get("product_status"),
         "match_status": payload.get("match_status"),
         "match_band": payload.get("band"),
         "match_method": payload.get("match_method"),
         "match_score": payload.get("match_score"),
-        "reliable": payload.get("reliable"),
+        "reliable": bool(applied),
+        "would_be_reliable": bool(payload.get("would_be_reliable")) and not applied,
         "supplier_id_local": supplier.id if supplier else None,
         "supplier_code": row.codice_articolo_fornitore,
         "supplier_code_normalized": row.codice_articolo_normalizzato,
@@ -890,107 +1174,235 @@ def central_identity_contract(
 
 
 def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
-    """Copertura identità per Fase 0: righe/spesa, alias, coda, conflitti."""
+    """Copertura identità per Fase 0 con aggregati SQL (niente ORM totale)."""
     mode = get_product_identity_mode(db)
+    today = date.today()
     product_condition = or_(
         InvoiceRowPolicy.analysis_status.is_(None),
         InvoiceRowPolicy.analysis_status == "product",
     )
-    rows = db.execute(
-        select(InvoiceRow, InvoiceRowMatch)
+    band_expr = func.json_extract(InvoiceRowMatch.evidence_json, "$.band")
+    grouped = db.execute(
+        select(
+            InvoiceRowMatch.status,
+            band_expr,
+            Product.status,
+            Product.uuid,
+            func.count(InvoiceRow.id),
+            func.coalesce(func.sum(InvoiceRow.totale_riga), 0),
+            func.coalesce(func.sum(func.abs(InvoiceRow.totale_riga)), 0),
+            func.sum(case((InvoiceRow.codice_articolo_normalizzato.is_not(None), 1), else_=0)),
+        )
+        .select_from(InvoiceRow)
         .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
+        .outerjoin(Product, Product.id == InvoiceRowMatch.product_id)
         .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
         .where(product_condition)
+        .group_by(InvoiceRowMatch.status, band_expr, Product.status, Product.uuid)
     ).all()
-    entries = [
-        {"spend_eur": row.totale_riga, "match": match}
-        for row, match in rows
-    ]
-    # In diagnostica la copertura va mostrata anche in off/shadow: è una
-    # fotografia, non un effetto economico. Per i conteggi usa la semantica
-    # "on" ma dichiara la modalità reale.
-    coverage = reliability_summary(entries, mode="on")
-    coverage["mode"] = mode
-    coverage["applied"] = mode == "on"
-    coverage["economic_effect"] = identity_mode_semantics(mode)["economic_effect"]
-    coverage["description"] = identity_mode_semantics(mode)["description"]
 
+    entries: list[dict[str, Any]] = []
     by_state: dict[str, dict[str, Any]] = {}
-    for row, match in rows:
-        state = match_reliability(match)
+    total_rows = 0
+    rows_with_code = 0
+    for status, band, product_status, product_uuid, count, spend, abs_spend, code_count in grouped:
+        count = int(count or 0)
+        total_rows += count
+        rows_with_code += int(code_count or 0)
+        status = str(status or "unmatched")
+        band = str(band or status)
+        if status == "confirmed":
+            state = "confirmed"
+        elif status == "auto_high":
+            state = "auto_high"
+        elif status == "suggested" or band.startswith("suggested") or band == "variant_candidate":
+            state = "suggested"
+        elif status in {"conflict", "rejected", "legacy_unknown"}:
+            state = status
+        else:
+            state = "unknown"
+        usable = product_status == "active" and bool(product_uuid)
+        if state in RELIABLE_MATCH_STATUSES and not usable:
+            state = "archived" if product_status == "archived" else "unknown"
+        # Fotografia "se fosse on": suggested/auto_high in shadow non è incluso.
+        included = bool(status in RELIABLE_MATCH_STATUSES and usable)
+        reason = None
+        if not included:
+            reason = {
+                "suggested": "identity_suggested",
+                "conflict": "identity_conflict",
+                "rejected": "identity_rejected",
+                "legacy_unknown": "identity_legacy_unknown",
+                "archived": "identity_archived",
+            }.get(state, "identity_unknown")
+        # reliability_summary lavora per entry: un entry aggregato per gruppo
+        # con spend totale e conteggio replicato tramite peso esplicito non è
+        # supportato, quindi costruiamo il riepilogo dagli aggregati sotto.
+        entries.append({
+            "state": state, "rows": count, "spend": Decimal(str(spend or 0)),
+            "abs_spend": Decimal(str(abs_spend or 0)), "included": included, "reason": reason,
+        })
         item = by_state.setdefault(state, {"state": state, "rows": 0, "spend_eur": Decimal("0"), "absolute_spend_eur": Decimal("0")})
-        item["rows"] += 1
-        item["spend_eur"] += Decimal(str(row.totale_riga or 0))
-        item["absolute_spend_eur"] += abs(Decimal(str(row.totale_riga or 0)))
-    total_rows = len(rows)
-    total_abs = sum((item["absolute_spend_eur"] for item in by_state.values()), Decimal("0"))
-    by_state_list = []
-    for item in sorted(by_state.values(), key=lambda x: (-x["rows"], x["state"])):
-        by_state_list.append({
-            "state": item["state"],
-            "rows": item["rows"],
-            "percent_rows": round(item["rows"] * 100 / total_rows, 2) if total_rows else 0.0,
+        item["rows"] += count
+        item["spend_eur"] += Decimal(str(spend or 0))
+        item["absolute_spend_eur"] += Decimal(str(abs_spend or 0))
+
+    included_rows = sum(item["rows"] for item in entries if item["included"])
+    included_spend = sum((item["abs_spend"] for item in entries if item["included"]), Decimal("0"))
+    total_abs = sum((item["abs_spend"] for item in entries), Decimal("0"))
+    confirmed = [item for item in entries if item["included"] and item["state"] == "confirmed"]
+    auto = [item for item in entries if item["included"] and item["state"] == "auto_high"]
+    excluded_buckets: dict[str, dict[str, Any]] = {}
+    for item in entries:
+        if item["included"]:
+            continue
+        bucket = excluded_buckets.setdefault(item["reason"], {"reason": item["reason"], "rows": 0, "spend_eur": Decimal("0"), "absolute_spend_eur": Decimal("0")})
+        bucket["rows"] += item["rows"]
+        bucket["spend_eur"] += item["spend"]
+        bucket["absolute_spend_eur"] += item["abs_spend"]
+    excluded = [
+        {"reason": b["reason"], "rows": b["rows"], "spend_eur": _money(b["spend_eur"]), "absolute_spend_eur": _money(b["absolute_spend_eur"])}
+        for b in sorted(excluded_buckets.values(), key=lambda x: (-x["rows"], x["reason"]))
+    ]
+
+    def pct(part: Any, total: Any) -> float:
+        return round(float(part) * 100 / float(total), 2) if total else 0.0
+
+    coverage = {
+        **identity_mode_semantics(mode),
+        "applied": mode == "on",
+        "total_rows": total_rows,
+        "total_absolute_spend_eur": _money(total_abs),
+        "included_rows": included_rows,
+        "included_absolute_spend_eur": _money(included_spend),
+        "confirmed_rows": sum(item["rows"] for item in confirmed),
+        "confirmed_absolute_spend_eur": _money(sum((item["abs_spend"] for item in confirmed), Decimal("0"))),
+        "auto_high_rows": sum(item["rows"] for item in auto),
+        "auto_high_absolute_spend_eur": _money(sum((item["abs_spend"] for item in auto), Decimal("0"))),
+        "reliable_percent_rows": pct(included_rows, total_rows),
+        "reliable_percent_spend": pct(included_spend, total_abs),
+        "confirmed_percent_rows": pct(sum(item["rows"] for item in confirmed), total_rows),
+        "auto_high_percent_rows": pct(sum(item["rows"] for item in auto), total_rows),
+        "excluded_rows": sum(item["rows"] for item in excluded),
+        "excluded_absolute_spend_eur": _money(sum((Decimal(str(item["absolute_spend_eur"])) for item in excluded), Decimal("0"))),
+        "excluded": excluded,
+        # In off/shadow è una fotografia prevista, non un'esclusione applicata.
+        "excluded_are_preview": mode != "on",
+        "coverage_basis": "would_include_in_on" if mode != "on" else "included_in_on",
+    }
+    by_state_list = [
+        {
+            "state": item["state"], "rows": item["rows"],
+            "percent_rows": pct(item["rows"], total_rows),
             "spend_eur": _money(item["spend_eur"]),
             "absolute_spend_eur": _money(item["absolute_spend_eur"]),
-            "percent_spend": round(float(item["absolute_spend_eur"]) * 100 / float(total_abs), 2) if total_abs else 0.0,
-        })
+            "percent_spend": pct(item["absolute_spend_eur"], total_abs),
+        }
+        for item in sorted(by_state.values(), key=lambda x: (-x["rows"], x["state"]))
+    ]
 
-    aliases = db.scalars(select(ProductAlias)).all()
-    alias_by_status = Counter(alias.status for alias in aliases)
-    alias_by_scope = Counter(alias.scope for alias in aliases)
-    # Conflitti: stessa chiave attiva confermata verso prodotti diversi, e
-    # stesso codice fornitore confermato verso prodotti diversi.
-    name_claims: dict[tuple[str, int | None, str], set[int]] = defaultdict(set)
-    code_claims: dict[tuple[int, str], set[int]] = defaultdict(set)
-    for alias in aliases:
-        if alias.status != "confirmed" or not _alias_valid(alias):
-            continue
-        name_claims[(alias.scope, alias.supplier_id, alias.normalized)].add(alias.product_id)
-        if alias.supplier_id and alias.supplier_code_normalized:
-            code_claims[(alias.supplier_id, alias.supplier_code_normalized)].add(alias.product_id)
-    alias_conflicts = sum(1 for products in name_claims.values() if len(products) > 1)
-    code_conflicts = sum(1 for products in code_claims.values() if len(products) > 1)
+    alias_by_status = {
+        str(status): int(count)
+        for status, count in db.execute(select(ProductAlias.status, func.count()).group_by(ProductAlias.status)).all()
+    }
+    alias_by_scope = {
+        str(scope): int(count)
+        for scope, count in db.execute(select(ProductAlias.scope, func.count()).group_by(ProductAlias.scope)).all()
+    }
+    alias_total = sum(alias_by_status.values())
+    alias_with_code = int(db.scalar(select(func.count()).select_from(ProductAlias).where(ProductAlias.supplier_code_normalized.is_not(None))) or 0)
+    alias_expired = int(db.scalar(select(func.count()).select_from(ProductAlias).where(ProductAlias.valid_to.is_not(None), ProductAlias.valid_to < today)) or 0)
+    alias_future = int(db.scalar(select(func.count()).select_from(ProductAlias).where(ProductAlias.valid_from.is_not(None), ProductAlias.valid_from > today)) or 0)
+    valid_alias = and_(
+        ProductAlias.status == "confirmed",
+        or_(ProductAlias.valid_from.is_(None), ProductAlias.valid_from <= today),
+        or_(ProductAlias.valid_to.is_(None), ProductAlias.valid_to >= today),
+    )
+    alias_conflicts = int(db.scalar(
+        select(func.count()).select_from(
+            select(ProductAlias.scope, ProductAlias.supplier_id, ProductAlias.normalized)
+            .where(valid_alias)
+            .group_by(ProductAlias.scope, ProductAlias.supplier_id, ProductAlias.normalized)
+            .having(func.count(func.distinct(ProductAlias.product_id)) > 1)
+            .subquery()
+        )
+    ) or 0)
+    code_conflicts = int(db.scalar(
+        select(func.count()).select_from(
+            select(ProductAlias.supplier_id, ProductAlias.supplier_code_normalized)
+            .where(valid_alias, ProductAlias.supplier_id.is_not(None), ProductAlias.supplier_code_normalized.is_not(None))
+            .group_by(ProductAlias.supplier_id, ProductAlias.supplier_code_normalized)
+            .having(func.count(func.distinct(ProductAlias.product_id)) > 1)
+            .subquery()
+        )
+    ) or 0)
 
-    products = db.scalars(select(Product)).all()
-    review_items = db.scalars(select(ProductReviewItem)).all()
-    decisions = db.scalars(select(ProductMatchDecision)).all()
+    products_by_status = {
+        str(status): int(count)
+        for status, count in db.execute(select(Product.status, func.count()).group_by(Product.status)).all()
+    }
+    products_by_identity = {
+        str(state): int(count)
+        for state, count in db.execute(select(Product.identity_state, func.count()).group_by(Product.identity_state)).all()
+    }
+    review_by_status = {
+        str(status): int(count)
+        for status, count in db.execute(select(ProductReviewItem.status, func.count()).group_by(ProductReviewItem.status)).all()
+    }
+    open_review = db.execute(
+        select(
+            func.coalesce(func.sum(ProductReviewItem.impact_rows), 0),
+            func.coalesce(func.sum(ProductReviewItem.impact_spend_eur), 0),
+        ).where(ProductReviewItem.status.in_(("open", "snoozed")))
+    ).one()
+    decisions_total = int(db.scalar(select(func.count()).select_from(ProductMatchDecision)) or 0)
+    decisions_automatic = int(db.scalar(
+        select(func.count()).select_from(ProductMatchDecision).where(ProductMatchDecision.actor.in_(("system", "migration")))
+    ) or 0)
+    decisions_undo = int(db.scalar(
+        select(func.count()).select_from(ProductMatchDecision).where(
+            or_(ProductMatchDecision.action == "undo", ProductMatchDecision.undo_of_id.is_not(None))
+        )
+    ) or 0)
     config_count = int(db.scalar(select(func.count()).select_from(ProductConfig)) or 0)
     tracking_count = int(db.scalar(select(func.count()).select_from(ProductTracking)) or 0)
-    rows_with_code = sum(1 for row, _match in rows if row.codice_articolo_normalizzato)
 
     return {
         **coverage,
         "by_state": by_state_list,
         "aliases": {
-            "total": len(aliases),
-            "by_status": dict(alias_by_status),
-            "by_scope": dict(alias_by_scope),
-            "with_supplier_code": sum(1 for alias in aliases if alias.supplier_code_normalized),
+            "total": alias_total,
+            "by_status": alias_by_status,
+            "by_scope": alias_by_scope,
+            "with_supplier_code": alias_with_code,
+            "expired": alias_expired,
+            "future": alias_future,
+            "valid": alias_total - alias_expired - alias_future,
             "conflicts": alias_conflicts,
             "supplier_code_conflicts": code_conflicts,
         },
         "products": {
-            "total": len(products),
-            "by_status": dict(Counter(product.status for product in products)),
-            "by_identity_state": dict(Counter(product.identity_state for product in products)),
+            "total": sum(products_by_status.values()),
+            "by_status": products_by_status,
+            "by_identity_state": products_by_identity,
         },
         "review_items": {
-            "total": len(review_items),
-            "by_status": dict(Counter(item.status for item in review_items)),
-            "open_rows": sum(item.impact_rows or 0 for item in review_items if item.status in {"open", "snoozed"}),
-            "open_spend_eur": _money(sum((Decimal(str(item.impact_spend_eur or 0)) for item in review_items if item.status in {"open", "snoozed"}), Decimal("0"))),
+            "total": sum(review_by_status.values()),
+            "by_status": review_by_status,
+            "open_rows": int(open_review[0] or 0),
+            "open_spend_eur": _money(open_review[1]),
         },
         "decisions": {
-            "total": len(decisions),
-            "human": sum(1 for item in decisions if item.actor not in {"system", "migration"}),
-            "automatic": sum(1 for item in decisions if item.actor in {"system", "migration"}),
-            "undo": sum(1 for item in decisions if item.action == "undo" or item.undo_of_id),
+            "total": decisions_total,
+            "human": decisions_total - decisions_automatic,
+            "automatic": decisions_automatic,
+            "undo": decisions_undo,
         },
         "configs": config_count,
         "tracking": tracking_count,
         "supplier_code_coverage": {
             "rows_with_code": rows_with_code,
             "total_rows": total_rows,
-            "percent_rows": round(rows_with_code * 100 / total_rows, 2) if total_rows else 0.0,
+            "percent_rows": pct(rows_with_code, total_rows),
         },
     }
