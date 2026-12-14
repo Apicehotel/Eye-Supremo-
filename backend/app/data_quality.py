@@ -957,6 +957,11 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         for metric in (
             "mode", "economic_effect", "applied", "total_rows", "total_absolute_spend_eur",
             "included_rows", "included_absolute_spend_eur", "confirmed_rows", "auto_high_rows",
+            "suggested_rows", "proposed_rows",
+            "would_include_rows", "would_include_absolute_spend_eur",
+            "would_exclude_rows", "would_exclude_absolute_spend_eur",
+            "legacy_included_rows", "legacy_included_absolute_spend_eur",
+            "coverage_basis", "excluded_are_preview",
             "reliable_percent_rows", "reliable_percent_spend", "excluded_rows",
             "excluded_absolute_spend_eur", "configs", "tracking",
         ):
@@ -981,6 +986,11 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             add("product_identity_coverage", "aliases_by_scope", dimension, value)
         for dimension, value in aliases_identity.get("by_validity_state", {}).items():
             add("product_identity_coverage", "aliases_by_validity_state", dimension, value)
+        for dimension, value in aliases_identity.get("by_status_and_validity", {}).items():
+            add("product_identity_coverage", "aliases_by_status_and_validity", dimension, value)
+        decisions_identity = coverage_identity.get("decisions", {})
+        for metric in ("total", "human", "automatic", "undo"):
+            add("product_identity_coverage", f"decisions_{metric}", "", decisions_identity.get(metric))
         for dimension, value in coverage_identity.get("products", {}).get("by_status", {}).items():
             add("product_identity_coverage", "products_by_status", dimension, value)
         for dimension, value in coverage_identity.get("products", {}).get("by_identity_state", {}).items():

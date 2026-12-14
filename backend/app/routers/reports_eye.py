@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 from collections import defaultdict
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -20,6 +21,7 @@ from ..product_identity_import import import_legacy_product_identity
 from ..product_identity_integration import (
     cap_excluded_points,
     config_for_product_or_row,
+    finite_float,
     identity_mode_semantics,
     reliability_summary,
     resolve_product_reference,
@@ -41,28 +43,19 @@ def _with_variants(items):
 def _entry_spend(entry: dict) -> float:
     for key in ("spend_eur", "line_total", "totale_riga", "row_total"):
         if entry.get(key) is not None:
-            try:
-                return float(entry[key] or 0)
-            except (TypeError, ValueError):
-                return 0.0
-    try:
-        return float(entry.get("quantity") or 0) * float(entry.get("unit_price") or entry.get("price") or 0)
-    except (TypeError, ValueError):
-        return 0.0
+            value = finite_float(entry.get(key))
+            return value if value is not None else 0.0
+    return (finite_float(entry.get("quantity")) or 0) * (
+        finite_float(entry.get("unit_price")) or finite_float(entry.get("price")) or 0
+    )
 
 
 def _entry_price(entry: dict) -> float | None:
-    raw = entry.get("price")
-    if raw is None:
-        raw = entry.get("normalized_price")
-    if raw is None:
-        raw = entry.get("unit_price")
-    try:
-        value = float(raw) if raw is not None else None
-    except (TypeError, ValueError):
-        return None
-    return value if value is not None and value > 0 else None
-
+    for key in ("price", "normalized_price", "unit_price"):
+        if entry.get(key) is not None:
+            value = finite_float(entry.get(key))
+            return value if value is not None and value > 0 else None
+    return None
 
 def _central_identity_for_entry(db: Session, entry: dict, mode: str) -> dict:
     validated = validate_central_identity_contract(entry.get("product_identity"))
@@ -190,7 +183,7 @@ def _central_entries_for_mode(db: Session, entries: list[dict], *, product_name:
             "invoice": item.get("invoice"), "date": item.get("date"),
             "supplier": item.get("supplier"), "description": item.get("description"),
             "price": item.get("_price"), "unit": item.get("_unit"),
-            "spend_eur": float(item.get("_spend") or 0), "identity": identity,
+            "spend_eur": finite_float(item.get("_spend")) or 0, "identity": identity,
             "source": "central",
         }
 
@@ -203,21 +196,25 @@ def _central_entries_for_mode(db: Session, entries: list[dict], *, product_name:
 
     if len(uuids) > 1:
         for uuid_value in uuids:
-            values = [item for item in verified_valid if item["_uuid"] == uuid_value]
-            identity = dict(values[0]["identity"] or {})
-            identity["exclusion_reason"] = "identity_multiple_candidates"
-            identity["label"] = "identity_multiple_candidates"
-            name = identity.get("canonical_name") or identity.get("candidate_canonical_name") or product_name or uuid_value
-            matches.append({
-                "canonical_name": name, "canonical_names": [name],
-                **selector_totals([
-                    {"price": item["_price"], "spend_eur": item["_spend"]} for item in values
-                ]),
-                "units": sorted({item["_unit"] for item in values}),
-                "product_uuid": uuid_value, "identity": identity,
-                "exclusion_reason": "identity_multiple_candidates",
-                "label": "identity_multiple_candidates",
-            })
+            for unit_value in sorted({item["_unit"] for item in verified_valid if item["_uuid"] == uuid_value}):
+                values = [
+                    item for item in verified_valid
+                    if item["_uuid"] == uuid_value and item["_unit"] == unit_value
+                ]
+                identity = dict(values[0]["identity"] or {})
+                identity["exclusion_reason"] = "identity_multiple_candidates"
+                identity["label"] = "identity_multiple_candidates"
+                name = identity.get("canonical_name") or identity.get("candidate_canonical_name") or product_name or uuid_value
+                matches.append({
+                    "canonical_name": name, "canonical_names": [name],
+                    **selector_totals([
+                        {"price": item["_price"], "spend_eur": item["_spend"]} for item in values
+                    ]),
+                    "unit": unit_value, "price_unit": unit_value, "units": [unit_value],
+                    "product_uuid": uuid_value, "identity": identity,
+                    "exclusion_reason": "identity_multiple_candidates",
+                    "label": "identity_multiple_candidates",
+                })
         for item in prepared:
             if item["_uuid"] and item["_price"] is not None:
                 reason = "identity_multiple_candidates"
@@ -398,12 +395,12 @@ async def history_product(
                 continue
             price = row.get("unit_price")
             try:
-                price_value = float(price) if price is not None else None
+                price_value = finite_float(price)
             except (TypeError, ValueError):
                 price_value = None
             spend = row.get("line_total") if row.get("line_total") is not None else row.get("totale_riga")
             if spend is None:
-                spend = float(row.get("quantity") or 0) * float(price_value or 0)
+                spend = (finite_float(row.get("quantity")) or 0) * (finite_float(price_value) or 0)
             entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": str(row.get("normalized_unit") or row.get("original_unit") or "unità").lower(), "date": row.get("invoice_date"), "price": price_value, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "row_id": row.get("id"), "description": row.get("original_description") or q, "spend_eur": spend, "product_identity": row.get("product_identity")})
         note = "Confronto famiglia A4: in modalità identità attiva entrano solo righe con contratto validato e unico UUID; le altre sono escluse e dichiarate." if mode == "on" else "Confronto famiglia A4: sono incluse le righe prodotto A4 di tutti i fornitori."
         included, identity, matches, excluded = _central_entries_for_mode(db, entries, product_name=q.strip())
@@ -423,10 +420,36 @@ async def history_product(
     pages = [await central_product_page(term, 2000) for term in dict.fromkeys(report_terms)]
     merged = {}
     for page_item in pages:
+        occurrence: dict[tuple, int] = {}
         for item in page_item.get("items", []):
             if item.get("nome_canonico") and is_catalog_product(item["nome_canonico"]) and is_product_search_match(item["nome_canonico"], q):
                 validated_uuid, _identity = _validated_catalog_identity(item)
-                merged[(validated_uuid or "", item["nome_canonico"])] = item
+                if validated_uuid:
+                    key = ("uuid", validated_uuid)
+                else:
+                    # Omonimi centrali senza UUID: distinti per fingerprint
+                    # + occorrenza, mai fusi per solo nome.
+                    fingerprint = json.dumps(
+                        {field: item.get(field) for field in (
+                            "nome_canonico", "marca", "gusto", "categoria", "unita_base",
+                            "contenuto_quantita", "contenuto_unita", "codice",
+                        )},
+                        ensure_ascii=False, sort_keys=True, default=str,
+                    )
+                    base = ("fingerprint", fingerprint)
+                    index = occurrence.get(base, 0)
+                    occurrence[base] = index + 1
+                    key = (*base, index)
+                    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
+                    item = {**item, "catalog_key": f"fingerprint:{digest}#{index}" if index else f"fingerprint:{digest}"}
+                existing = merged.get(key)
+                if existing is None:
+                    merged[key] = item
+                else:
+                    names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
+                    for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
+                        if name and name not in names:
+                            names.append(name)
     # The historical report has its own variant picker. Keep it aligned with
     # the product catalogue: equivalent descriptions with the same content
     # must appear as one product, while the source names remain available for
@@ -448,21 +471,18 @@ async def history_product(
             if item.get("analysis_status") not in (None, "product"):
                 continue
             raw_price = item.get("normalized_price") if item.get("normalized_price") is not None else item.get("unit_price")
-            try:
-                price_value = float(raw_price) if raw_price is not None else None
-            except (TypeError, ValueError):
-                price_value = None
+            price_value = finite_float(raw_price)
             rows.append({**item, "description": description, "price": price_value})
         if not rows:
             return result
         variants = defaultdict(list)
         for row in rows:
-            variants[normalize_text(row["description"])].append(row)
+            variants[(normalize_text(row["description"]), str(row.get("normalized_unit") or row.get("original_unit") or "pz").lower())].append(row)
         if len(variants) > 1:
             return {
                 **result,
                 "matches": [
-                    {"canonical_name": values[0]["description"], "canonical_names": [values[0]["description"]], **selector_totals([{"price": x.get("price"), "spend_eur": _entry_spend(x)} for x in values]), **variant_info(values[0]["description"])}
+                    {"canonical_name": values[0]["description"], "canonical_names": [values[0]["description"]], **selector_totals([{"price": x.get("price"), "spend_eur": _entry_spend(x)} for x in values]), "unit": str(values[0].get("normalized_unit") or values[0].get("original_unit") or "pz").lower(), "price_unit": str(values[0].get("normalized_unit") or values[0].get("original_unit") or "pz").lower(), "units": [str(values[0].get("normalized_unit") or values[0].get("original_unit") or "pz").lower()], **variant_info(values[0]["description"])}
                     for values in sorted(variants.values(), key=lambda values: values[0]["description"].lower())
                 ],
             }
@@ -473,9 +493,9 @@ async def history_product(
             unit = str(row.get("normalized_unit") or row.get("original_unit") or "unità").lower()
             price = row["price"]
             if pieces and row.get("unit_price"):
-                price = float(row["unit_price"]) / pieces
+                price = (finite_float(row.get("unit_price")) or 0) / pieces
                 unit = configured_unit
-            entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("id"), "row_id": row.get("id"), "description": product_name, "spend_eur": row.get("line_total") if row.get("line_total") is not None else (row.get("totale_riga") if row.get("totale_riga") is not None else float(row.get("quantity") or 0) * float(row.get("unit_price") or price or 0)), "product_identity": row.get("product_identity")})
+            entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("id"), "row_id": row.get("id"), "description": product_name, "spend_eur": row.get("line_total") if row.get("line_total") is not None else (row.get("totale_riga") if row.get("totale_riga") is not None else (finite_float(row.get("quantity")) or 0) * (finite_float(row.get("unit_price")) or finite_float(price) or 0)), "product_identity": row.get("product_identity")})
         included, identity, matches, excluded = _central_entries_for_mode(db, entries, product_name=product_name)
         capped_excluded, excluded_meta = cap_excluded_points(excluded)
         if not included:
@@ -489,15 +509,22 @@ async def history_product(
         if not x.get("nome_canonico"):
             continue
         validated_uuid, catalog_identity = _validated_catalog_identity(x)
+        unverified_stats = mode == "on" and not validated_uuid
         matches.append({
             "canonical_name": x.get("nome_canonico"),
             "canonical_names": x.get("canonical_names") or [x.get("nome_canonico")],
             "brand": x.get("marca"),
-            "purchases": x.get("purchases"),
-            "observations": x.get("purchases"),
-            "avg_price": x.get("avg_price"),
-            "total_spend_eur": x.get("total_spend_eur"),
-            "absolute_spend_eur": x.get("absolute_spend_eur"),
+            "catalog_key": x.get("catalog_key") or (f"uuid:{validated_uuid}" if validated_uuid else None),
+            "unit": x.get("price_unit") or x.get("unita_base"),
+            "price_unit": x.get("price_unit") or x.get("unita_base"),
+            "purchases": None if unverified_stats else x.get("purchases"),
+            "observations": None if unverified_stats else x.get("purchases"),
+            "avg_price": None if unverified_stats else x.get("avg_price"),
+            "total_spend_eur": None if unverified_stats else x.get("total_spend_eur"),
+            "absolute_spend_eur": None if unverified_stats else x.get("absolute_spend_eur"),
+            "purchases_unverified": x.get("purchases") if unverified_stats else None,
+            "avg_price_unverified": x.get("avg_price") if unverified_stats else None,
+            "stats_source": "central_unverified_excluded" if unverified_stats else "central",
             "recognition": x.get("recognition"),
             "identity": catalog_identity or _central_report_identity(db, [], product_name=x.get("nome_canonico")),
             "product_uuid": validated_uuid,
@@ -532,9 +559,9 @@ async def history_product(
         if pieces and row.get("unit_price"):
             # Pezzi per confezione indicati a mano: normalizza solo il prezzo;
             # la quantità resta quella riportata in fattura.
-            price = float(row["unit_price"]) / pieces
+            price = (finite_float(row.get("unit_price")) or 0) / pieces
             unit = "pz"
-        entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "row_id": row.get("id"), "description": product["nome_canonico"], "spend_eur": row.get("line_total") if row.get("line_total") is not None else (row.get("totale_riga") if row.get("totale_riga") is not None else float(row.get("quantity") or 0) * float(row.get("unit_price") or price or 0)), "product_identity": row.get("product_identity")})
+        entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "row_id": row.get("id"), "description": product["nome_canonico"], "spend_eur": row.get("line_total") if row.get("line_total") is not None else (row.get("totale_riga") if row.get("totale_riga") is not None else (finite_float(row.get("quantity")) or 0) * (finite_float(row.get("unit_price")) or finite_float(price) or 0)), "product_identity": row.get("product_identity")})
     included, identity, matches, excluded = _central_entries_for_mode(db, entries, product_name=product["nome_canonico"])
     capped_excluded, excluded_meta = cap_excluded_points(excluded)
     if not included:
@@ -557,21 +584,17 @@ def _normalization_config(db: Session, names: list[str]) -> tuple[float | None, 
     for name in names:
         product = resolve_product_reference(db, source_name=name)
         if mode != "on":
-            # Legacy: chiave esatta del nome cercato prima del canonico identità.
+            # Legacy: precedenza canonico esatto come nel percorso storico.
             config = config_for_product_or_row(
-                db, configs, product=None, description=name, allow_stable=False
+                db, configs, product=product, description=name, allow_stable=False
             )
-            if config is None and product is not None:
-                config = config_for_product_or_row(
-                    db, configs, product=product, description=name, allow_stable=False
-                )
         else:
             config = config_for_product_or_row(
                 db, configs, product=product, description=name, allow_stable=True
             )
-        value = config.get("pieces_per_pack") if isinstance(config, dict) else None
-        if value and float(value) > 0:
-            return float(value), str(config.get("normalization_unit") or "pz")
+        value = finite_float(config.get("pieces_per_pack")) if isinstance(config, dict) else None
+        if value and value > 0:
+            return value, str(config.get("normalization_unit") or "pz")
     return None, "pz"
 
 

@@ -14,8 +14,8 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 import { HistoricalReportPage } from "../HistoricalReport";
 
-import {aliasDetailText, canonicalNameAmbiguous, excludedSummaryText, groupProductHistoryByUnit, historyUnitOf, normalizeUnitLabel, identityModeLabel, identityReliabilityLabel, identityStateLabelFor, identitySummaryText, identitySupplierCodesText, identityTone, isIdentityVisible, mergeSavedProductConfig, mergeSavedProductTracking, productDetailUrl, productIdentityPayload, productUnitOf, selectProductDetail, stableConfigFor, stableTrackingFor} from "../../lib/productIdentity";
-import {SortHeader, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
+import {aliasDetailText, canonicalNameAmbiguous, catalogRowKey, configSaveBlockedReason, excludedSummaryText, groupProductHistoryByUnit, historyUnitOf, normalizeUnitLabel, identityModeLabel, identityReliabilityLabel, identityStateLabelFor, identitySummaryText, identitySupplierCodesText, identityTone, isIdentityVisible, mergeSavedProductConfig, mergeSavedProductTracking, productDetailUrl, productIdentityPayload, productUnitOf, selectProductDetail, stableConfigFor, stableTrackingFor} from "../../lib/productIdentity";
+import {SortHeader, ariaSort, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
 export function Products({go}:{go?:(page:Page)=>void}={}) {
   const [items, setItems] = useState<any[]>(),
     [configs, setConfigs] = useState<Record<string, any>>({}),
@@ -108,7 +108,12 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
       const productId = item?.product_id || item?.identity?.product_id || selected.product_id || product.product_id;
       const productUuid = requestedUuid || selected.product_uuid || selected.uuid || identity?.product_uuid || product.product_uuid || product.uuid;
       const allHistory = selected.history || [];
-      const history = selectedUnit ? allHistory.filter((row: any) => normalizeUnitLabel(historyUnitOf(row)) === normalizeUnitLabel(selectedUnit)) : allHistory;
+      const mode = identity?.mode || item?.identity?.mode;
+      const reliableHistory = Array.isArray(selected.history_reliable)
+        ? selected.history_reliable
+        : allHistory.filter((row: any) => row?.identity?.reliable && (row?.analysis_status || "product") === "product");
+      const baseHistory = mode === "on" ? reliableHistory : allHistory;
+      const history = selectedUnit ? baseHistory.filter((row: any) => normalizeUnitLabel(historyUnitOf(row)) === normalizeUnitLabel(selectedUnit)) : baseHistory;
       const historyGroups = groupProductHistoryByUnit(history);
       const aliases = selected.aliases || identity?.aliases || item?.aliases || [];
       setDetail({
@@ -116,7 +121,10 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
         product: { ...product, canonical_name: product.canonical_name || name },
         history,
         historyGroups,
-        excludedHistoryRows: allHistory.length - history.length,
+        excludedHistoryRows: Math.max(0, allHistory.length - history.length),
+        historyExcludedIdentity: Array.isArray(selected.history_excluded) ? selected.history_excluded.length : Math.max(0, allHistory.length - baseHistory.length),
+        stats: selected.stats,
+        canonical_name_ambiguous: item?.canonical_name_ambiguous || identity?.canonical_name_ambiguous,
         selectedUnit,
         sourceName: name,
         identity,
@@ -138,6 +146,8 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
   }
   async function saveProductConfig() {
     if (!detail?.sourceName || !configuredName.trim()) return;
+    const blocked = configSaveBlockedReason(detail, items);
+    if (blocked) { setActionMessage(blocked); return; }
     if (supabaseOnline) { setActionMessage("Configurazione prodotto non modificabile nella versione online: usa l’app locale."); return; }
     try {
       const identityPayload = productIdentityPayload(detail);
@@ -149,6 +159,8 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
   }
   async function saveTracking(enabled: boolean) {
     if (!detail?.sourceName) return;
+    const blocked = configSaveBlockedReason(detail, items);
+    if (blocked) { setActionMessage(blocked); return; }
     if (supabaseOnline) { setActionMessage("Monitoraggio prodotto non modificabile nella versione online: usa l’app locale."); return; }
     try {
       const identityPayload = productIdentityPayload(detail);
@@ -186,23 +198,23 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
               <thead>
                     <tr>
                       <th scope="col" title="Seleziona più voci per unirle"></th>
-                      <th scope="col"><SortHeader label="Nome canonico" sort={sort} sortKey="nome_canonico" onSort={toggleSort} /></th>
+                      <th scope="col" aria-sort={ariaSort(sort, "nome_canonico")}><SortHeader label="Nome canonico" sort={sort} sortKey="nome_canonico" onSort={toggleSort} /></th>
                   <th scope="col">Categoria</th>
                   <th scope="col">Marca</th>
-                      <th scope="col"><SortHeader label="Acquisti" sort={sort} sortKey="purchases" onSort={toggleSort} /></th>
-                      <th scope="col"><SortHeader label="Minimo" sort={sort} sortKey="min_price" onSort={toggleSort} /></th>
-                      <th scope="col"><SortHeader label="Media" sort={sort} sortKey="avg_price" onSort={toggleSort} /></th>
-                      <th scope="col"><SortHeader label="Massimo" sort={sort} sortKey="max_price" onSort={toggleSort} /></th>
+                      <th scope="col" aria-sort={ariaSort(sort, "purchases")}><SortHeader label="Acquisti" sort={sort} sortKey="purchases" onSort={toggleSort} /></th>
+                      <th scope="col" aria-sort={ariaSort(sort, "min_price")}><SortHeader label="Minimo" sort={sort} sortKey="min_price" onSort={toggleSort} /></th>
+                      <th scope="col" aria-sort={ariaSort(sort, "avg_price")}><SortHeader label="Media" sort={sort} sortKey="avg_price" onSort={toggleSort} /></th>
+                      <th scope="col" aria-sort={ariaSort(sort, "max_price")}><SortHeader label="Massimo" sort={sort} sortKey="max_price" onSort={toggleSort} /></th>
                 </tr>
               </thead>
               <tbody>
-                {visibleItems.map((p) => { const config = stableConfigFor(configs, p, p.identity?.mode); const identity = p.identity; const configured = config?.configured_name; const rowKey = `${p.product_uuid || p.uuid || p.id || p.nome_canonico}|${productUnitOf(p)}`; return (
-                  <tr key={rowKey} role="button" tabIndex={0} aria-label={`Apri dettaglio ${configured || p.nome_canonico}${productUnitOf(p) ? `, unità ${productUnitOf(p)}` : ""}`} onClick={() => openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p)} onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); void openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p); } }} style={{ cursor: "pointer" }}>
+                {visibleItems.map((p) => { const config = stableConfigFor(configs, p, p.identity?.mode); const identity = p.identity; const configured = config?.configured_name; const rowKey = catalogRowKey(p); return (
+                  <tr key={rowKey} onClick={() => openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p)} style={{ cursor: "pointer" }}>
                     <td onClick={(e) => e.stopPropagation()}>
                       <input type="checkbox" disabled={supabaseOnline} title={supabaseOnline ? "Unione disponibile solo nell’app locale" : undefined} aria-label={`Seleziona ${p.nome_canonico} per unire`} checked={rowKey in selected} onChange={(e) => setSelected((cur) => { const next = { ...cur }; if (e.target.checked) next[rowKey] = p.canonical_names || [p.nome_canonico]; else delete next[rowKey]; return next; })} />
                     </td>
                     <td>
-                      <b>{configured || p.nome_canonico}</b>
+                      <button type="button" className="link-button" aria-label={`Apri dettaglio ${configured || p.nome_canonico}${productUnitOf(p) ? `, unità ${productUnitOf(p)}` : ""}`} onClick={(e) => { e.stopPropagation(); void openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p); }}><b>{configured || p.nome_canonico}</b></button>
                       {configured && configured !== p.nome_canonico && <small className="recognized-tag">canonico: {p.nome_canonico}</small>}
                       {isIdentityVisible(identity) && <small className="recognized-tag">{identityStateLabelFor(identity)} · {identityModeLabel(identity.mode)}{identityReliabilityLabel(identity) ? ` · ${identityReliabilityLabel(identity)}` : ""}{identity.alias_count != null ? ` · ${identity.alias_count} alias (${identity.confirmed_alias_count || 0} confermati)` : ""}{identitySupplierCodesText(identity) ? ` · ${identitySupplierCodesText(identity)}` : ""}</small>}
                       {isIdentityVisible(identity) && identity?.reliability && <small className="recognized-tag">{identitySummaryText(identity)}</small>}
@@ -231,9 +243,9 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
           {detail.error ? <div role="alert"><Empty title="Dettaglio prodotto non disponibile" text={detail.error} /></div> : <>
             <div className="panel-title"><h2>Anteprima · {detail.product?.canonical_name || "Dettaglio prodotto"}{detail.selectedUnit ? ` · ${detail.selectedUnit}` : ""}</h2><button className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={() => setDetail(undefined)}>×</button></div>
             {isIdentityVisible(detail.identity) && <div className="product-config" role="status" aria-live="polite"><h3>Identità prodotto</h3><p><Status tone={identityTone(detail.identity)}>{identityStateLabelFor(detail.identity)}</Status> {identitySummaryText(detail.identity)}{identityReliabilityLabel(detail.identity) ? ` · ${identityReliabilityLabel(detail.identity)}` : ""}{detail.productUuid ? ` · UUID ${detail.productUuid}` : ""}</p>{excludedSummaryText(detail.identity) && <p><small>{excludedSummaryText(detail.identity)}</small></p>}{identitySupplierCodesText(detail.identity) && <p><small>{identitySupplierCodesText(detail.identity)}</small></p>}{detail.aliases?.length ? <ul>{detail.aliases.map((alias: any, index: number) => <li key={alias.alias_uuid || `${alias.description}-${alias.scope}-${alias.supplier_name || ""}-${index}`}>{aliasDetailText(alias)}</li>)}</ul> : <p><small>Nessun alias locale dichiarato; fallback per nome canonico non verificato.</small></p>}</div>}
-            <div className="product-config"><h3>Configurazione prodotto</h3>{supabaseOnline && <p role="status"><small>Versione online in sola lettura: configurazione e monitoraggio si modificano nell’app locale.</small></p>}<div className="product-config-grid"><label>Nome visualizzato<input disabled={supabaseOnline} value={configuredName} onChange={e => setConfiguredName(e.target.value)} /></label><label>Produttore<input disabled={supabaseOnline} value={manufacturer} onChange={e => setManufacturer(e.target.value)} placeholder="Produttore / marca" /></label><label>Pezzi per confezione<input disabled={supabaseOnline} inputMode="decimal" value={piecesPerPack} onChange={e => setPiecesPerPack(e.target.value)} placeholder="es. 6 (per cartone)" title="Quanti pezzi contiene ogni unità acquistata: il report calcola il prezzo al pezzo" /></label></div><button className="primary-btn" onClick={saveProductConfig} disabled={supabaseOnline || !configuredName.trim()}>Salva configurazione</button>{configSaved && <span className="success" role="status">Configurazione salvata</span>}<label className="product-track-toggle"><input type="checkbox" disabled={supabaseOnline} checked={tracked} onChange={e => saveTracking(e.target.checked)} /> Monitora questo prodotto e segnala variazioni di prezzo</label></div>
-            {(detail.historyGroups?.length || 0) <= 1 ? <p><b>Acquisti:</b> {detail.product?.purchases ?? detail.history?.length ?? 0} · <b>Prezzo medio:</b> {detail.product?.avg_price != null ? euro(Number(detail.product.avg_price)) : "—"}{detail.selectedUnit ? ` / ${detail.selectedUnit}` : ""}</p> : <p role="status"><small>Storico con più unità: acquisti e prezzi sono mostrati separati per unità, senza somme o medie fuse.</small></p>}
-            {detail.excludedHistoryRows ? <p role="status"><small>{detail.excludedHistoryRows} righe con unità diversa o non dichiarata escluse da questo dettaglio {detail.selectedUnit}.</small></p> : null}
+            <div className="product-config"><h3>Configurazione prodotto</h3>{supabaseOnline && <p role="status"><small>Versione online in sola lettura: configurazione e monitoraggio si modificano nell’app locale.</small></p>}<div className="product-config-grid"><label>Nome visualizzato<input disabled={supabaseOnline} value={configuredName} onChange={e => setConfiguredName(e.target.value)} /></label><label>Produttore<input disabled={supabaseOnline} value={manufacturer} onChange={e => setManufacturer(e.target.value)} placeholder="Produttore / marca" /></label><label>Pezzi per confezione<input disabled={supabaseOnline} inputMode="decimal" value={piecesPerPack} onChange={e => setPiecesPerPack(e.target.value)} placeholder="es. 6 (per cartone)" title="Quanti pezzi contiene ogni unità acquistata: il report calcola il prezzo al pezzo" /></label></div>{configSaveBlockedReason(detail, items) && <p role="status"><small>{configSaveBlockedReason(detail, items)}</small></p>}<button className="primary-btn" onClick={saveProductConfig} disabled={supabaseOnline || !configuredName.trim() || Boolean(configSaveBlockedReason(detail, items))}>Salva configurazione</button>{configSaved && <span className="success" role="status">Configurazione salvata</span>}<label className="product-track-toggle"><input type="checkbox" disabled={supabaseOnline || Boolean(configSaveBlockedReason(detail, items))} checked={tracked} onChange={e => saveTracking(e.target.checked)} /> Monitora questo prodotto e segnala variazioni di prezzo</label></div>
+            {(detail.historyGroups?.length || 0) <= 1 ? <p><b>Acquisti:</b> {detail.stats?.purchases ?? detail.product?.purchases ?? detail.history?.length ?? 0} · <b>Prezzo medio:</b> {(detail.stats?.avg_price ?? detail.product?.avg_price) != null ? euro(Number(detail.stats?.avg_price ?? detail.product?.avg_price)) : "—"}{detail.selectedUnit ? ` / ${detail.selectedUnit}` : ""}{detail.identity?.mode === "on" ? " · solo storico affidabile" : ""}</p> : <p role="status"><small>Storico con più unità: acquisti e prezzi sono mostrati separati per unità, senza somme o medie fuse.</small></p>}
+            {detail.excludedHistoryRows ? <p role="status"><small>{detail.excludedHistoryRows} righe escluse da questo dettaglio{detail.selectedUnit ? ` ${detail.selectedUnit}` : ""}{detail.historyExcludedIdentity ? `, di cui ${detail.historyExcludedIdentity} per identità non affidabile/archiviata/altro prodotto` : " (unità diversa o non dichiarata)"}.</small></p> : null}
             {detail.historyGroups?.length ? detail.historyGroups.map((group: any) => {
               const showIdentity = isIdentityVisible(detail.identity) || group.rows.some((h: any) => isIdentityVisible(h.identity));
               const normalized = group.rows.map((h: any) => Number(h.normalized_price)).filter((value: number) => Number.isFinite(value) && value > 0);

@@ -121,7 +121,7 @@ def _shape(items: list, q: str, db: Session | None = None, *, add_alias_candidat
                                 names.append(name)
                         if names:
                             shaped_item["canonical_names"] = names
-                        for field in ("catalog_key", "stable_key", "product_uuid", "uuid"):
+                        for field in ("catalog_key", "stable_key", "product_uuid", "uuid", "canonical_name_ambiguous"):
                             if item.get(field) and not shaped_item.get(field):
                                 shaped_item[field] = item[field]
                 shaped.extend(shaped_items)
@@ -234,9 +234,27 @@ def _batch_local_products(db: Session, items: list) -> list:
             candidates = alias_active.get(normalized, set())
         return by_id[next(iter(candidates))] if len(candidates) == 1 else None
 
+    # Omonimi centrali senza UUID/id: nessuna attribuzione locale per solo
+    # nome, anche se localmente il nome è univoco.
+    central_name_counts: dict[str, int] = {}
+    for item in items:
+        if isinstance(item, dict) and not (item.get("product_uuid") or item.get("uuid") or item.get("_identity_product_id")):
+            name = normalize_text(str(item.get("nome_canonico") or ""))
+            if name:
+                central_name_counts[name] = central_name_counts.get(name, 0) + 1
     out = []
     for item in items:
         if not isinstance(item, dict):
+            out.append(None)
+            continue
+        if (
+            not (item.get("product_uuid") or item.get("uuid") or item.get("_identity_product_id"))
+            and (
+                item.get("canonical_name_ambiguous")
+                or central_name_counts.get(normalize_text(str(item.get("nome_canonico") or "")), 0) > 1
+            )
+        ):
+            item["canonical_name_ambiguous"] = True
             out.append(None)
             continue
         product_id = item.get("_identity_product_id")
@@ -478,6 +496,46 @@ def _local_identity_stats(db: Session, product_ids: list[int]) -> dict[int, dict
     return out
 
 
+def _dedupe_catalog_pool(db: Session, pool: list[dict]) -> list[dict]:
+    """Dedupe prima di ordinamento/paginazione.
+
+    Stessa identità risolta (UUID esplicito, alias locale o nome univoco
+    non ambiguo) = una voce con tutti i nomi; omonimi centrali senza UUID
+    restano distinti per ``catalog_key`` e non si fondono via nome locale.
+    """
+    if not pool:
+        return pool
+    # Marca ambiguità sull'intero pool, non solo sulla pagina.
+    _batch_local_products(db, pool)
+    products = _batch_local_products(db, pool)
+    deduped: dict[str, dict] = {}
+    order: list[str] = []
+    for item, product in zip(pool, products):
+        if item.get("canonical_name_ambiguous"):
+            key = f"catalog:{item.get('catalog_key') or id(item)}"
+        elif product is not None and product.uuid:
+            key = f"uuid:{product.uuid}"
+        elif item.get("product_uuid") or item.get("uuid"):
+            key = f"uuid:{item.get('product_uuid') or item.get('uuid')}"
+        else:
+            key = f"catalog:{item.get('catalog_key') or item.get('stable_key') or id(item)}"
+        existing = deduped.get(key)
+        if existing is None:
+            deduped[key] = item
+            order.append(key)
+            continue
+        names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
+        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
+            if name and name not in names:
+                names.append(name)
+        # Preferisci la voce alias/codice (search_reason) come rappresentante.
+        if item.get("_identity_search_reason") and not existing.get("_identity_search_reason"):
+            merged_names = list(names)
+            item["canonical_names"] = merged_names
+            deduped[key] = item
+    return [deduped[key] for key in order]
+
+
 def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_candidates: bool = True, alias_limit: int = 50) -> list:
     mode = get_product_identity_mode(db)
     if mode == "off":
@@ -528,6 +586,8 @@ def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_cand
                 "product_uuid": central_uuid,
                 "fallback": "canonical_name",
                 "reliability": None,
+                "canonical_name_ambiguous": bool(item.get("canonical_name_ambiguous")),
+                "exclusion_reason": "identity_ambiguous_name" if item.get("canonical_name_ambiguous") else None,
             }
             if search_reason:
                 item["identity"]["search_reason"] = search_reason
@@ -561,10 +621,16 @@ def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_cand
             )
     if mode == "on":
         by_uuid: dict[str, dict] = {}
+        seen_catalog_keys: set[str] = set()
         deduped = []
         for item in items:
+            catalog_key = item.get("catalog_key") if isinstance(item, dict) else None
+            if catalog_key and catalog_key in seen_catalog_keys and not item.get("canonical_name_ambiguous"):
+                continue
+            if catalog_key:
+                seen_catalog_keys.add(str(catalog_key))
             uuid = item.get("product_uuid") if isinstance(item, dict) else None
-            if uuid and uuid in by_uuid:
+            if uuid and uuid in by_uuid and not item.get("canonical_name_ambiguous"):
                 # Stesso UUID da nomi canonici diversi: conserva tutti i nomi.
                 existing = by_uuid[uuid]
                 names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
@@ -615,6 +681,7 @@ async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), d
             if mode == "on" and q.strip():
                 existing_uuids = {str(item.get("uuid") or item.get("product_uuid") or "") for item in pool}
                 pool = [*pool, *_alias_catalog_items(db, q, existing_uuids, max(100, skip + limit))]
+            pool = _dedupe_catalog_pool(db, pool)
             pool.sort(key=lambda item: _catalog_sort_key(item, q))
             page_items = pool[skip:skip + limit]
             # Lo shape on può escludere archiviati; l'ordine del pool
@@ -703,11 +770,13 @@ async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), d
         return _shape(result, q, db, add_alias_candidates=False)
     try:
         central = await central_product_page(q, fetch_limit)
-        pool = _merge_central_catalog_items([central], q) if q.strip() else [
-            {**item, "canonical_names": item.get("canonical_names") or [item.get("nome_canonico")]}
-            for item in central.get("items", [])
-            if isinstance(item, dict) and is_catalog_product(item.get("nome_canonico", ""))
-        ]
+        pool = _merge_central_catalog_items([central], q) if q.strip() else _merge_central_catalog_items(
+            [{"items": [
+                item for item in central.get("items", [])
+                if isinstance(item, dict) and is_catalog_product(item.get("nome_canonico", ""))
+            ]}], ""
+        )
+        pool = _dedupe_catalog_pool(db, pool)
         pool.sort(key=lambda item: _catalog_sort_key(item, q))
         return _shape(pool[skip:skip + limit], q, db, add_alias_candidates=False)
     except Exception:  # noqa: BLE001
@@ -995,6 +1064,20 @@ def _cleanup_product_json_keys(configs: dict, db: Session, product, source_name:
             configs.pop(key, None)
 
 
+def _reject_ambiguous_source_name(db: Session, source_name: str, product) -> None:
+    """Nome canonico con più identità (attivo+archiviato/omonimi): senza
+    riferimento univoco la scrittura è respinta, mai sull'attivo."""
+    if product is not None or not source_name:
+        return
+    by_id = _product_rows_by_id(db)
+    _active, all_names = _canonical_name_counts(by_id)
+    if len(all_names.get(normalize_text(source_name), set())) > 1:
+        raise HTTPException(
+            400,
+            "Nome prodotto ambiguo (omonimi attivo/archiviato): serve riferimento univoco product_uuid/product_id",
+        )
+
+
 @router.get("/product-config")
 def product_configs(db: Session = Depends(get_db)):
     # Chiavi legacy per nome solo se univoche + chiavi stabili product:<uuid>.
@@ -1018,6 +1101,7 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "Riferimento prodotto non valido o incoerente")
     if product is not None:
         source_name = source_name or product.nome_canonico
+    _reject_ambiguous_source_name(db, source_name, product)
     if len(source_name) < 2:
         raise HTTPException(400, "Nome prodotto obbligatorio")
     with identity_write_lock(db, expire=True):
@@ -1152,6 +1236,7 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, "Riferimento prodotto non valido o incoerente")
     if product is not None:
         source_name = source_name or product.nome_canonico
+    _reject_ambiguous_source_name(db, source_name, product)
     if len(source_name) < 2:
         raise HTTPException(400, "Nome prodotto obbligatorio")
     with identity_write_lock(db, expire=True):
@@ -1250,12 +1335,20 @@ def product_detail(product_id: int, db: Session = Depends(get_db)):
         if r.id in seen_rows:
             continue
         seen_rows.add(r.id)
-        item = {"date": i.data, "supplier": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": r.quantita, "price": r.prezzo_unitario, "normalized_price": r.prezzo_normalizzato, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id, "row_id": r.id, "analysis_status": analysis_status or "product"}
+        item = {"date": i.data, "invoice_date": i.data, "supplier": s.ragione_sociale, "supplier_name": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": r.quantita, "price": r.prezzo_unitario, "unit_price": r.prezzo_unitario, "normalized_price": r.prezzo_normalizzato, "unit": r.unita_normalizzata, "normalized_unit": r.unita_normalizzata, "invoice": i.numero, "invoice_number": i.numero, "invoice_id": i.id, "row_id": r.id, "analysis_status": analysis_status or "product"}
         if mode != "off":
             match, matched_product = identities.get(r.id, (None, None))
             item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product, supplier=s)
             if item["analysis_status"] != "product":
                 item["identity"] = {**item["identity"], "reliable": False, "would_include_in_on": False, "exclusion_reason": "analysis_status_not_product"}
+            elif (
+                mode == "on"
+                and item["identity"].get("reliable")
+                and item["identity"].get("product_uuid") != active.uuid
+            ):
+                item["identity"] = {**item["identity"], "reliable": False, "would_include_in_on": False, "exclusion_reason": "identity_other_product", "label": "identity_other_product"}
+            if active.status == "archived":
+                item["identity"] = {**item["identity"], "reliable": False, "would_include_in_on": False, "exclusion_reason": "identity_archived", "state": "archived"}
         history_items.append(item)
     identity = product_identity_payloads(db, [active.id], mode=mode, include_aliases=True).get(active.id)
     if active.status == "archived" and isinstance(identity, dict):

@@ -35,6 +35,7 @@ from ..product_identity_integration import (
     product_identity_payloads,
     resolve_product_reference,
     row_identity_payload,
+    finite_float,
     validate_central_identity_contract,
 )
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
@@ -833,10 +834,7 @@ def _validated_history_stats(rows: list[dict]) -> dict:
         price = row.get("normalized_price")
         if price is None:
             price = row.get("unit_price", row.get("price"))
-        try:
-            price_value = float(price) if price is not None else None
-        except (TypeError, ValueError):
-            price_value = None
+        price_value = finite_float(price)
         if price_value is not None and price_value > 0:
             by_unit.setdefault(unit, []).append(price_value)
     dominant = sorted(counts, key=lambda unit: (-counts[unit], unit))[0] if counts else None
@@ -914,13 +912,24 @@ async def central_product_detail_route(
                     }
                     detail["product"] = central_product
                 if mode == "shadow":
-                    # Solo annotazioni: history/statistiche legacy invariate.
+                    # Solo annotazioni: history/statistiche legacy invariate,
+                    # reliable economico False, would_include = preview on.
                     for row in detail.get("history") or []:
                         if isinstance(row, dict):
-                            row["identity"] = validate_central_identity_contract(
+                            validated = validate_central_identity_contract(
                                 row.get("product_identity"),
                                 expected_product_uuid=requested_uuid or central_uuid or (local_product.uuid if local_product else None),
                             )
+                            row["identity"] = {
+                                **validated,
+                                "mode": "shadow",
+                                "reliable": False,
+                                "applied": False,
+                                "would_be_reliable": bool(validated["reliable"] or validated["would_be_reliable"]),
+                                "would_include_in_on": bool(validated["reliable"]),
+                                "product_uuid": None,
+                                "candidate_product_uuid": validated["candidate_product_uuid"] or validated["product_uuid"],
+                            }
                 if mode == "on":
                     # Expected UUID obbligatorio: richiesto, centrale o locale
                     # univoco. Omonimi senza UUID non validano nulla.
@@ -1072,7 +1081,7 @@ async def central_product_detail_route(
             if r.id in seen_rows:
                 continue
             seen_rows.add(r.id)
-            item = {"date": i.data.isoformat(), "supplier": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": float(r.quantita), "price": float(r.prezzo_unitario), "normalized_price": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id, "row_id": r.id, "analysis_status": analysis_status or "product"}
+            item = {"date": i.data.isoformat(), "invoice_date": i.data.isoformat(), "supplier": s.ragione_sociale, "supplier_name": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": finite_float(r.quantita), "price": finite_float(r.prezzo_unitario), "unit_price": finite_float(r.prezzo_unitario), "normalized_price": finite_float(r.prezzo_normalizzato), "unit": r.unita_normalizzata, "normalized_unit": r.unita_normalizzata, "invoice": i.numero, "invoice_number": i.numero, "invoice_id": i.id, "row_id": r.id, "analysis_status": analysis_status or "product"}
             if mode != "off":
                 match, matched_product = identities.get(r.id, (None, None))
                 item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product, supplier=s)
@@ -1080,6 +1089,11 @@ async def central_product_detail_route(
                     item["identity"] = {
                         **item["identity"], "reliable": False, "would_include_in_on": False,
                         "exclusion_reason": "identity_archived" if product.status == "archived" else "analysis_status_not_product",
+                    }
+                elif mode == "on" and item["identity"].get("reliable") and item["identity"].get("product_uuid") != product.uuid:
+                    item["identity"] = {
+                        **item["identity"], "reliable": False, "would_include_in_on": False,
+                        "exclusion_reason": "identity_other_product", "label": "identity_other_product",
                     }
             history_items.append(item)
         history_reliable = [

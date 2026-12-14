@@ -429,3 +429,29 @@ test("UUID candidato proposto non viene inviato per config e unità prezzo sono 
   assert.equal(normalizeUnitLabel("€/kg"), "kg");
   assert.equal(normalizeUnitLabel(" kg "), "kg");
 });
+
+import { catalogRowKey, configSaveBlockedReason, identityBadgeText, searchReasonLabel } from "../src/lib/productIdentity.ts";
+import { csvOf } from "../src/lib/csv.ts";
+
+test("residui finali: validity_state, catalog_key, badge, config bloccata, CSV formule", () => {
+  assert.match(aliasValidityLabel({ validity_state: "future_and_expired" }), /incoerente/);
+  assert.match(aliasValidityLabel({ validity_state: "invalid_status" }), /non valido/);
+  assert.match(aliasValidityLabel({ validity_state: "rejected" }), /rifiutato/);
+  assert.equal(catalogRowKey({ catalog_key: "fingerprint:a", nome_canonico: "Omonimo" }), "fingerprint:a");
+  assert.notEqual(
+    catalogRowKey({ catalog_key: "fingerprint:a", nome_canonico: "Omonimo" }),
+    catalogRowKey({ catalog_key: "fingerprint:b", nome_canonico: "Omonimo" }),
+  );
+  assert.equal(searchReasonLabel("supplier_code_other_product"), "codice di altro prodotto");
+  assert.match(
+    identityBadgeText({ supplier_code: "X1", search_reason: "alias_other_product", identity: { mode: "on", state: "confirmed", reliable: false, canonical_name: "Altro" } }, "on"),
+    /codice X1.*alias di altro prodotto/,
+  );
+  assert.match(configSaveBlockedReason({ identity: { state: "archived" } }), /archiviato/);
+  assert.match(
+    configSaveBlockedReason({ sourceName: "Omonimo", canonical_name_ambiguous: true }),
+    /ambiguo/,
+  );
+  assert.equal(csvOf([["=2+2", " +cmd", "-5", "@SUM(A1)", -5, "testo;con;separatori"]]),
+    "'=2+2;' +cmd;'-5;'@SUM(A1);-5;\"testo;con;separatori\"");
+});

@@ -153,12 +153,12 @@ def test_on_generic_multi_uuid_selector_and_ask_contract_validation(db):
     assert validate_central_identity_contract(stale)["reliable"] is False
     ask = _report_from_rows([
         {"supplier": "A", "description": "Succo", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "row_total": 10, "product_identity": stale},
-        {"supplier": "B", "description": "Succo", "date": "2026-01-02", "unit": "pz", "unit_price": 30, "row_total": 30,
-         "identity": {"mode": "on", "state": "confirmed", "product_status": "active", "reliable": True, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}},
+        {"supplier": "B", "description": "Succo", "date": "2026-01-02", "unit": "pz", "unit_price": 30, "row_total": 30, "source": "local",
+         "identity": {"mode": "on", "state": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}},
     ], "succo", identity_mode="on")
     assert ask["summary"]["average_price"] == 30.0
     assert ask["identity"]["excluded_rows"] == 1
-    assert _slim_invoice_rows([{"identity": {"mode": "on", "state": "confirmed", "reliable": True, "product_uuid": pera.uuid}}])[0]["identity"]["product_uuid"] == pera.uuid
+    assert _slim_invoice_rows([{"source": "local", "identity": {"mode": "on", "state": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}}])[0]["identity"]["product_uuid"] == pera.uuid
     assert _slim_historical(report)["identity_matches"]
 
 

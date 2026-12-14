@@ -326,10 +326,10 @@ def test_ask_merge_same_uuid_unit_same_supplier_and_selector(db):
     other_uuid = str(uuid.uuid4())
     selector = _report_from_rows([
         {"supplier": "A", "description": "Prodotto Inventato", "date": "2026-01-01",
-         "unit": "pz", "unit_price": 10, "row_total": 10,
+         "unit": "pz", "unit_price": 10, "row_total": 10, "source": "local",
          "identity": _local_identity(product_uuid)},
         {"supplier": "B", "description": "Prodotto Inventato", "date": "2026-01-02",
-         "unit": "kg", "unit_price": 30, "row_total": 30,
+         "unit": "kg", "unit_price": 30, "row_total": 30, "source": "local",
          "identity": _local_identity(other_uuid)},
     ], "prodotto inventato", identity_mode="on")
     assert selector["summary"] is None

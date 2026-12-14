@@ -89,6 +89,10 @@ type DataQuality = {
     configs?: number;
     tracking?: number;
     supplier_code_coverage?: { rows_with_code: number; total_rows: number; percent_rows: number };
+    would_include_rows?: number;
+    would_exclude_rows?: number;
+    coverage_basis?: string;
+    decisions?: { total: number; human: number; automatic: number; undo: number };
   };
   descriptions: {
     distinct_original_descriptions: number;
@@ -268,14 +272,14 @@ const stateCountsText = (counts: Record<string, number> | undefined, mode?: stri
 
 const validityCountsText = (counts: Record<string, number> | undefined) =>
   Object.entries(counts || {})
-    .map(([validity, count]) => `${aliasValidityLabel({ validity_status: validity })} ${number(count)}`)
+    .map(([validity, count]) => `${aliasValidityLabel({ validity_state: validity })} ${number(count)}`)
     .join(" · ") || "—";
 
 const statusValidityCountsText = (counts: Record<string, number> | undefined) =>
   Object.entries(counts || {})
     .map(([key, count]) => {
       const [status, validity] = key.split(/[|:]/);
-      return `${identityStateLabel(status)} · ${aliasValidityLabel({ validity_status: validity })} ${number(count)}`;
+      return `${identityStateLabel(status)} · ${aliasValidityLabel({ validity_state: validity })} ${number(count)}`;
     })
     .join(" · ") || "—";
 
@@ -443,6 +447,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
                 <div><span>Conflitti alias / codice fornitore</span><b>{number(quality.product_identity_coverage.aliases?.conflicts || 0)} / {number(quality.product_identity_coverage.aliases?.supplier_code_conflicts || 0)}</b></div>
                 <div><span>Copertura codice articolo</span><b>{percent(quality.product_identity_coverage.supplier_code_coverage?.percent_rows || 0)} · {number(quality.product_identity_coverage.supplier_code_coverage?.rows_with_code || 0)} righe</b></div>
                 <div><span>Casi Da verificare aperti/rimandati</span><b>{number((quality.product_identity_coverage.review_items?.by_status.open || 0) + (quality.product_identity_coverage.review_items?.by_status.snoozed || 0))} · {euro(quality.product_identity_coverage.review_items?.open_spend_eur || 0)}</b></div>
+                {quality.product_identity_coverage.decisions && <div><span>Decisioni identità (umane/automatiche/annullamenti)</span><b>{number(quality.product_identity_coverage.decisions.total)} ({number(quality.product_identity_coverage.decisions.human)}/{number(quality.product_identity_coverage.decisions.automatic)}/{number(quality.product_identity_coverage.decisions.undo)})</b></div>}
                 <div><span>Configurazioni / monitoraggio stabili</span><b>{number(quality.product_identity_coverage.configs || 0)} / {number(quality.product_identity_coverage.tracking || 0)}</b></div>
                 {quality.product_identity_coverage.products?.by_identity_state && <div><span>Prodotti per stato identità</span><b>{stateCountsText(quality.product_identity_coverage.products.by_identity_state, quality.product_identity_coverage.mode)}</b></div>}
                 {quality.product_identity_coverage.products?.by_status && <div><span>Prodotti per stato archivio</span><b>{stateCountsText(quality.product_identity_coverage.products.by_status, quality.product_identity_coverage.mode)}</b></div>}

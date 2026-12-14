@@ -25,6 +25,8 @@ from .normalization import fill_normalized_price, normalize_text, normalize_unit
 from .product_identity import get_product_identity_mode
 from .supplier_order_sheet import sheet_identity_key, sheet_internal_key, sheet_key_type, sheet_original_key
 from .product_identity_integration import (
+    canonical_uuid,
+    finite_float,
     identity_mode_semantics,
     load_row_identities,
     reliability_summary,
@@ -37,10 +39,8 @@ _TOLERANCE = 0.05
 
 
 def _num(value) -> float:
-    try:
-        return float(Decimal(str(value)))
-    except (InvalidOperation, TypeError, ValueError):
-        return 0.0
+    number = finite_float(value)
+    return number if number is not None else 0.0
 
 
 def _iso(value) -> str | None:
@@ -71,9 +71,9 @@ def supplier_match_key(name: str) -> str:
 def _row_dict(row, supplier=None, identity: dict | None = None) -> dict:
     result = {
         "original_description": row.descrizione_originale, "normalized_description": row.descrizione_normalizzata,
-        "quantity": float(row.quantita or 0), "original_unit": row.unita_originale, "normalized_unit": row.unita_normalizzata,
-        "unit_price": float(row.prezzo_unitario or 0), "line_total": float(row.totale_riga or 0),
-        "normalized_price": float(row.prezzo_normalizzato) if row.prezzo_normalizzato is not None else None,
+        "quantity": finite_float(row.quantita) or 0, "original_unit": row.unita_originale, "normalized_unit": row.unita_normalizzata,
+        "unit_price": finite_float(row.prezzo_unitario) or 0, "line_total": finite_float(row.totale_riga) or 0,
+        "normalized_price": finite_float(row.prezzo_normalizzato),
         "analysis_status": (row.policy.analysis_status if getattr(row, "policy", None) else "product"),
         "supplier_id": supplier.id if supplier else None,
         "supplier_name": supplier.ragione_sociale if supplier else None,
@@ -111,7 +111,7 @@ def load_local_invoices(db: Session, supplier_name: str) -> list[dict]:
             "source_hash": inv.hash_file, "invoice_number": inv.numero,
             "invoice_date": inv.data.isoformat() if inv.data else None,
             "supplier_id": inv.supplier_id, "supplier_name": inv.supplier.ragione_sociale if inv.supplier else supplier_name,
-            "taxable": float(inv.imponibile or 0), "vat": float(inv.iva or 0), "total": float(inv.totale or 0),
+            "taxable": finite_float(inv.imponibile) or 0, "vat": finite_float(inv.iva) or 0, "total": finite_float(inv.totale) or 0,
             "source_filename": inv.file_originale, "rows": rows, "source": "local",
         })
     return out
@@ -137,7 +137,7 @@ def load_cached_invoices(db: Session, supplier_name: str) -> list[dict]:
             "invoice_date": record.invoice_date.isoformat() if record.invoice_date else None,
             "taxable": payload.get("taxable"),
             "vat": payload.get("vat"),
-            "total": float(record.total or 0),
+            "total": finite_float(record.total) or 0,
             "source_filename": payload.get("source_filename"),
             "supplier_name": record.supplier_name,
             "rows": payload.get("rows") or [],
@@ -212,14 +212,24 @@ def _order_identity(row: dict, invoice: dict, mode: str) -> dict | None:
         local_supplier_id is not None and identity_supplier_id is not None
         and str(local_supplier_id) != str(identity_supplier_id)
     )
-    if identity and identity.get("mode") in {"shadow", "on"}:
-        # Identità locale già calcolata: in shadow reliable resta falso e
-        # would_be_reliable è separato; in on serve stato applicato attivo.
+    local_authoritative = bool(
+        invoice.get("source") in (None, "local")
+        or row.get("identity_source") == "local_authoritative"
+        or (identity or {}).get("source") == "local_authoritative"
+    )
+    if identity and local_authoritative and identity.get("mode") in {"shadow", "on"}:
+        # Identità locale autorevole: dict cache/centrale senza contratto
+        # non è mai economico. In on serve stato applicato attivo coerente.
         reliable = bool(
             mode == "on" and identity.get("reliable") is True
             and identity.get("state") in {"confirmed", "auto_high"}
-            and identity.get("product_status", "active") == "active"
-            and identity.get("product_uuid")
+            and identity.get("match_status", identity.get("state")) == identity.get("state")
+            and identity.get("product_status") == "active"
+            and identity.get("identity_state", "confirmed") == "confirmed"
+            and bool(identity.get("product_uuid"))
+            and str(identity.get("product_uuid")) != "00000000-0000-0000-0000-000000000000"
+            and isinstance(identity.get("canonical_name"), str)
+            and bool(identity["canonical_name"].strip())
         )
         result = {
             **identity,
@@ -423,6 +433,7 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
         credit_note = total < 0 or any(_num(r.get("quantity")) < 0 for r in rows)
         product_rows = 0
         rows_amount = 0.0
+        invoice_movements: list[dict] = []
         for row in rows:
             # analysis_status è una policy di analisi, non identità: escluso
             # sempre, anche off/shadow (comportamento legacy).
@@ -445,7 +456,7 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
             identity = _order_identity(row, invoice, mode)
             key, proposed_key = _order_key(description, identity, invoice, mode)
             code = (identity or {}).get("supplier_code") or row.get("supplier_code") or row.get("codice_articolo_fornitore")
-            movements.append({
+            movement = {
                 "article": description,
                 "canonical_name": (identity or {}).get("canonical_name"),
                 "code": code,
@@ -468,7 +479,9 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
                 "line_total": line_total,
                 "normalized_price": item.get("normalized_price"),
                 "normalized_unit": item.get("normalized_unit"),
-            })
+            }
+            movements.append(movement)
+            invoice_movements.append(movement)
         taxable = invoice.get("taxable")
         vat = invoice.get("vat")
         difference = None
@@ -476,7 +489,26 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
         if taxable is not None and product_rows:
             difference = round(rows_amount - _num(taxable), 2)
             outcome = "Quadra" if abs(difference) <= _TOLERANCE else "Differenza"
+        register_identity = _group_identity(invoice_movements, mode) if invoice_movements else None
+        if mode == "off":
+            register_identity = {**identity_mode_semantics(mode), "applied": False, "state": "legacy", "states": {}}
+        elif register_identity is None:
+            register_identity = {
+                **identity_mode_semantics(mode), "applied": mode == "on",
+                "state": "unknown", "states": {}, "reliable": False,
+                "exclusion_reason": "identity_no_product_rows",
+            }
+        identity_states = dict(register_identity.get("states") or {})
+        review_rows = int(register_identity.get("needs_review_rows") or sum(
+            count for state_name, count in identity_states.items()
+            if state_name not in {"confirmed", "auto_high"}
+        ))
         register.append({
+            "identity": register_identity,
+            "identity_states": identity_states,
+            "identity_review_rows": review_rows,
+            "identity_to_review_rows": review_rows,
+            "identity_scope": "product_rows_with_description_in_movements",
             "invoice_date": _iso(invoice.get("invoice_date")),
             "invoice_number": invoice.get("invoice_number"),
             "type": "Nota di credito" if credit_note else "Fattura",

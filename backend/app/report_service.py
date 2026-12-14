@@ -14,7 +14,9 @@ from .product_identity import get_product_identity_mode, resolve_active_product
 from .product_identity_integration import (
     EXCLUDED_POINTS_LIMIT,
     cap_excluded_points,
+    canonical_uuid,
     config_for_product_or_row,
+    finite_float,
     identity_mode_semantics,
     is_reliable_match,
     load_row_identities,
@@ -38,7 +40,8 @@ REPORT_CACHE_LIMIT = 5000
 
 
 def _money(value) -> float:
-    return round(float(value or 0), 4)
+    number = finite_float(value)
+    return round(number, 4) if number is not None else 0.0
 
 
 def _comparable_quantity(row: InvoiceRow, unit: str) -> float:
@@ -112,15 +115,23 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
         if item.get("analysis_status") not in (None, "product"):
             continue
         description = str(item.get("original_description") or item.get("normalized_description") or "")
-        if not row_matches_product_query(description, product_query):
-            continue
-        if not is_product_search_match(description, product_query):
+        description_matches = bool(
+            row_matches_product_query(description, product_query)
+            and is_product_search_match(description, product_query)
+        )
+        contract = item.get("product_identity") if isinstance(item.get("product_identity"), dict) else {}
+        code = item.get("supplier_code") or item.get("codice_articolo_fornitore")
+        code_matches = bool(code and normalize_text(str(code)) == normalize_text(product_query))
+        if not description_matches and not contract and not code_matches:
             continue
         raw = item.get("normalized_price")
         price = _money(raw if raw not in (None, 0, "0") else item.get("unit_price"))
-        if price <= 0 or not item.get("invoice_date"):
+        if not item.get("invoice_date"):
             continue
         out.append({
+            "description_matches": description_matches,
+            "code_matches": code_matches,
+            "price_valid": price > 0,
             "row_id": item.get("id"),
             "hash": str(item.get("source_hash") or item.get("id")),
             "supplier": str(item.get("supplier_name") or "Fornitore"),
@@ -130,8 +141,12 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
             "quantity": _money(item.get("quantity")),
             "unit": str(item.get("normalized_unit") or item.get("original_unit") or "pz").lower(),
             "description": description,
-            "spend_eur": item.get("line_total") or item.get("totale_riga") or (
-                float(item.get("quantity") or 0) * float(item.get("unit_price") or 0)
+            "spend_eur": (
+                finite_float(item.get("line_total"))
+                if finite_float(item.get("line_total")) is not None
+                else finite_float(item.get("totale_riga"))
+                if finite_float(item.get("totale_riga")) is not None
+                else (finite_float(item.get("quantity")) or 0) * (finite_float(item.get("unit_price")) or 0)
             ),
             "supplier_code": item.get("supplier_code") or item.get("codice_articolo_fornitore"),
             "central_identity": item.get("product_identity") if isinstance(item.get("product_identity"), dict) else None,
@@ -139,33 +154,61 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
     return out, None, meta
 
 
-def _identity_candidate_matches(db: Session, candidates: list[dict], mode: str) -> list[dict]:
+def _identity_candidate_matches(db: Session, candidates: list[dict], mode: str, entries: list[dict] | None = None) -> list[dict]:
+    """Selettore per UUID+unità sul perimetro query e prezzo valido.
+
+    Mai media kg/pz né affidabilità dell'intero prodotto fuori query:
+    purchases/avg/spend derivano solo dalle entry incluse (on) o preview
+    incluse (shadow) di questa ricerca.
+    """
     payloads = product_identity_payloads(db, [c["product_id"] for c in candidates], mode=mode, include_aliases=True)
     matches = []
     for candidate in candidates:
         product = candidate["product"]
         identity = payloads.get(product.id) or {}
-        reliability = identity.get("reliability") or {}
-        matches.append({
-            "canonical_name": product.nome_canonico,
-            "canonical_names": [product.nome_canonico],
-            "brand": product.marca,
-            "flavor": product.gusto,
-            "content_label": f"{product.contenuto_quantita} {product.contenuto_unita}" if product.contenuto_quantita is not None and product.contenuto_unita else None,
-            "content_value": float(product.contenuto_quantita) if product.contenuto_quantita is not None else None,
-            "purchases": reliability.get("included_rows", 0),
-            "observations": reliability.get("included_rows", 0),
-            "total_spend_eur": reliability.get("included_absolute_spend_eur", 0.0),
-            "absolute_spend_eur": reliability.get("included_absolute_spend_eur", 0.0),
-            "avg_price": None,
-            "product_id": product.id,
-            "product_uuid": product.uuid,
-            "identity": identity,
-            "recognition": None,
-        })
+        if entries is None:
+            reliability = identity.get("reliability") or {}
+            units = [(None, [], reliability)]
+        else:
+            by_unit: dict[str, list[dict]] = defaultdict(list)
+            for entry in entries:
+                entry_identity = entry.get("identity") or {}
+                entry_uuid = entry_identity.get("product_uuid") or entry_identity.get("candidate_product_uuid")
+                if entry_uuid != product.uuid:
+                    continue
+                if not entry_identity.get("would_include_in_on"):
+                    continue
+                if entry.get("_price") is None or entry.get("_price", 0) <= 0:
+                    continue
+                by_unit[str(entry.get("_unit") or "pz").lower()].append(entry)
+            units = [(unit, rows, None) for unit, rows in sorted(by_unit.items())] or [(None, [], None)]
+        for unit, rows, reliability in units:
+            totals = selector_totals([
+                {"price": entry.get("_price"), "spend_eur": entry.get("spend_eur")} for entry in rows
+            ]) if entries is not None else {
+                "purchases": (reliability or {}).get("included_rows", 0),
+                "observations": (reliability or {}).get("included_rows", 0),
+                "avg_price": None,
+                "total_spend_eur": (reliability or {}).get("included_absolute_spend_eur", 0.0),
+                "absolute_spend_eur": (reliability or {}).get("included_absolute_spend_eur", 0.0),
+            }
+            matches.append({
+                "canonical_name": product.nome_canonico,
+                "canonical_names": [product.nome_canonico],
+                "brand": product.marca,
+                "flavor": product.gusto,
+                "content_label": f"{product.contenuto_quantita} {product.contenuto_unita}" if product.contenuto_quantita is not None and product.contenuto_unita else None,
+                "content_value": float(product.contenuto_quantita) if product.contenuto_quantita is not None else None,
+                **totals,
+                "unit": unit,
+                "price_unit": unit,
+                "units": [unit] if unit else [],
+                "product_id": product.id,
+                "product_uuid": product.uuid,
+                "identity": identity,
+                "recognition": None,
+            })
     return matches
-
-
 def historical_product_report(
     db: Session,
     query: str,
@@ -233,7 +276,7 @@ def historical_product_report(
     selected_product = identity_candidates[0]["product"] if mode == "on" and len(identity_candidates) == 1 else None
     preview_product = identity_candidates[0]["product"] if mode == "shadow" and len(identity_candidates) == 1 else None
     identity_clauses = []
-    if mode == "on" and candidate_product_ids:
+    if mode != "off" and candidate_product_ids:
         identity_clauses.extend([
             InvoiceRow.product_id.in_(candidate_product_ids),
             InvoiceRowMatch.product_id.in_(candidate_product_ids),
@@ -341,6 +384,9 @@ def historical_product_report(
     records = [_record_tuple(values) for values in records]
 
     product_configs = stable_product_configs(db, include_stable=(mode == "on"))
+    # Preview shadow prevede on: config stabile per prezzo/unità preview,
+    # senza toccare config/numeri legacy shadow.
+    preview_configs = stable_product_configs(db, include_stable=True) if mode == "shadow" else product_configs
 
     row_identities = load_row_identities(db, [row.id for row, *_rest in records]) if mode != "off" else {}
     identity_entries: list[dict] = []
@@ -423,23 +469,80 @@ def historical_product_report(
         if matches_search is None:
             matches_search = _row_matches_search(row, search_product, product_query)
             search_match_cache[search_key] = matches_search
-        if not matches_search and not (mode == "on" and identity_relevant):
+        # Rilevanza da clausola identità (codice/alias/match candidato):
+        # anche se la descrizione non matcha la query, la riga va dichiarata
+        # (altro prodotto/ignota/rifiutata/conflitto), mai omessa né esatta.
+        clause_kind = None
+        for cand in identity_candidates:
+            alias = cand.get("alias")
+            if alias is not None and alias.supplier_code_normalized and alias.supplier_id:
+                if supplier.id == alias.supplier_id and row.codice_articolo_normalizzato == alias.supplier_code_normalized:
+                    clause_kind = "supplier_code"
+                    break
+            if alias is not None and alias.normalized and row.descrizione_normalizzata == alias.normalized:
+                if alias.scope != "supplier" or not alias.supplier_id or supplier.id == alias.supplier_id:
+                    clause_kind = clause_kind or "alias"
+            if (match is not None and match.product_id == cand["product_id"]) or row.product_id == cand["product_id"]:
+                clause_kind = clause_kind or "canonical_name"
+        clause_relevant = clause_kind is not None
+        if not matches_search and not (mode != "off" and (identity_relevant or clause_relevant)):
             continue
+        preview_only = bool(mode == "shadow" and not matches_search)
         if mode != "off":
             entry_identity = dict(identity or {})
-            if target_product is not None and identity_product is not None and identity_product.id != target_product.id:
+            other_product = bool(
+                identity_product is not None
+                and candidate_product_ids
+                and identity_product.id not in candidate_product_ids
+                and (clause_relevant or target_product is not None)
+            )
+            if other_product:
                 entry_identity["would_include_in_on"] = False
+                entry_identity["reliable"] = False if mode == "on" else entry_identity.get("reliable")
                 entry_identity["exclusion_reason"] = "identity_other_product"
-            elif mode == "shadow" and len(identity_candidates) > 1:
+                entry_identity["label"] = "identity_other_product"
+            elif mode == "shadow" and len(identity_candidates) > 1 and entry_identity.get("would_include_in_on"):
                 entry_identity["would_include_in_on"] = False
                 entry_identity["exclusion_reason"] = "identity_multiple_candidates"
-            entry = {"spend_eur": row.totale_riga, "identity": entry_identity, "row_id": row.id}
+                entry_identity["label"] = "identity_multiple_candidates"
+            if clause_kind:
+                state = str(entry_identity.get("state") or "unknown")
+                if other_product:
+                    entry_identity["search_reason"] = f"{clause_kind}_other_product"
+                elif state in {"rejected", "conflict", "suggested"}:
+                    entry_identity["search_reason"] = f"{clause_kind}_{state}"
+                elif state in {"confirmed", "auto_high"}:
+                    entry_identity["search_reason"] = (
+                        f"{clause_kind}_exact" if state == "confirmed" else f"{clause_kind}_auto_high"
+                    )
+                else:
+                    entry_identity["search_reason"] = f"{clause_kind}_unverified"
+            # Prezzo/unità preview (shadow prevede on) o economici (on).
+            preview_product_for_config = identity_product if mode == "shadow" else effective_product
+            preview_unit = (row.unita_normalizzata or row.unita_originale or (preview_product_for_config.unita_base if preview_product_for_config else None) or "pz").lower()
+            preview_raw = row.prezzo_normalizzato if row.prezzo_normalizzato not in (None, Decimal("0")) else row.prezzo_unitario
+            preview_price = _money(preview_raw)
+            preview_config = _config_for_row(
+                preview_configs, row, preview_product_for_config, db,
+                allow_stable=(mode != "off"),
+            )
+            preview_pieces = finite_float(preview_config.get("pieces_per_pack")) if isinstance(preview_config, dict) else None
+            if preview_pieces and preview_pieces > 0 and finite_float(row.prezzo_unitario):
+                preview_price = _money(Decimal(str(row.prezzo_unitario)) / Decimal(str(preview_pieces)))
+                preview_unit = str(preview_config.get("normalization_unit") or "pz").lower()
+            entry = {
+                "spend_eur": row.totale_riga, "identity": entry_identity, "row_id": row.id,
+                "_price": preview_price if preview_price > 0 else None,
+                "_unit": preview_unit,
+                "_preview_only": preview_only,
+                "_would_original": bool(entry_identity.get("would_include_in_on")),
+            }
             identity_entries.append(entry)
             candidate = {
                 "row_id": row.id, "invoice_id": invoice.id, "invoice": invoice.numero,
                 "date": invoice.data.isoformat(), "supplier": supplier.ragione_sociale,
                 "description": row.descrizione_originale, "source": "local",
-                "spend_eur": float(row.totale_riga or 0), "identity": entry_identity,
+                "spend_eur": finite_float(row.totale_riga) or 0, "identity": entry_identity,
             }
             entry["candidate"] = candidate if len(excluded_identity_points) < EXCLUDED_POINTS_LIMIT else {
                 "row_id": row.id, "source": "local", "identity": entry_identity,
@@ -450,10 +553,13 @@ def historical_product_report(
                 is_reliable_match(match)
                 and identity_product is not None
                 and identity_product.status == "active"
-                and bool(identity_product.uuid)
+                and canonical_uuid(identity_product.uuid)
                 and (selected_product is None or identity_relevant)
+                and (not candidate_product_ids or identity_product.id in candidate_product_ids)
             ):
                 add_excluded_point(candidate)
+                continue
+            if preview_only:
                 continue
             if mode == "on" and identity_product is not None and identity_product.uuid:
                 reliable_products[identity_product.uuid] = identity_product
@@ -467,7 +573,7 @@ def historical_product_report(
         else:
             product_config = _config_for_row(product_configs, row, product, db, allow_stable=(mode == "on"))
             config_cache[config_key] = product_config
-        pieces = float(product_config.get("pieces_per_pack") or 0) if isinstance(product_config, dict) else 0
+        pieces = finite_float(product_config.get("pieces_per_pack")) or 0 if isinstance(product_config, dict) else 0
         if pieces > 0 and row.prezzo_unitario:
             price = _money(Decimal(str(row.prezzo_unitario)) / Decimal(str(pieces)))
             unit = str(product_config.get("normalization_unit") or "pz")
@@ -512,7 +618,7 @@ def historical_product_report(
             "manufacturer": manufacturer or None,
             "source": "local",
             "supplier_code": row.codice_articolo_fornitore,
-            "spend_eur": float(row.totale_riga or 0),
+            "spend_eur": finite_float(row.totale_riga) or 0,
             "identity": entry_identity if mode != "off" else identity,
         })
 
@@ -520,48 +626,93 @@ def historical_product_report(
     # vedeva solo le fatture importate in locale e mostrava un solo fornitore.
     cache_points = 0
     cache_rows, cache_error, cache_meta = _cache_observations(db, product_query)
+    candidate_uuids = {c["product"].uuid for c in identity_candidates if c["product"].uuid}
     for item in cache_rows:
         skey = normalize_text(item["supplier"])
         if item["hash"] in local_hashes or (skey, normalize_text(item["invoice"]), item["date"]) in local_invoice_keys:
             continue  # stessa fattura già presente in locale
         central_identity = item.get("central_identity") or {}
+        contract_uuid = canonical_uuid(central_identity.get("product_uuid")) or canonical_uuid(
+            central_identity.get("candidate_product_uuid")
+        )
+        contract_name = central_identity.get("canonical_name") or central_identity.get("candidate_canonical_name")
+        contract_relevant = bool(
+            item.get("description_matches") or item.get("code_matches")
+            or (contract_uuid and contract_uuid in candidate_uuids)
+            or (contract_name and normalize_text(str(contract_name)) == q)
+        )
+        if mode == "off":
+            if not item.get("description_matches") or not item.get("price_valid"):
+                continue
+        elif not contract_relevant:
+            continue
         cache_identity = None
+        preview_only = bool(mode == "shadow" and not item.get("description_matches"))
         if mode != "off":
             expected_uuid = (selected_product or preview_product).uuid if (selected_product or preview_product) else None
             validated = validate_central_identity_contract(
                 central_identity, expected_product_uuid=expected_uuid
             )
             verified = bool(validated["reliable"])
+            other_product = bool(
+                expected_uuid and contract_uuid and contract_uuid != expected_uuid
+                and central_identity.get("match_status") in {"confirmed", "auto_high", "suggested"}
+            )
             cache_identity = {
                 **identity_mode_semantics(mode),
                 **validated,
                 "reliable": verified if mode == "on" else False,
-                # Preview shadow: would_be conservato, reliable economico False.
                 "would_be_reliable": bool(verified or validated.get("would_be_reliable")),
                 "would_include_in_on": verified,
-                "exclusion_reason": None if verified else "central_identity_unverified",
+                "exclusion_reason": None if verified else (
+                    "identity_other_product" if other_product else validated.get("exclusion_reason") or "central_identity_unverified"
+                ),
                 "source": "cache",
             }
-            if mode == "shadow" and len(identity_candidates) > 1:
+            if other_product:
+                cache_identity["label"] = "identity_other_product"
+                cache_identity["search_reason"] = "supplier_code_other_product" if item.get("code_matches") else "alias_other_product"
+            elif item.get("code_matches"):
+                state = str(cache_identity.get("state") or "unknown")
+                cache_identity["search_reason"] = (
+                    "supplier_code_exact" if state == "confirmed" and verified
+                    else f"supplier_code_{state}" if state in {"rejected", "conflict", "suggested", "auto_high"}
+                    else "supplier_code_unverified"
+                )
+            if mode == "shadow" and len(identity_candidates) > 1 and cache_identity.get("would_include_in_on"):
                 cache_identity["would_include_in_on"] = False
                 cache_identity["exclusion_reason"] = "identity_multiple_candidates"
-            entry = {"spend_eur": item.get("spend_eur") or 0, "identity": cache_identity, "row_id": item.get("row_id")}
+                cache_identity["label"] = "identity_multiple_candidates"
+            if not item.get("price_valid") and cache_identity.get("would_include_in_on"):
+                cache_identity["would_include_in_on"] = False
+                cache_identity["exclusion_reason"] = "invalid_price"
+            entry = {
+                "spend_eur": item.get("spend_eur") or 0, "identity": cache_identity,
+                "row_id": item.get("row_id"),
+                "_price": item["price"] if item.get("price_valid") else None,
+                "_unit": item["unit"], "_preview_only": preview_only,
+                "_would_original": bool(verified),
+            }
             identity_entries.append(entry)
             cache_candidate = {
                 "row_id": item.get("row_id"), "invoice_id": item["hash"], "invoice": item["invoice"],
                 "date": item["date"], "supplier": item["supplier"], "description": item["description"],
-                "spend_eur": float(item.get("spend_eur") or 0), "identity": cache_identity, "source": "cache",
+                "spend_eur": finite_float(item.get("spend_eur")) or 0, "identity": cache_identity, "source": "cache",
             }
             entry["candidate"] = cache_candidate if len(excluded_identity_points) < EXCLUDED_POINTS_LIMIT else {
                 "row_id": item.get("row_id"), "source": "cache", "identity": cache_identity,
             }
             if mode == "shadow" and not cache_identity.get("would_include_in_on"):
                 add_excluded_point(cache_candidate)
-            if mode == "on" and not verified:
+            if preview_only:
+                continue
+            if mode == "on" and (not verified or not item.get("price_valid")):
                 add_excluded_point(cache_candidate)
                 continue
             if mode == "on" and verified and cache_identity.get("product_uuid"):
                 reliable_products.setdefault(cache_identity["product_uuid"], selected_product)  # type: ignore[arg-type]
+        if mode == "shadow" and not item.get("price_valid"):
+            continue  # legacy shadow: prezzo invalido fuori dai numeri, dichiarato in preview
         supplier_names.setdefault(skey, item["supplier"])
         supplier_ids.setdefault(skey, item["supplier"])
         cache_points += 1
@@ -577,9 +728,45 @@ def historical_product_report(
             "manufacturer": None,
             "source": "cache",
             "supplier_code": item.get("supplier_code"),
-            "spend_eur": float(item.get("spend_eur") or 0),
+            "spend_eur": finite_float(item.get("spend_eur")) or 0,
             "identity": cache_identity,
         })
+
+    if mode == "shadow":
+        # Preview prevede on: unità dominante sul pool affidabile preview
+        # (incluse righe solo-alias), numeri legacy shadow invariati.
+        preview_pool = [
+            entry for entry in identity_entries
+            if entry.get("_would_original")
+            and (entry.get("identity") or {}).get("would_include_in_on")
+            and entry.get("_price")
+        ]
+        preview_uuids = {
+            (entry.get("identity") or {}).get("product_uuid")
+            or (entry.get("identity") or {}).get("candidate_product_uuid")
+            for entry in preview_pool
+        }
+        preview_uuids.discard(None)
+        preview_units: dict[str, int] = defaultdict(int)
+        for entry in preview_pool:
+            preview_units[str(entry.get("_unit") or "pz").lower()] += 1
+        preview_dominant = max(preview_units, key=preview_units.get) if preview_units else None
+        for entry in identity_entries:
+            identity = entry.get("identity") or {}
+            if not identity.get("would_include_in_on"):
+                continue
+            if len(preview_uuids) > 1:
+                identity["would_include_in_on"] = False
+                identity["exclusion_reason"] = "identity_multiple_candidates"
+                identity["label"] = "identity_multiple_candidates"
+            elif not entry.get("_price"):
+                identity["would_include_in_on"] = False
+                identity["exclusion_reason"] = "invalid_price"
+            elif preview_dominant and str(entry.get("_unit") or "pz").lower() != preview_dominant:
+                identity["would_include_in_on"] = False
+                identity["exclusion_reason"] = "unit_incompatible"
+            if not identity.get("would_include_in_on") and entry.get("candidate"):
+                add_excluded_point(entry["candidate"])
 
     # In on un report generico con più UUID affidabili si ferma al selettore:
     # varianti/gusti/omonimi non vengono mai fusi in un'unica media.
@@ -591,6 +778,7 @@ def historical_product_report(
         and point["identity"].get("product_uuid")
     }
     if mode == "on" and len(reliable_uuids) > 1:
+        matches = _identity_candidate_matches(db, identity_candidates, mode, entries=identity_entries)
         for entry in identity_entries:
             identity = entry.get("identity") or {}
             if identity.get("would_include_in_on"):
@@ -599,7 +787,6 @@ def historical_product_report(
         for entry in identity_entries:
             if entry.get("candidate"):
                 add_excluded_point(entry["candidate"])
-        matches = _identity_candidate_matches(db, identity_candidates, mode)
         for match_item in matches:
             match_item["exclusion_reason"] = "identity_multiple_candidates"
             match_item["label"] = "identity_multiple_candidates"
@@ -612,20 +799,26 @@ def historical_product_report(
                     if (point.get("identity") or {}).get("product_uuid") == uuid_value
                 ]
                 identity = points[0].get("identity") if points else {}
-                matches.append({
+                by_unit: dict[str, list[dict]] = defaultdict(list)
+                for point in points:
+                    by_unit[str(point.get("unit") or "pz").lower()].append(point)
+                for unit_value, unit_points in sorted(by_unit.items()) or [("pz", [])]:
+                    matches.append({
                     "canonical_name": (product.nome_canonico if product else identity.get("canonical_name")) or query,
                     "canonical_names": [(product.nome_canonico if product else identity.get("canonical_name")) or query],
                     "brand": product.marca if product else None,
                     "flavor": product.gusto if product else None,
-                    **selector_totals(points),
-                    "units": sorted({point.get("unit") for point in points if point.get("unit")}),
+                    **selector_totals(unit_points),
+                    "unit": unit_value,
+                    "price_unit": unit_value,
+                    "units": [unit_value],
                     "exclusion_reason": "identity_multiple_candidates",
                     "label": "identity_multiple_candidates",
                     "product_id": product.id if product else identity.get("product_id"),
                     "product_uuid": uuid_value,
                     "identity": {**identity, "exclusion_reason": "identity_multiple_candidates", "label": "identity_multiple_candidates"},
                     "recognition": None,
-                })
+                    })
         return {
             "query": query, "summary": None, "suppliers": [], "dates": [], "units": [],
             "identity": {
@@ -672,8 +865,8 @@ def historical_product_report(
             "latest_price": latest["price"],
             "latest_date": latest["date"],
             "observations": len(points),
-            "total_spend_eur": round(sum(float(p.get("spend_eur") or 0) for p in points), 2),
-            "absolute_spend_eur": round(sum(abs(float(p.get("spend_eur") or 0)) for p in points), 2),
+            "total_spend_eur": round(sum(finite_float(p.get("spend_eur")) or 0 for p in points), 2),
+            "absolute_spend_eur": round(sum(abs(finite_float(p.get("spend_eur")) or 0) for p in points), 2),
             "points": points,
         }
         supplier_blocks.append(block)
@@ -695,7 +888,7 @@ def historical_product_report(
             "dates": [],
             "units": [],
             "identity": identity,
-            "identity_matches": _identity_candidate_matches(db, identity_candidates, mode) if mode != "off" else [],
+            "identity_matches": _identity_candidate_matches(db, identity_candidates, mode, entries=identity_entries) if mode != "off" else [],
             "excluded_identity_points": excluded_identity_points,
             **excluded_meta(),
             "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
@@ -741,7 +934,7 @@ def historical_product_report(
     supplier_blocks.sort(key=lambda b: (b["unit"] != dominant_unit, b["average_price"], b["supplier"].lower()))
     for block in supplier_blocks:
         block["comparable"] = block["unit"] == dominant_unit
-    if mode != "off":
+    if mode == "on":
         comparable_keys = {(p.get("source") or "local", p.get("row_id")) for p in comparable_points}
         point_keys = {(p.get("source") or "local", p.get("row_id")) for _block, p in all_points}
         for entry in identity_entries:
@@ -765,6 +958,21 @@ def historical_product_report(
             "comparison_unit": dominant_unit,
             "source": "local" if cache_points == 0 else "local+cache",
         }
+    elif mode == "shadow":
+        preview_payload = product_identity_payloads(db, [preview_product.id], mode=mode, include_aliases=True).get(preview_product.id) if preview_product else {}
+        identity = {
+            **reliability_summary(identity_entries, mode=mode),
+            "product_id": preview_product.id if preview_product else None,
+            "product_uuid": preview_product.uuid if preview_product else None,
+            "canonical_name": preview_product.nome_canonico if preview_product else None,
+            "identity_state": preview_product.identity_state if preview_product else None,
+            "aliases": preview_payload.get("aliases", []),
+            "supplier_codes": preview_payload.get("supplier_codes", []),
+            "open_review_cases": preview_payload.get("open_review_cases", 0),
+            "comparison_unit": dominant_unit,
+            "preview_comparison_unit": preview_dominant if "preview_dominant" in locals() else None,
+            "source": "local" if cache_points == 0 else "local+cache",
+        }
     else:
         identity = {**identity_mode_semantics(mode), "applied": False}
     return {
@@ -774,7 +982,7 @@ def historical_product_report(
         "dates": dates,
         "units": sorted(unit_counts),
         "identity": identity,
-        "identity_matches": _identity_candidate_matches(db, identity_candidates, mode) if mode != "off" else [],
+        "identity_matches": _identity_candidate_matches(db, identity_candidates, mode, entries=identity_entries) if mode != "off" else [],
         "excluded_identity_points": excluded_identity_points,
         **excluded_meta(),
         "comparison_note": (
@@ -802,7 +1010,8 @@ def local_variant_matches(report: dict) -> list[dict]:
                 continue
             info = variant_info(description)
             identity = point.get("identity") if isinstance(point.get("identity"), dict) else {}
-            key = ("product", identity.get("product_uuid")) if identity.get("mode") == "on" and identity.get("reliable") and identity.get("product_uuid") else (info["flavor"], info["content_label"])
+            unit_key = str(point.get("unit") or block.get("unit") or "pz").lower()
+            key = ("product", identity.get("product_uuid"), unit_key) if identity.get("mode") == "on" and identity.get("reliable") and identity.get("product_uuid") else (info["flavor"], info["content_label"], unit_key)
             groups[key].append({**point, "_info": info})
     if len(groups) < 2:
         return []
@@ -824,6 +1033,9 @@ def local_variant_matches(report: dict) -> list[dict]:
             "product_uuid": identity.get("product_uuid"),
             "identity": identity or None,
             **info,
+            "unit": str(points[0].get("unit") or "pz").lower(),
+            "price_unit": str(points[0].get("unit") or "pz").lower(),
+            "units": [str(points[0].get("unit") or "pz").lower()],
         })
     return matches
 
@@ -831,7 +1043,7 @@ def local_variant_matches(report: dict) -> list[dict]:
 # --- Costruzione del report da righe già raccolte (usata dai percorsi «centrale») -----------------------
 
 def _point(entry: dict, previous: float | None) -> dict:
-    price = float(entry["price"])
+    price = finite_float(entry["price"]) or 0
     delta = None if previous is None else round(price - previous, 4)
     return {
         "row_id": entry.get("row_id"),
@@ -859,10 +1071,8 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
     dall'archivio centrale (famiglie A4/acqua, righe fattura, dettaglio prodotto). Restituisce None se non ci sono righe valide.
     """
     def valid_price(entry: dict) -> bool:
-        try:
-            return entry.get("price") is not None and float(entry["price"]) > 0
-        except (TypeError, ValueError):
-            return False
+        price = finite_float(entry.get("price"))
+        return price is not None and price > 0
 
     ordered = sorted((e for e in entries if valid_price(e)), key=lambda e: (str(e.get("date") or ""), str(e.get("supplier") or "")))
     grouped: dict[tuple[str, str], list[dict]] = {}
@@ -882,8 +1092,8 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
             "best_price": best["price"], "best_date": best["date"],
             "latest_price": prices[-1], "latest_date": points[-1]["date"],
             "observations": len(points),
-            "total_spend_eur": round(sum(float(p.get("spend_eur") or 0) for p in points), 2),
-            "absolute_spend_eur": round(sum(abs(float(p.get("spend_eur") or 0)) for p in points), 2),
+            "total_spend_eur": round(sum(finite_float(p.get("spend_eur")) or 0 for p in points), 2),
+            "absolute_spend_eur": round(sum(abs(finite_float(p.get("spend_eur")) or 0) for p in points), 2),
             "points": points,
         })
     unit_counts: dict[str, int] = defaultdict(int)

@@ -16,6 +16,7 @@ export type IdentityAlias = {
   status?: string | null;
   state?: string | null;
   validity_status?: string | null;
+  validity_state?: string | null;
   validity?: string | null;
   valid_from?: string | null;
   valid_to?: string | null;
@@ -39,6 +40,7 @@ export type IdentitySupplierCode = {
   status?: string | null;
   state?: string | null;
   validity_status?: string | null;
+  validity_state?: string | null;
   validity?: string | null;
   valid_from?: string | null;
   valid_to?: string | null;
@@ -110,6 +112,13 @@ export type ProductIdentity = {
   fallback?: string | boolean | null;
   fallback_unverified?: boolean;
   unverified_fallback?: boolean;
+  canonical_name_ambiguous?: boolean;
+  search_reason?: string | null;
+  supplier_code?: string | null;
+  would_include_rows?: number;
+  would_exclude_rows?: number;
+  coverage_basis?: string;
+  decisions?: { total?: number; human?: number; automatic?: number; undo?: number };
 };
 
 const STATE_LABELS: Record<string, string> = {
@@ -206,6 +215,9 @@ const REASON_LABELS: Record<string, string> = {
   unit_incompatible: "unità incompatibile",
   central_identity_unverified: "fallback centrale per nome non verificato",
   invalid_price: "prezzo non valido",
+  identity_ambiguous_name: "nome canonico ambiguo (omonimi)",
+  expected_product_uuid_required: "UUID prodotto richiesto per omonimi",
+  expected_product_uuid_conflict: "UUID prodotto in conflitto",
 };
 
 export function identityStateLabel(state?: string | null): string {
@@ -672,6 +684,10 @@ export function stableConfigFor(
 ): any {
   const effectiveMode = mode || item.identity?.mode;
   const name = item.nome_canonico || item.canonical_name;
+  if ((item as any).canonical_name_ambiguous || item.identity?.canonical_name_ambiguous) {
+    const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
+    return uuid ? configs[`product:${uuid}`] : undefined;
+  }
   if (effectiveMode !== "on") return name ? configs[name] : undefined;
   const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
   if (uuid && configs[`product:${uuid}`]) return configs[`product:${uuid}`];
@@ -687,6 +703,11 @@ export function stableTrackingFor(
 ): boolean {
   const effectiveMode = mode || item.identity?.mode;
   const name = item.nome_canonico || item.canonical_name;
+  if ((item as any).canonical_name_ambiguous || item.identity?.canonical_name_ambiguous) {
+    const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
+    const stable = uuid ? tracking[`product:${uuid}`] : undefined;
+    return typeof stable === "boolean" ? stable : Boolean(stable?.enabled);
+  }
   const legacy = name ? tracking[name] : undefined;
   if (effectiveMode !== "on") {
     return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
@@ -781,10 +802,80 @@ export function canonicalNameAmbiguous(items: any[] | undefined, name: string): 
   for (const item of items) {
     const itemName = item?.nome_canonico || item?.canonical_name;
     if (itemName !== name) continue;
+    if (item?.canonical_name_ambiguous || item?.identity?.canonical_name_ambiguous) return true;
     matches += 1;
-    identities.add(String(item?.product_uuid || item?.uuid || item?.identity?.product_uuid || item?.product_id || item?.id || matches));
+    identities.add(String(item?.catalog_key || item?.stable_key || item?.product_uuid || item?.uuid || item?.identity?.product_uuid || item?.product_id || item?.id || matches));
   }
   return matches > 1 && identities.size > 1;
+}
+
+export function catalogRowKey(item: any): string {
+  return String(
+    item?.catalog_key ||
+      item?.stable_key ||
+      (item?.product_uuid || item?.uuid ? `uuid:${item.product_uuid || item.uuid}` : "") ||
+      item?.product_id ||
+      item?.id ||
+      `${item?.nome_canonico || item?.canonical_name || ""}|${productUnitOf(item)}`,
+  );
+}
+
+const SEARCH_REASON_LABELS: Record<string, string> = {
+  alias_exact: "alias confermato",
+  alias_auto_high: "alias automatico affidabile",
+  alias_suggested: "alias suggerito",
+  alias_rejected: "alias rifiutato",
+  alias_conflict: "alias in conflitto",
+  alias_unverified: "alias non verificato",
+  alias_other_product: "alias di altro prodotto",
+  supplier_code_exact: "codice fornitore confermato",
+  supplier_code_auto_high: "codice fornitore automatico affidabile",
+  supplier_code_suggested: "codice fornitore suggerito",
+  supplier_code_rejected: "codice fornitore rifiutato",
+  supplier_code_conflict: "codice fornitore in conflitto",
+  supplier_code_unverified: "codice fornitore non verificato",
+  supplier_code_other_product: "codice di altro prodotto",
+  canonical_name_exact: "nome canonico confermato",
+  canonical_name_other_product: "nome canonico di altro prodotto",
+  description_match: "descrizione corrispondente",
+};
+
+export function searchReasonLabel(reason?: string | null): string {
+  if (!reason) return "";
+  return SEARCH_REASON_LABELS[reason] || reason;
+}
+
+export function identityBadgeText(row: any, mode?: string | null): string {
+  const effectiveMode = mode || row?.identity?.mode;
+  if (effectiveMode !== "shadow" && effectiveMode !== "on") return "";
+  const identity = row?.identity || (row?.product_identity ? { mode: effectiveMode, state: "unknown", exclusion_reason: "central_identity_unverified" } : null);
+  if (!identity) return "Senza identità verificata · da verificare";
+  const parts = [identityStateLabelFor({ ...identity, mode: identity.mode || effectiveMode })];
+  const reliability = identityReliabilityLabel({ ...identity, mode: identity.mode || effectiveMode });
+  if (reliability) parts.push(reliability);
+  const code = row?.supplier_code || identity.supplier_code;
+  if (code) parts.push(`codice ${code}`);
+  const canonical = row?.canonical_name || identity.canonical_name || identity.candidate_canonical_name;
+  if (canonical) parts.push(`canonico: ${canonical}`);
+  const reason = searchReasonLabel(row?.search_reason || identity.search_reason);
+  if (reason) parts.push(reason);
+  return parts.filter(Boolean).join(" · ");
+}
+
+export function configSaveBlockedReason(detail: any, items?: any[]): string {
+  const identity = detail?.identity;
+  if (identity?.state === "archived" || identity?.archived || detail?.product?.status === "archived") {
+    return "Prodotto archiviato: configurazione/monitoraggio non modificabili da questa riga.";
+  }
+  const ambiguous =
+    detail?.canonical_name_ambiguous ||
+    identity?.canonical_name_ambiguous ||
+    (detail?.sourceName ? canonicalNameAmbiguous(items, detail.sourceName) : false);
+  const hasReference = Boolean(detail?.productUuid || detail?.productId || identity?.product_uuid);
+  if (ambiguous && !hasReference) {
+    return "Nome canonico ambiguo (omonimi attivo/archiviato): serve un riferimento univoco, salvataggio bloccato.";
+  }
+  return "";
 }
 
 function validityRangeText(value: IdentityAlias | IdentitySupplierCode): string {
@@ -797,10 +888,16 @@ function validityRangeText(value: IdentityAlias | IdentitySupplierCode): string 
 }
 
 export function aliasValidityLabel(alias: IdentityAlias | IdentitySupplierCode): string {
-  const validity = alias.validity_status || alias.validity;
+  const validity = alias.validity_state || alias.validity_status || alias.validity;
   const range = validityRangeText(alias);
   let state = "";
-  if (alias.expired || validity === "expired" || alias.status === "expired" || alias.state === "expired") {
+  if (validity === "future_and_expired") {
+    state = "finestra di validità incoerente (futuro e scaduto) · da verificare";
+  } else if (validity === "rejected") {
+    state = "rifiutato · da verificare";
+  } else if (validity === "invalid_status") {
+    state = "stato alias non valido · da verificare";
+  } else if (alias.expired || validity === "expired" || alias.status === "expired" || alias.state === "expired") {
     state = "scaduto · da verificare";
   } else if (
     alias.future ||
@@ -866,6 +963,7 @@ export function aliasDetailText(alias: IdentityAlias): string {
         status: alias.status,
         state: alias.state,
         validity_status: alias.validity_status,
+        validity_state: alias.validity_state,
         validity: alias.validity,
         valid_from: alias.valid_from,
         valid_to: alias.valid_to,

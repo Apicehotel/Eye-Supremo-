@@ -30,10 +30,13 @@ def _d(value) -> str | None:
 
 
 def _f(value) -> float | None:
+    if value in (None, "") or isinstance(value, bool):
+        return None
     try:
-        return None if value in (None, "") else float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if number == number and number not in (float("inf"), float("-inf")) else None
 
 
 def _s(value) -> str:
@@ -309,7 +312,37 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         lines = lines_by_invoice.get(inv["invoice_number"], [])
         amount = round(sum(l["line_total"] or 0 for l in lines), 2)
         diff = round(amount + inv["vat"] - inv["total"], 2)
+        line_items = [
+            {**line, "identity": _identity_lookup(identity_by_key, line),
+             "proposed_key": (_identity_lookup(identity_by_key, line) or {}).get("proposed_key")}
+            for line in lines
+        ]
+        register_identity = _aggregate_identity(line_items, identity_mode) if line_items else None
+        if identity_mode == "off":
+            register_identity = {"mode": "off", "applied": False, "state": "legacy", "states": {}}
+        elif register_identity is None:
+            register_identity = {
+                "mode": identity_mode, "applied": identity_mode == "on",
+                "state": "unknown", "states": {}, "reliable": False,
+                "exclusion_reason": "identity_no_price_rows",
+            }
+        else:
+            register_identity = {**register_identity, "mode": identity_mode, "applied": identity_mode == "on"}
+            if not register_identity.get("states"):
+                state = str(register_identity.get("state") or "unknown")
+                register_identity["states"] = {state: len(line_items)}
+        identity_states = dict(register_identity.get("states") or {})
+        review_rows = sum(
+            count for state_name, count in identity_states.items()
+            if state_name not in {"confirmed", "auto_high"}
+        ) if identity_mode != "off" else 0
         invoice_rows.append({**inv, "product_rows": len(lines), "rows_amount": amount, "difference": diff,
+                             "identity": register_identity,
+                             "identity_states": identity_states,
+                             "identity_review_rows": review_rows,
+                             "identity_to_review_rows": review_rows,
+                             "identity_scope": "price_lines_by_invoice_number",
+                             **_identity_fields(register_identity),
                              "outcome": "OK" if abs(diff) <= _TOLERANCE else "VERIFICARE"})
     invoice_rows.sort(key=lambda r: (r["invoice_date"] or "", r["invoice_number"]))
 
@@ -342,6 +375,11 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         "origin_row": r["origin_row"], "code": r["code"], "article": r["article"], "quantity": r["quantity"], "unit": r["unit"],
         "date_used": r["date"], "document_type": r["document_type"],
         "reason": " / ".join(x for x in ("Senza data ordine" if r["uses_invoice_date"] else "", "Nota di credito" if r["credit"] else "") if x),
+        "identity": r.get("identity"),
+        "canonical_name": r.get("canonical_name"),
+        "candidate_canonical_name": r.get("candidate_canonical_name"),
+        "product_uuid": r.get("product_uuid"),
+        "candidate_product_uuid": r.get("candidate_product_uuid"),
     } for r in rows if r["uses_invoice_date"] or r["credit"]]
     verify_rows.sort(key=lambda r: (r["date_used"] or "", r["origin_row"]))
 
@@ -404,7 +442,7 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         "source": "sheet", "movements": rows, "summary": summary,
         "deliveries": {"year": chosen, "years": years, "rows": delivery_rows},
         "prices": price_rows, "invoices": invoice_rows, "xml_checks": missing_rows, "checks": checks,
-        "identity": {"mode": identity_mode, "applied": False, "states": identity_states},
+        "identity": {"mode": identity_mode, "applied": identity_mode == "on", "states": identity_states},
     }
 
 
@@ -441,7 +479,7 @@ def article_page(data: dict, code: str, identity_by_key: dict | None = None, ide
         if item["quantity"] < 0:
             bucket["credited_quantity"] = round(bucket["credited_quantity"] + item["quantity"], 4)
         bucket["rows"] += 1
-    mixed_units = identity_mode == "on" and unit is None and len(quantities_by_unit) > 1
+    mixed_units = unit is None and len(quantities_by_unit) > 1
     return {
         "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
         "key": items[0].get("key"), "original_key": items[0].get("original_key"),
@@ -454,8 +492,9 @@ def article_page(data: dict, code: str, identity_by_key: dict | None = None, ide
         "movements": items,
         "mixed_units": mixed_units,
         "quantities_by_unit": quantities_by_unit,
-        "net_quantity": None if mixed_units else round(sum(i["quantity"] for i in items), 4),
-        "credited_quantity": None if mixed_units else round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
+        "net_quantity": None if (mixed_units and identity_mode == "on") else round(sum(i["quantity"] for i in items), 4),
+        "legacy_net_quantity": round(sum(i["quantity"] for i in items), 4) if mixed_units else None,
+        "credited_quantity": None if (mixed_units and identity_mode == "on") else round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
         "without_order_date": sum(1 for i in items if i["uses_invoice_date"]),
     }
 
@@ -489,13 +528,48 @@ def build_workbook(views: dict, supplier: str) -> bytes:
             ws.column_dimensions[get_column_letter(i)].width = max(12, min(48, len(str(h)) + 4))
         return ws
 
+    identity_mode = str((views.get("identity") or {}).get("mode") or "off")
+    mode_label = {"off": "legacy (identità non applicata)", "shadow": "anteprima identità", "on": "identità attiva"}.get(identity_mode, identity_mode)
+    state_labels = {
+        "confirmed": "confermato", "auto_high": "automatico affidabile",
+        "suggested": "suggerito da verificare", "unknown": "ignoto",
+        "conflict": "conflitto", "rejected": "rifiutato", "archived": "archiviato",
+        "mixed": "misto da verificare", "mixed_reliable": "confermato/automatico",
+        "legacy": "legacy", "legacy_unknown": "legacy ignoto",
+        "superseded": "sostituito", "expired": "scaduto", "future": "futuro",
+    }
+
+    def identity_cells(item: dict, scope: str) -> list:
+        identity = item.get("identity") if isinstance(item.get("identity"), dict) else {}
+        state = str(identity.get("state") or ("legacy" if identity_mode == "off" else "unknown"))
+        reliable = identity.get("reliable")
+        reliable_label = (
+            "non applicata (legacy)" if identity_mode == "off"
+            else "sì" if reliable else "no"
+        )
+        return [
+            mode_label,
+            state_labels.get(state, state),
+            reliable_label,
+            item.get("canonical_name") or identity.get("canonical_name"),
+            item.get("candidate_canonical_name") or identity.get("candidate_canonical_name"),
+            item.get("product_uuid") or identity.get("product_uuid"),
+            item.get("candidate_product_uuid") or identity.get("candidate_product_uuid"),
+            scope,
+        ]
+
+    identity_header = [
+        "Modalità identità", "Stato identità", "Affidabile", "Prodotto canonico",
+        "Prodotto candidato", "UUID prodotto", "UUID candidato", "Ambito export",
+    ]
+
     mv = views["movements"]
     sheet("Dettaglio articoli",
-          ["Articolo (Descrizione)", "Quantità", "UM", "Data ordine", "Cod. articolo", "N. ordine", "N. fattura", "Data fattura", "Tipo documento", "Note", "Prodotto canonico", "Stato identità", "UUID prodotto"],
-          [[m["article"], m["quantity"], m["unit"], m.get("order_date"), m.get("code"), m.get("order_number"), m["invoice_number"], m.get("invoice_date") or m.get("date"), m["document_type"], m.get("note"), m.get("canonical_name"), (m.get("identity") or {}).get("state"), m.get("product_uuid")] for m in mv], first=True)
+          ["Articolo (Descrizione)", "Quantità", "UM", "Data ordine", "Cod. articolo", "N. ordine", "N. fattura", "Data fattura", "Tipo documento", "Note", *identity_header],
+          [[m["article"], m["quantity"], m["unit"], m.get("order_date"), m.get("code"), m.get("order_number"), m["invoice_number"], m.get("invoice_date") or m.get("date"), m["document_type"], m.get("note"), *identity_cells(m, "tutte le righe dettaglio")] for m in mv], first=True)
     sheet("Riepilogo per articolo",
-          ["Articolo (Descrizione)", "Cod. articolo", "UM", "Quantità totale (netta)", "di cui resi (note di credito)", "N. righe", "Primo ordine", "Ultimo ordine", "Prodotto canonico", "Stato identità", "UUID prodotto"],
-          [[r["article"], r.get("code"), r["unit"], r["net_quantity"], r["credited_quantity"], r["rows"], r["first_date"], r["last_date"], r.get("canonical_name"), (r.get("identity") or {}).get("state"), r.get("product_uuid")] for r in views["summary"]])
+          ["Articolo (Descrizione)", "Cod. articolo", "UM", "Quantità totale (netta)", "di cui resi (note di credito)", "N. righe", "Primo ordine", "Ultimo ordine", *identity_header],
+          [[r["article"], r.get("code"), r["unit"], r["net_quantity"], r["credited_quantity"], r["rows"], r["first_date"], r["last_date"], *identity_cells(r, "tutti gli articoli riepilogo")] for r in views["summary"]])
 
     # Consegne giornaliere: una colonna per giorno dell'anno, sotto ogni articolo la riga del prezzo.
     deliveries = views["deliveries"]
@@ -514,7 +588,7 @@ def build_workbook(views: dict, supplier: str) -> bytes:
             cell.number_format = "dd/mm"
         iso = [d.isoformat() for d in days]
         for r in deliveries["rows"]:
-            ws.append([r["article"]] + [r["days"].get(d) for d in iso])
+            ws.append([r["article"] + (f" — {identity_cells(r, '')[1]}" + (f" · {r.get('canonical_name')}" if r.get("canonical_name") else ""))] + [r["days"].get(d) for d in iso])
             row_no = ws.max_row
             for idx, d in enumerate(iso, 2):
                 v = r["days"].get(d)
@@ -529,8 +603,8 @@ def build_workbook(views: dict, supplier: str) -> bytes:
         ws.column_dimensions["A"].width = 42
 
     c = views["checks"]
-    ws = sheet("Verifiche", ["Riga origine", "Codice", "Articolo", "Quantità", "UM", "Data utilizzata", "Tipo documento", "Motivo verifica"],
-               [[r["origin_row"], r["code"], r["article"], r["quantity"], r["unit"], r["date_used"], r["document_type"], r["reason"]] for r in c.get("verify_rows", [])])
+    ws = sheet("Verifiche", ["Riga origine", "Codice", "Articolo", "Quantità", "UM", "Data utilizzata", "Tipo documento", "Motivo verifica", *identity_header],
+               [[r["origin_row"], r["code"], r["article"], r["quantity"], r["unit"], r["date_used"], r["document_type"], r["reason"], *identity_cells(r, "righe da verificare")] for r in c.get("verify_rows", [])])
     ws.insert_rows(1, 4)
     ws["A1"] = f"VERIFICHE DATI | ORDINI {supplier}"; ws["A1"].font = Font(bold=True, size=13)
     ws["A2"] = "Articoli distinti"; ws["B2"] = c["distinct_articles"]; ws["C2"] = "Movimenti"; ws["D2"] = c["movements"]
@@ -539,11 +613,11 @@ def build_workbook(views: dict, supplier: str) -> bytes:
     ws.freeze_panes = "A6"
 
     sheet("Prezzi da fatture",
-          ["Data fattura", "Numero fattura", "Data DDT", "Tipo doc.", "Codice articolo", "Descrizione", "Quantità (+/-)", "UM", "Prezzo unit. €", "Totale riga (+/-) €", "IVA %", "File XML", "Riga fattura"],
-          [[p["invoice_date"], p["invoice_number"], p["ddt_date"], p["doc_type"], p["code"], p["description"], p["quantity"], p["unit"], p["unit_price"], p["line_total"], p["vat_rate"], p["xml_file"], p["invoice_line"]] for p in views["prices"]])
+          ["Data fattura", "Numero fattura", "Data DDT", "Tipo doc.", "Codice articolo", "Descrizione", "Quantità (+/-)", "UM", "Prezzo unit. €", "Totale riga (+/-) €", "IVA %", "File XML", "Riga fattura", *identity_header],
+          [[p["invoice_date"], p["invoice_number"], p["ddt_date"], p["doc_type"], p["code"], p["description"], p["quantity"], p["unit"], p["unit_price"], p["line_total"], p["vat_rate"], p["xml_file"], p["invoice_line"], *identity_cells(p, "tutte le righe prezzo")] for p in views["prices"]])
     ws = sheet("Fatture ricevute",
-               ["Data fattura", "Numero fattura", "Data DDT", "Tipo", "Righe prodotto", "Imponibile da righe €", "IVA riepilogo €", "Totale fattura €", "XML origine", "Esito quadratura", "Differenza €"],
-               [[i["invoice_date"], i["invoice_number"], i["ddt_date"], i["doc_type"], i["product_rows"], i["rows_amount"], i["vat"], i["total"], i["xml_file"], i["outcome"], i["difference"]] for i in views["invoices"]])
+               ["Data fattura", "Numero fattura", "Data DDT", "Tipo", "Righe prodotto", "Imponibile da righe €", "IVA riepilogo €", "Totale fattura €", "XML origine", "Esito quadratura", "Differenza €", *identity_header, "Righe identità da verificare", "Stati identità"],
+               [[i["invoice_date"], i["invoice_number"], i["ddt_date"], i["doc_type"], i["product_rows"], i["rows_amount"], i["vat"], i["total"], i["xml_file"], i["outcome"], i["difference"], *identity_cells(i, "registro fatture, righe prezzo per numero fattura"), i.get("identity_review_rows"), ", ".join(f"{state_labels.get(k, k)}: {v}" for k, v in (i.get("identity_states") or {}).items())] for i in views["invoices"]])
     for row in ws.iter_rows(min_row=2):
         if row[9].value == "VERIFICARE":
             for cell in row:

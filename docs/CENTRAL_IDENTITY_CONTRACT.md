@@ -83,15 +83,23 @@ fattura; codici uguali di fornitori diversi non sono la stessa identità.
 
 Report, Ask, catalogo, dettaglio e ordini accettano un contratto cache/centrale
 come affidabile solo se tutte queste condizioni sono vere: `contract_version`
-è `product-identity-v1`, `mode="on"`, `reliable=true`, `product_uuid` è una
-stringa non vuota, `candidate_product_uuid` è assente o uguale, `match_status`
+è `product-identity-v1`, `mode="on"`, `reliable=true`, `product_uuid` è un UUID canonico
+non nil e `canonical_name` è non vuoto, `candidate_product_uuid` è assente o uguale, `match_status`
 e `match_band` sono uguali e in {`confirmed`, `auto_high`}, `identity_state`
-è coerente con un prodotto applicabile (non `suggested`, `provisional`
-proposto, `rejected`, `superseded`, `expired`, `future`, `mixed`,
-`identity_multiple_candidates`, `archived` o `merged` non risolto) e
+è esattamente `confirmed` (mai `suggested`, `provisional`, `legacy`,
+`rejected`, `superseded`, `expired`, `future`, `mixed`,
+`identity_multiple_candidates`, `archived` o `merged`) e
 `product_status="active"`. Se è atteso un UUID specifico deve coincidere; il
 codice fornitore, se usato come prova, deve appartenere allo stesso fornitore
-della riga. Qualsiasi contratto `off`/`shadow`, stale, suggerito (incluso
+della riga; `supplier_id_local`, se presente, deve essere un intero positivo
+(non booleano) e `match_score`, se presente, un numero finito tra 0 e 1.
+`would_be_reliable` è accettato solo per forme preview coerenti: `shadow`
+con match applicato `confirmed`/`auto_high`, oppure `suggested` con banda
+`auto_high` in `shadow`/`on`, sempre verso candidato attivo con nome non
+vuoto; conflitto, rifiuto, ignoto e suggerito ordinario non sono
+`would_be_reliable` e non espongono un candidato economico. Un semplice
+dizionario `identity` senza contratto validato (o senza identità locale
+autorevole marcata) non è mai prova economica per Ask, report o ordini. Qualsiasi contratto `off`/`shadow`, stale, suggerito (incluso
 `suggested`/`auto_high`), proposto non applicato, misto, con più candidati, in
 conflitto, rifiutato, sostituito, scaduto/futuro, archiviato o incoerente è non
 verificato: viene escluso e dichiarato, senza fallback economico per nome e

@@ -8,6 +8,7 @@ from .models import Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRowPolicy, Prod
 from .normalization import normalize_text
 from .product_identity import get_product_identity_mode
 from .product_identity_integration import (
+    finite_float,
     identity_search_candidates,
     identity_mode_semantics,
     load_row_identities,
@@ -50,9 +51,30 @@ def _diversify_by_supplier(records: list[dict], *, supplier_key: str = "supplier
     return out
 
 
-def _search_reason(candidate_reason: str, identity: dict) -> str:
-    """Reason per riga: un alias esatto non rende esatta una riga rifiutata."""
+IDENTITY_CANDIDATE_LIMIT = 50
+IDENTITY_CANDIDATE_ROWS_LIMIT = 1000
+
+
+def _search_reason(candidate_reason: str, identity: dict, candidate_product_id: int | None = None) -> str:
+    """Reason per riga: alias/codice esatti solo se il match è quel prodotto.
+
+    Match confermato/automatico verso un altro prodotto, rifiutato,
+    conflitto o ignoto restano dichiarati come tali, mai ``*_exact``.
+    """
     state = str(identity.get("state") or "unknown")
+    matched_product_id = identity.get("product_id")
+    if (
+        candidate_product_id is not None
+        and matched_product_id is not None
+        and int(matched_product_id) != int(candidate_product_id)
+        and state in {"confirmed", "auto_high", "suggested"}
+    ):
+        prefix = (
+            "supplier_code" if candidate_reason.startswith("supplier_code")
+            else "alias" if candidate_reason.startswith("alias")
+            else "canonical_name"
+        )
+        return f"{prefix}_other_product"
     if candidate_reason.startswith("supplier_code"):
         if state == "confirmed":
             return "supplier_code_exact"
@@ -203,8 +225,10 @@ def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier, identity: 
         "unit": row.unita_normalizzata,
         "analysis_status": row.policy.analysis_status if row.policy else "product",
     }
+    result["source"] = "local"
     if identity is not None:
         result.update({
+            "identity_source": "local_authoritative",
             "supplier_id": supplier.id,
             "supplier_code": row.codice_articolo_fornitore,
             "product_id": identity.get("product_id"),
@@ -257,9 +281,15 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
     ``supplier_code_exact``. La ragione è calcolata per riga/alias/fornitore,
     non per solo prodotto.
     """
-    candidates = identity_search_candidates(db, query, limit=50)
+    candidates = identity_search_candidates(db, query, limit=IDENTITY_CANDIDATE_LIMIT)
     if not candidates:
-        return [], {}
+        return [], {}, {
+            "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
+            "identity_candidates_returned": 0,
+            "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+            "identity_candidate_rows_fetched": 0,
+            "identity_candidate_rows_truncated": False,
+        }
     clauses = []
     for candidate in candidates:
         alias = candidate.get("alias")
@@ -267,7 +297,7 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
         match_clause = InvoiceRow.id.in_(
             select(InvoiceRowMatch.invoice_row_id).where(
                 InvoiceRowMatch.product_id == candidate["product_id"],
-                InvoiceRowMatch.status.in_(("confirmed", "auto_high", "suggested")),
+                InvoiceRowMatch.status.in_(("confirmed", "auto_high", "suggested", "rejected", "conflict")),
             )
         )
         if reason in {"supplier_code_exact", "supplier_code_suggested"} and alias is not None:
@@ -293,9 +323,12 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
         stmt = stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
     # Tetto reale alle righe aggiunte dall'identità (la ricerca legacy resta
     # quella dichiarata full-archive).
-    rows = [_record_tuple(values) for values in db.execute(
-        stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc()).limit(1000)
-    ).all()]
+    fetched = db.execute(
+        stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())
+        .limit(IDENTITY_CANDIDATE_ROWS_LIMIT + 1)
+    ).all()
+    rows_truncated = len(fetched) > IDENTITY_CANDIDATE_ROWS_LIMIT
+    rows = [_record_tuple(values) for values in fetched[:IDENTITY_CANDIDATE_ROWS_LIMIT]]
     matches = {
         match.invoice_row_id: match
         for match in db.scalars(
@@ -318,22 +351,22 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
                     continue
                 if not alias.supplier_id and not (
                     match is not None and match.product_id == candidate["product_id"]
-                    and match.status in {"confirmed", "auto_high", "suggested"}
+                    and match.status in {"confirmed", "auto_high", "suggested", "rejected", "conflict"}
                 ):
                     continue
-                if match is not None and match.status in {"rejected", "conflict"}:
-                    continue
+                # rejected/conflict restano visibili e dichiarati dal reason,
+                # mai presentati come supplier_code_exact.
             elif alias is not None and alias.scope == "supplier" and alias.supplier_id:
                 if supplier.id != alias.supplier_id:
                     continue
                 if not (
-                    (match is not None and match.product_id == candidate["product_id"] and match.status in {"confirmed", "auto_high", "suggested"})
+                    (match is not None and match.product_id == candidate["product_id"] and match.status in {"confirmed", "auto_high", "suggested", "rejected", "conflict"})
                     or row.descrizione_normalizzata == alias.normalized
                 ):
                     continue
             else:
                 if not (
-                    (match is not None and match.product_id == candidate["product_id"] and match.status in {"confirmed", "auto_high", "suggested"})
+                    (match is not None and match.product_id == candidate["product_id"] and match.status in {"confirmed", "auto_high", "suggested", "rejected", "conflict"})
                     or (alias is not None and row.descrizione_normalizzata == alias.normalized)
                     or (alias is None and match is not None and match.product_id == candidate["product_id"])
                 ):
@@ -342,14 +375,23 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
                 best = candidate
         if best is not None:
             reasons[row.id] = best
-    return [(row, inv, supplier) for row, inv, supplier in rows if row.id in reasons], reasons
+    kept = [(row, inv, supplier) for row, inv, supplier in rows if row.id in reasons]
+    return kept, reasons, {
+        "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
+        "identity_candidates_returned": len(candidates),
+        "identity_candidates_truncated": len(candidates) >= IDENTITY_CANDIDATE_LIMIT,
+        "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+        "identity_candidate_rows_fetched": len(rows),
+        "identity_candidate_rows_returned": len(kept),
+        "identity_candidate_rows_truncated": rows_truncated,
+    }
 
 
-def _collect_all_matches(
+def _collect_all_matches_with_meta(
     db: Session,
     query: str,
     role_name: str = "developer",
-) -> list[dict]:
+) -> tuple[list[dict], dict]:
     """Restituisce TUTTE le righe pertinenti nell'archivio. Nessun tetto artificiale."""
     needle, year = _clean_query(query)
     stmt = _base_stmt()
@@ -427,10 +469,22 @@ def _collect_all_matches(
 
     mode = get_product_identity_mode(db)
     candidate_reasons: dict[int, dict] = {}
+    identity_meta = {
+        "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
+        "identity_candidates_returned": 0,
+        "identity_candidates_truncated": False,
+        "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+        "identity_candidate_rows_fetched": 0,
+        "identity_candidate_rows_returned": 0,
+        "identity_candidate_rows_truncated": False,
+        "identity_rows_added": 0,
+    }
     if mode == "on":
-        identity_rows, candidate_reasons = _identity_candidate_rows(db, query, year)
+        identity_rows, candidate_reasons, identity_meta = _identity_candidate_rows(db, query, year)
         seen_row_ids = {row.id for row, _inv, _supplier in rows}
-        rows = list(rows) + [item for item in identity_rows if item[0].id not in seen_row_ids]
+        added = [item for item in identity_rows if item[0].id not in seen_row_ids]
+        identity_meta["identity_rows_added"] = len(added)
+        rows = list(rows) + added
 
     identities = load_row_identities(db, [row.id for row, _inv, _supplier in rows]) if mode != "off" else {}
     has_role_rules = bool(role_exclusions(db, role_name))
@@ -462,7 +516,8 @@ def _collect_all_matches(
             identity = dict(template)
             candidate = candidate_reasons.get(row.id)
             if candidate:
-                identity["search_reason"] = _search_reason(candidate["reason"], identity)
+                identity["search_reason"] = _search_reason(candidate["reason"], identity, candidate.get("product_id"))
+                identity["candidate_product_id"] = candidate.get("product_id")
                 identity["search_rank"] = candidate["rank"]
         result.append(_serialize_row(row, inv, supplier, identity))
     if mode == "on":
@@ -471,7 +526,44 @@ def _collect_all_matches(
         rank = {"confirmed": 0, "auto_high": 1, "suggested": 2}
         result.sort(key=lambda item: rank.get((item.get("identity") or {}).get("state"), 3))
     # Diversifica: un fornitore con mille bomboloni non occupa tutta la prima pagina.
-    return _diversify_by_supplier(result, supplier_key="supplier")
+    return _diversify_by_supplier(result, supplier_key="supplier"), identity_meta
+
+
+def _collect_all_matches(db: Session, query: str, role_name: str = "developer") -> list[dict]:
+    return _collect_all_matches_with_meta(db, query, role_name=role_name)[0]
+
+
+def identity_preview_rows(db: Session, query: str, role_name: str = "developer") -> tuple[list[dict], dict]:
+    """Righe trovabili solo da alias/codice per la preview shadow di Ask.
+
+    Non entrano nei risultati/numeri legacy shadow: servono solo a
+    dichiarare cosa includerebbe ``on``. In off/on restituisce vuoto
+    (in on sono già nella ricerca normale).
+    """
+    mode = get_product_identity_mode(db)
+    if mode != "shadow":
+        return [], {}
+    _needle, year = _clean_query(query)
+    rows, reasons, meta = _identity_candidate_rows(db, query, year)
+    identities = load_row_identities(db, [row.id for row, _inv, _supplier in rows])
+    has_role_rules = bool(role_exclusions(db, role_name))
+    out = []
+    for row, inv, supplier in rows:
+        if has_role_rules:
+            if not row_visible_to_role(db, role_name, row, supplier):
+                continue
+        elif row.policy and row.policy.analysis_status == "accounting_excluded":
+            continue
+        match, product = identities.get(row.id, (None, None))
+        identity = row_identity_payload(mode=mode, row=row, match=match, product=product, supplier=supplier)
+        candidate = reasons.get(row.id)
+        if candidate:
+            identity["search_reason"] = _search_reason(candidate["reason"], identity, candidate.get("product_id"))
+            identity["candidate_product_id"] = candidate.get("product_id")
+        item = _serialize_row(row, inv, supplier, identity)
+        item["preview_only"] = True
+        out.append(item)
+    return out, meta
 
 
 def invoice_search(
@@ -496,7 +588,7 @@ def invoice_search_page(
     offset: int = 0,
 ) -> dict:
     """Cerca su tutto l'archivio; paginazione solo per la risposta UI."""
-    records = _collect_all_matches(db, query, role_name=role_name)
+    records, identity_meta = _collect_all_matches_with_meta(db, query, role_name=role_name)
     offset = max(0, int(offset or 0))
     limit = max(1, int(limit or 50))
     page = records[offset: offset + limit]
@@ -531,8 +623,8 @@ def invoice_search_page(
             bucket = totals[bucket_name]
             bucket["rows"] += 1
             bucket["invoices"].add(record.get("invoice_id"))
-            bucket["row_total"] += float(record.get("row_total") or 0)
-            bucket["quantity"] += float(record.get("quantity") or 0)
+            bucket["row_total"] += finite_float(record.get("row_total")) or 0
+            bucket["quantity"] += finite_float(record.get("quantity")) or 0
             supplier = str(record.get("supplier") or "—")
             bucket["suppliers"][supplier] = bucket["suppliers"].get(supplier, 0) + 1
 
@@ -557,6 +649,18 @@ def invoice_search_page(
             **identity_mode_semantics(mode),
             "counts": identity_counts,
             "search_reason_counts": search_reason_counts,
+            **identity_meta,
+            "ordering": (
+                "reliable_first_then_date_diversified_by_supplier"
+                if mode == "on" else "legacy_date_diversified_by_supplier"
+            ),
+            "summary_scope": (
+                "summary=solo righe affidabili; summary_all=tutte; "
+                "summary_unverified=non verificate"
+                if mode == "on" else
+                "summary=tutte le righe legacy; would_include=preview shadow"
+                if mode == "shadow" else "summary=tutte le righe legacy"
+            ),
         },
         "summary": summary(totals["reliable"] if mode == "on" else totals["all"]),
         "summary_all": summary(totals["all"]),
@@ -575,5 +679,7 @@ def invoice_search_page(
         "suppliers": suppliers,
         "supplier_count": len(suppliers),
         "engine": "fts5+rapidfuzz",
-        "scope": "full-archive-unlimited",
+        "scope": "full-archive-unlimited-legacy-plus-identity-candidate-caps-declared",
+        "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
+        "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
     }

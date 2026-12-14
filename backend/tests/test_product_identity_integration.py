@@ -367,7 +367,7 @@ def test_diagnostics_and_central_contract(db):
     assert suggested_contract["candidate_product_uuid"] == suggested_product.uuid
     assert suggested_contract["reliable"] is False
     agent_report = _report_from_rows([
-        {"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "identity": {"mode": "on", "state": "confirmed", "product_status": "active", "reliable": True, "product_uuid": product.uuid}},
+        {"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "source": "local", "identity": {"mode": "on", "state": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": product.uuid, "canonical_name": product.nome_canonico}},
         {"supplier": "Altro Inventato", "description": "Prodotto inventato", "date": "2026-01-02", "unit": "pz", "unit_price": 1, "identity": {"reliable": False, "product_uuid": product.uuid}},
     ], "prodotto inventato", identity_mode="on")
     assert [block["supplier"] for block in agent_report["suppliers"]] == ["Fornitore Inventato"]
