@@ -679,8 +679,12 @@ def _known_group_names(
 
 
 def _refresh_groups_cache(db: Session) -> None:
-    groups, valid = _load_groups(db)
-    set_user_groups(groups if valid else [])
+    # Anche il refresh dopo errore/rollback è serializzato: una lettura
+    # precedente a un salvataggio gruppi concorrente non deve rimettere in
+    # cache lo stato vecchio. Dentro una scrittura già lockata è annidato.
+    with identity_write_lock(db, expire=True):
+        groups, valid = _load_groups(db)
+        set_user_groups(groups if valid else [])
 
 
 refresh_groups_cache = _refresh_groups_cache

@@ -13,9 +13,11 @@ from app.models import (
     InvoiceRowMatch,
     Product,
     ProductAlias,
+    ProductConfig,
     ProductMatchDecision,
     ProductRelationship,
     ProductReviewItem,
+    ProductTracking,
     Supplier,
 )
 from app.normalization import normalize_text
@@ -1237,4 +1239,168 @@ def test_rebuild_serializes_decision_undo_and_mode(db, monkeypatch):
     for row in rows:
         db.refresh(row)
         assert row.product_id == candidate.id
+        assert _match_for(db, row).status == "confirmed"
+
+
+def test_rebuild_serializes_legacy_import_groups_config_tracking_and_product(db, monkeypatch):
+    import threading
+
+    from app import product_matching
+    from app.database import SessionLocal
+    from app.product_identity_import import import_legacy_product_identity
+    from app.product_review import set_identity_mode
+    from app.routers.api import add_product, update_product_config, update_product_tracking
+    from app.routers.reports_eye import merge_product_names
+    from app.schemas import ProductIn
+
+    _supplier_obj, candidate, rows, _alias, _item = _case(db, mode="shadow")
+    candidate_id = candidate.id
+    candidate_name = candidate.nome_canonico
+    original_locked = product_matching._rebuild_product_candidates_locked
+
+    class SuspendedRebuild:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.armed = True
+
+        def rearm(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.armed = True
+
+        def __call__(self, session, **kwargs):
+            if self.armed:
+                self.armed = False
+                self.entered.set()
+                assert self.release.wait(timeout=10)
+            return original_locked(session, **kwargs)
+
+    suspended = SuspendedRebuild()
+    monkeypatch.setattr(
+        product_matching, "_rebuild_product_candidates_locked", suspended
+    )
+
+    def run_suspended_rebuild(action):
+        rebuild_db = SessionLocal()
+        rebuild_thread = threading.Thread(
+            target=lambda: product_matching.rebuild_product_candidates(rebuild_db),
+            daemon=True,
+        )
+        outcome = {}
+        done = threading.Event()
+
+        def run_action():
+            try:
+                outcome["result"] = action()
+            except Exception as exc:  # noqa: BLE001 - asserito sotto
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        action_thread = threading.Thread(target=run_action, daemon=True)
+        rebuild_thread.start()
+        try:
+            assert suspended.entered.wait(timeout=5)
+            action_thread.start()
+            # Salvataggi legacy/import aspettano il lock identità: non
+            # possono applicarsi dentro lo snapshot del rebuild.
+            assert not done.wait(timeout=0.25)
+        finally:
+            suspended.release.set()
+            rebuild_thread.join(timeout=10)
+            action_thread.join(timeout=10)
+            rebuild_db.close()
+        assert not rebuild_thread.is_alive()
+        assert not action_thread.is_alive()
+        db.expire_all()
+        return outcome
+
+    def save_config_tracking_and_product():
+        session = SessionLocal()
+        try:
+            config = update_product_config(
+                {
+                    "source_name": candidate_name,
+                    "configured_name": candidate_name,
+                    "manufacturer": "Marca Test",
+                },
+                session,
+            )
+            tracking = update_product_tracking(
+                {"source_name": candidate_name, "enabled": True}, session
+            )
+            product = add_product(
+                ProductIn(nome_canonico="Prodotto Inventato Legacy 100 g"), session
+            )
+            return config, tracking, product.id
+        finally:
+            session.close()
+
+    outcome = run_suspended_rebuild(save_config_tracking_and_product)
+    assert "error" not in outcome, outcome.get("error")
+    config = db.get(ProductConfig, candidate_id)
+    assert config is not None
+    assert config.display_name == candidate_name
+    tracking = db.get(ProductTracking, candidate_id)
+    assert tracking is not None and tracking.enabled is True
+    assert db.get(Product, outcome["result"][2]) is not None
+
+    suspended.rearm()
+
+    def merge_group():
+        session = SessionLocal()
+        try:
+            return merge_product_names(
+                {
+                    "names": [
+                        "Succo Marca Test fragola 20 cl",
+                        candidate_name,
+                    ]
+                },
+                session,
+            )
+        finally:
+            session.close()
+
+    outcome = run_suspended_rebuild(merge_group)
+    assert "error" not in outcome, outcome.get("error")
+    for row in rows:
+        match = _match_for(db, row)
+        assert match.status == "confirmed"
+        assert match.method == "legacy_group"
+        assert match.product_id == candidate_id
+
+    suspended.rearm()
+
+    def direct_import():
+        session = SessionLocal()
+        try:
+            return import_legacy_product_identity(session)
+        finally:
+            session.close()
+
+    outcome = run_suspended_rebuild(direct_import)
+    assert "error" not in outcome, outcome.get("error")
+    for row in rows:
+        match = _match_for(db, row)
+        assert match.status == "confirmed"
+        assert match.method == "legacy_group"
+
+    # Import annidato nel cambio modalità: l'acquisizione rientrante non
+    # deve scadere/scartare modalità e sync non ancora committate.
+    result = set_identity_mode(
+        db,
+        "on",
+        actor="sviluppatore",
+        idempotency_key="mode:legacy-import-nested",
+        before_commit=lambda session: import_legacy_product_identity(
+            session, commit=False
+        ),
+    )
+    assert result["mode"] == "on"
+    assert result["import"]["mode"] == "on"
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id == candidate_id
         assert _match_for(db, row).status == "confirmed"

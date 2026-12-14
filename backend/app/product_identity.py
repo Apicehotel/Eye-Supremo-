@@ -37,23 +37,46 @@ IMPORT_REPORT_KEY = "product_identity_import_report"
 VALID_MODES = ("off", "shadow", "on")
 ALGORITHM_VERSION = "foundation-v1"
 _IDENTITY_WRITE_LOCK = threading.RLock()
+_IDENTITY_WRITE_STATE = threading.local()
 
 
 @contextmanager
 def identity_write_lock(db: Session | None = None, *, expire: bool = False):
     """Serializza tutte le scritture identità nel processo locale.
 
-    Matcher, decisioni umane, undo e cambio modalità condividono lo stesso
-    lock: un rebuild non può quindi caricare uno snapshot, lasciare passare
-    una decisione/undo/modalità e poi sovrascriverla con bulk update vecchi.
-    ``expire`` scarta l'identity map caricata prima dell'attesa, così chi
-    entra dopo il lock rilegge modalità/versioni/stati committati.
+    Matcher, decisioni umane, undo, cambio modalità, import legacy e
+    salvataggi gruppi/configurazioni/monitoraggio condividono lo stesso lock:
+    un rebuild non può quindi caricare uno snapshot, lasciare passare una
+    scrittura umana e poi sovrascriverla con bulk update vecchi.
+
+    ``expire`` scarta solo gli oggetti puliti caricati prima dell'attesa,
+    così chi entra dopo il lock rilegge modalità/versioni/stati committati
+    senza perdere eventuali modifiche locali non ancora committate. Le
+    acquisizioni annidate nello stesso thread (per esempio import legacy
+    dentro il cambio modalità) non scadono nulla: devono vedere la modalità
+    e la sincronizzazione già preparate nella stessa transazione.
     """
 
+    depth = int(getattr(_IDENTITY_WRITE_STATE, "depth", 0) or 0)
+    if depth:
+        _IDENTITY_WRITE_STATE.depth = depth + 1
+        try:
+            yield
+        finally:
+            _IDENTITY_WRITE_STATE.depth = depth
+        return
+
     with _IDENTITY_WRITE_LOCK:
-        if expire and db is not None:
-            db.expire_all()
-        yield
+        _IDENTITY_WRITE_STATE.depth = 1
+        try:
+            if expire and db is not None:
+                dirty_or_deleted = set(db.dirty) | set(db.deleted)
+                for instance in list(db.identity_map.values()):
+                    if instance not in dirty_or_deleted:
+                        db.expire(instance)
+            yield
+        finally:
+            _IDENTITY_WRITE_STATE.depth = 0
 
 __all__ = [
     "ALGORITHM_VERSION",
