@@ -49,8 +49,10 @@ def create_invoice(db: Session, payload):
     audit(db, "invoice.created", f"Fattura {inv.numero} registrata", entity_type="invoice", entity_id=inv.id)
     db.commit(); db.refresh(inv)
     # Fase 1 PR 2: shadow genera candidati per le nuove righe senza
-    # riempire product_id; on applica solo confirmed/auto_high. Un errore
-    # del matcher non deve far perdere una fattura già registrata.
+    # riempire product_id; on applica solo confirmed/auto_high. Se un
+    # rebuild completo è in corso, l'incrementale viene accodato/coalescato
+    # invece di bloccare l'import. Un errore del matcher non deve far
+    # perdere una fattura già registrata.
     try:
         from .product_identity import get_product_identity_mode
         if get_product_identity_mode(db) != "off":

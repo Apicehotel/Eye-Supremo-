@@ -91,7 +91,18 @@ def _serialize_item(
         payload["source_key"] = item.source_key
         payload["source_attributes"] = reasons.get("source_attributes") or {}
         payload["candidate_attributes"] = reasons.get("candidate_attributes") or {}
-        row_ids = [int(row_id) for row_id in reasons.get("row_ids") or []]
+        row_ids = []
+        for row_id in reasons.get("row_ids") or []:
+            if isinstance(row_id, bool):
+                continue
+            try:
+                parsed = int(row_id)
+            except (TypeError, ValueError):
+                continue
+            if parsed > 0 and parsed not in row_ids:
+                row_ids.append(parsed)
+            if len(row_ids) >= 20:
+                break
         examples = []
         if row_ids:
             records = db.execute(

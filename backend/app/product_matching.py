@@ -65,8 +65,8 @@ from .product_identity import (
 from .product_recognition import name_signature, recognize
 from .product_variants import flavors
 
-ALGORITHM_VERSION = "matcher-v2"
-_MATCHER_ALGORITHM_VERSIONS = {"matcher-v1", ALGORITHM_VERSION}
+ALGORITHM_VERSION = "matcher-v3"
+_MATCHER_ALGORITHM_VERSIONS = {"matcher-v1", "matcher-v2", ALGORITHM_VERSION}
 _MATCHER_METHODS = {
     "deterministic_text", "supplier_code_confirmed",
     "supplier_alias_confirmed", "global_alias_confirmed", "ean_exact",
@@ -74,6 +74,13 @@ _MATCHER_METHODS = {
     "matcher_conflict", "matcher_variant",
 }
 _REBUILD_LOCK = threading.RLock()
+_FULL_REBUILD_COUNT = 0
+_FULL_REBUILD_COUNT_LOCK = threading.Lock()
+_FULL_REBUILD_DONE = threading.Event()
+_FULL_REBUILD_DONE.set()
+_PENDING_INVOICE_IDS: set[int] = set()
+_PENDING_LOCK = threading.Lock()
+_PENDING_WORKER_RUNNING = threading.Event()
 MATCHER_REPORT_KEY = "product_matcher_report"
 MAX_CANDIDATES_PER_CLUSTER = 50
 AUTO_HIGH_SCORE = Decimal("0.9600")
@@ -87,7 +94,9 @@ __all__ = [
     "SourceCluster",
     "evaluate_candidate",
     "extract_attributes",
+    "full_rebuild_running",
     "matcher_diagnostics",
+    "queue_incremental_rebuild",
     "rebuild_product_candidates",
     "rebuild_product_candidates_if_stale",
     "schedule_rebuild_product_candidates_if_stale",
@@ -447,6 +456,13 @@ class Candidate:
     second_score: Decimal | None = None
     blocked: bool = False
     candidates_truncated: bool = False
+    # Segnali di ranking separati dallo score cappato: un confermato o un
+    # esatto non deve perdere contro un quasi uguale solo perché i tetti
+    # per attributi mancanti appiattiscono i punteggi.
+    confirmed_rank: int = 0
+    exact_rank: int = 0
+    textual_score: Decimal = Decimal("0")
+    unmatched_tokens: tuple[str, ...] = ()
 
     @property
     def classification(self) -> str:
@@ -469,9 +485,16 @@ class Candidate:
             # Provenienza rollback: vera solo se questa logica ha davvero
             # riempito la riga (ora o in una generazione precedente).
             "filled_product_id": filled_product_id,
-            "filled_now": filled_now,
+            # filled_now è volutamente non persistito: cambierebbe alla
+            # seconda generazione e romperebbe l'idempotenza delle evidenze.
             "filled_by": "product_identity_v1" if filled_product_id else None,
             "candidates_truncated": self.candidates_truncated,
+            "ranking": {
+                "confirmed": self.confirmed_rank,
+                "exact": self.exact_rank,
+                "textual_score": _jsonable(self.textual_score),
+            },
+            "unmatched_tokens": list(self.unmatched_tokens),
             "source_key": cluster.source_key,
             "supplier_id": cluster.supplier_id,
             "candidate_product_id": self.product.id,
@@ -540,6 +563,45 @@ def _content_relation(
     return "conflict", "contenuto_diverso"
 
 
+def _meaningful_tokens(attributes: ProductAttributes) -> frozenset[str]:
+    """Token semantici della firma, senza unità/numeri/generici.
+
+    Contenuto, confezione e unità sono attributi separati; tutto il resto
+    (decaffeinato, surgelato, affumicato, ...) può cambiare il prodotto
+    acquistabile anche se non è nella lista dei discriminanti noti.
+    """
+    return frozenset(
+        token
+        for token in attributes.signature
+        if token not in _GENERIC_TOKENS
+        and token not in _UNIT_TOKENS
+        and not token.isdigit()
+        and not re.fullmatch(r"\d+(?:kg|g|gr|l|lt|ml|cl|dl|pz|pcs)?", token)
+    )
+
+
+def _explained_tokens(
+    source: ProductAttributes, candidate: ProductAttributes
+) -> frozenset[str]:
+    """Token già spiegati da attributi strutturati uguali.
+
+    Se la marca è strutturata sul candidato ma testuale nella sorgente (o
+    viceversa), la differenza di firma non è un token semantico extra.
+    """
+    explained: set[str] = set()
+    pairs = [
+        (source.brand, candidate.brand),
+        (source.category, candidate.category),
+        (source.subcategory, candidate.subcategory),
+    ]
+    if source.flavors and set(source.flavors) == set(candidate.flavors):
+        pairs.extend((flavor, flavor) for flavor in source.flavors)
+    for left, right in pairs:
+        if left and right and left == right:
+            explained.update(_name_signature_cached(left))
+    return frozenset(explained)
+
+
 def evaluate_candidate(
     cluster: SourceCluster,
     product: Product,
@@ -562,15 +624,21 @@ def evaluate_candidate(
     variants: list[str] = []
     explanations: list[str] = []
 
+    # Un alias suggerito dal matcher stesso non è evidenza indipendente:
+    # non deve rafforzare il candidato (anche se sbagliato) alla
+    # rigenerazione successiva né cambiare evidenze/versioni.
     exact_aliases = [
         alias
         for alias in alias_list
-        if alias.normalized == source.normalized and _alias_scope_applies(alias, cluster.supplier_id)
+        if alias.method != "matcher"
+        and alias.normalized == source.normalized
+        and _alias_scope_applies(alias, cluster.supplier_id)
     ]
     code_aliases = [
         alias
         for alias in alias_list
-        if source.supplier_code
+        if alias.method != "matcher"
+        and source.supplier_code
         and alias.supplier_code_normalized == source.supplier_code
         and alias.scope == "supplier"
         and alias.supplier_id == cluster.supplier_id
@@ -664,8 +732,12 @@ def evaluate_candidate(
         )
     )
 
-    exact_name = source.normalized == candidate_attributes.normalized or bool(exact_aliases)
+    canonical_exact = source.normalized == candidate_attributes.normalized
+    exact_name = canonical_exact or bool(exact_aliases)
     signature_equal = bool(source.signature) and source.signature == candidate_attributes.signature
+    exact_rank = (
+        3 if canonical_exact else 2 if exact_aliases else 1 if signature_equal else 0
+    )
     token_union = source.tokens | candidate_attributes.tokens
     token_jaccard = (
         Decimal(len(source.tokens & candidate_attributes.tokens)) / Decimal(len(token_union))
@@ -695,6 +767,24 @@ def evaluate_candidate(
     else:
         textual = (Decimal("0.55") * token_jaccard) + (Decimal("0.45") * fuzzy)
     score = Decimal("0.70") * textual
+    unmatched_tokens = tuple(
+        sorted(
+            (
+                _meaningful_tokens(source)
+                ^ _meaningful_tokens(candidate_attributes)
+            )
+            - _explained_tokens(source, candidate_attributes)
+        )
+    )
+    if unmatched_tokens:
+        conflicts.append("token_significativi_diversi")
+        explanations.append(
+            "Token significativi non spiegati dagli attributi: "
+            + ", ".join(unmatched_tokens)
+            + "."
+        )
+    elif _meaningful_tokens(source) or _meaningful_tokens(candidate_attributes):
+        equal.append("token_significativi")
 
     if source.flavors and candidate_attributes.flavors:
         if set(source.flavors) == set(candidate_attributes.flavors):
@@ -824,6 +914,9 @@ def evaluate_candidate(
     method = "deterministic_text"
     alias: ProductAlias | None = None
     confirmed = False
+    confirmed_rank = (
+        3 if confirmed_code else 2 if confirmed_exact else 1 if partial_confirmed else 0
+    )
     if confirmed_code:
         alias = confirmed_code[0]
         method = "supplier_code_confirmed"
@@ -920,6 +1013,10 @@ def evaluate_candidate(
     if "discriminanti" in missing:
         caps.append(Decimal("0.91"))
         explanations.append("Discriminanti presenti solo in una descrizione.")
+    if unmatched_tokens:
+        # La lista dei discriminanti noti non basta per auto_high: una
+        # parola semantica extra/mancante resta una proposta da verificare.
+        caps.append(Decimal("0.91"))
     if "confezione" in missing:
         caps.append(Decimal("0.89"))
         explanations.append("Confezione mancante in una delle due descrizioni.")
@@ -987,6 +1084,10 @@ def evaluate_candidate(
         conflicts=list(dict.fromkeys(conflicts)),
         hard_conflicts=list(dict.fromkeys(hard)),
         variant_reasons=list(dict.fromkeys(variants)),
+        confirmed_rank=confirmed_rank,
+        exact_rank=exact_rank,
+        textual_score=_score(textual),
+        unmatched_tokens=unmatched_tokens,
     )
 
 
@@ -1163,18 +1264,17 @@ def _load_matches(db: Session, row_ids: list[int]) -> dict[int, Any]:
 
 
 def _row_attributes(row) -> tuple[str, ProductAttributes]:
-    normalized = row.descrizione_normalizzata or normalize_text(row.descrizione_originale)
+    # La chiave cluster usa sempre la normalizzazione corrente della
+    # descrizione grezza: una descrizione_normalizzata vuota o prodotta da
+    # una versione diversa non deve spezzare lo storico dello stesso cluster.
+    normalized = normalize_text(row.descrizione_originale) or (
+        row.descrizione_normalizzata or ""
+    )
     attributes = extract_attributes(
-        row.descrizione_originale,
+        row.descrizione_originale or normalized,
         sale_unit=row.unita_originale or row.unita_normalizzata,
         supplier_code=row.codice_articolo_fornitore,
     )
-    if attributes.normalized != normalized:
-        attributes = extract_attributes(
-            normalized,
-            sale_unit=row.unita_originale or row.unita_normalizzata,
-            supplier_code=row.codice_articolo_fornitore,
-        )
     return normalized, attributes
 
 
@@ -1183,21 +1283,22 @@ def _load_clusters(
     *,
     row_ids: Iterable[int] | None = None,
     invoice_ids: Iterable[int] | None = None,
-) -> tuple[list[SourceCluster], dict[int, Any], int]:
+) -> tuple[list[SourceCluster], dict[int, Any], int, set[str]]:
     incremental = row_ids is not None or invoice_ids is not None
     stmt = _cluster_records_query()
     if row_ids is not None:
         ids = list(dict.fromkeys(int(item) for item in row_ids))
         if not ids:
-            return [], {}, 0
+            return [], {}, 0, set()
         stmt = stmt.where(InvoiceRow.id.in_(ids))
     if invoice_ids is not None:
         ids = list(dict.fromkeys(int(item) for item in invoice_ids))
         if not ids:
-            return [], {}, 0
+            return [], {}, 0, set()
         stmt = stmt.where(Invoice.id.in_(ids))
 
     seed_records = [_record_objects(record) for record in db.execute(stmt).all()]
+    seed_source_keys: set[str] = set()
     if incremental and seed_records:
         seed_keys: set[str] = set()
         seed_suppliers: set[int] = set()
@@ -1206,24 +1307,46 @@ def _load_clusters(
             db, [row.id for row, *_rest in seed_records]
         )
         for row, _invoice, supplier, policy, _meta in seed_records:
+            normalized, attributes = _row_attributes(row)
+            key = _cluster_key(supplier.id, normalized, attributes)
+            # Anche righe protette/escluse identificano casi matcher da
+            # chiudere come stale se il cluster non viene più generato.
+            seed_source_keys.add(key)
             if policy is not None and policy.analysis_status != "product":
                 continue
             if _protected_match(seed_matches.get(row.id), row):
                 continue
-            normalized, attributes = _row_attributes(row)
-            seed_keys.add(_cluster_key(supplier.id, normalized, attributes))
+            seed_keys.add(key)
             seed_suppliers.add(supplier.id)
             seed_normalized.add(normalized)
         if seed_keys:
+            # Espansione storica: la descrizione_normalizzata salvata può
+            # essere vuota o di una versione diversa. Scansiona solo id e
+            # descrizioni del fornitore, ricalcola la normalizzazione e
+            # carica per intero solo le righe dello stesso cluster.
+            expanded_ids: list[int] = []
+            description_stmt = (
+                select(
+                    InvoiceRow.id,
+                    InvoiceRow.descrizione_originale,
+                    InvoiceRow.descrizione_normalizzata,
+                )
+                .join(Invoice, Invoice.id == InvoiceRow.invoice_id)
+                .where(Invoice.supplier_id.in_(seed_suppliers))
+                .order_by(InvoiceRow.id)
+            )
+            for row_id, raw, stored in db.execute(description_stmt).yield_per(1000):
+                normalized = normalize_text(raw) or (stored or "")
+                if normalized in seed_normalized:
+                    expanded_ids.append(int(row_id))
             expanded = [
                 _record_objects(record)
                 for record in db.execute(
                     _cluster_records_query().where(
-                        Invoice.supplier_id.in_(seed_suppliers),
-                        InvoiceRow.descrizione_normalizzata.in_(seed_normalized),
+                        InvoiceRow.id.in_(expanded_ids)
                     )
                 ).all()
-            ]
+            ] if expanded_ids else []
             records = []
             for record in expanded:
                 row, _invoice, supplier, policy, _meta = record
@@ -1267,7 +1390,7 @@ def _load_clusters(
             cluster.hotel_ids.add(meta.hotel_id)
     for cluster in clusters.values():
         cluster.representative_description = cluster.descriptions.most_common(1)[0][0]
-    return list(clusters.values()), matches, protected_rows
+    return list(clusters.values()), matches, protected_rows, seed_source_keys
 
 
 class _CandidateIndex:
@@ -1305,7 +1428,8 @@ class _CandidateIndex:
             signature_tokens = set(attrs.signature)
             for alias in aliases_by_product.get(product.id, []):
                 ensure_alias_identity_fields(alias)
-                if alias.status == "superseded":
+                if alias.status == "superseded" or alias.method == "matcher":
+                    # Le proposte matcher non generano né rafforzano candidati.
                     continue
                 if alias.normalized:
                     names.add(alias.normalized)
@@ -1433,7 +1557,18 @@ def _apply_margin(
 ) -> list[Candidate]:
     """Ordina, calcola margine e impedisce auto_high ambigui."""
     usable = [candidate for candidate in candidates if not candidate.blocked]
-    usable.sort(key=lambda item: (-item.score, item.product.id))
+    # Ranking deterministico: confermato/codice, esatto/firma, similarità
+    # testuale non cappata, score cappato, id. Lo score da solo farebbe
+    # vincere un quasi uguale con id minore contro l'esatto.
+    usable.sort(
+        key=lambda item: (
+            -item.confirmed_rank,
+            -item.exact_rank,
+            -item.textual_score,
+            -item.score,
+            item.product.id,
+        )
+    )
     if not usable:
         return []
     for candidate in usable:
@@ -1444,7 +1579,16 @@ def _apply_margin(
     second = usable[1] if len(usable) > 1 else None
     top.second_product_id = second.product.id if second else None
     top.second_score = second.score if second else None
-    top.margin = _score(top.score - second.score) if second else Decimal("1.0000")
+    if second:
+        # Margine prudente: conta anche la vicinanza testuale non cappata.
+        top.margin = _score(
+            min(
+                top.score - second.score,
+                top.textual_score - second.textual_score,
+            )
+        )
+    else:
+        top.margin = Decimal("1.0000")
     if second is not None:
         second.second_product_id = top.product.id
         second.second_score = top.score
@@ -1459,19 +1603,33 @@ def _apply_margin(
             candidate.explanations.append(
                 "Più prodotti hanno alias/codici confermati per questa sorgente."
             )
-    if not_same_pairs and second is not None:
-        pair = frozenset((top.product.id, second.product.id))
-        if pair in not_same_pairs and (
-            top.band in {"confirmed", "auto_high"}
-            or second.band in {"confirmed", "auto_high"}
-            or second.score >= Decimal("0.75")
-        ):
-            top.band = "conflict"
-            top.conflicts.append("relazione_not_same")
-            top.hard_conflicts.append("relazione_not_same")
-            top.explanations.append(
-                "Relazione not_same confermata tra i due migliori candidati."
-            )
+    elif truncated and confirmed:
+        # Oltre il cap potrebbe esserci un secondo alias/codice confermato:
+        # senza ricerca esaustiva il confermato visto non viene applicato.
+        candidate = confirmed[0]
+        candidate.band = "conflict"
+        candidate.hard_conflicts.append("candidati_troncati")
+        candidate.explanations.append(
+            "Candidati troncati: un secondo alias/codice confermato oltre "
+            "il limite non può essere escluso."
+        )
+    if not_same_pairs:
+        for other in usable[1:]:
+            pair = frozenset((top.product.id, other.product.id))
+            if pair in not_same_pairs and (
+                top.band in {"confirmed", "auto_high"}
+                or other.band in {"confirmed", "auto_high"}
+                or other.score >= Decimal("0.75")
+            ):
+                top.band = "conflict"
+                if "relazione_not_same" not in top.conflicts:
+                    top.conflicts.append("relazione_not_same")
+                if "relazione_not_same" not in top.hard_conflicts:
+                    top.hard_conflicts.append("relazione_not_same")
+                top.explanations.append(
+                    "Relazione not_same confermata con un candidato plausibile."
+                )
+                break
     if top.band == "auto_high":
         # Auto_high solo quasi certo: attributi discriminanti completi,
         # nessun conflitto e margine netto. Fuzzy da solo non basta.
@@ -1811,7 +1969,6 @@ def _row_match_values(
             "mode": mode,
             "applied": False,
             "filled_product_id": False,
-            "filled_now": False,
             "filled_by": None,
             "source_key": cluster.source_key,
             "band": "unmatched",
@@ -1858,13 +2015,16 @@ def _row_match_values(
 
 
 def _input_signature(db: Session, *, mode: str) -> str:
-    """Hash completo degli input che possono cambiare candidati/priorità.
+    """Hash degli input che possono cambiare candidati/priorità.
 
     Include contenuti (non solo conteggi/versioni), date fattura, hotel,
-    policy, attributi, validità alias, relazioni, match/review esistenti,
-    impostazioni legacy rilevanti, modalità e data corrente. Va calcolata
-    dopo ``flush``: così la firma salvata a fine rebuild coincide con
-    quella ricalcolata all'avvio successivo se nulla è cambiato.
+    policy, attributi, validità alias, relazioni, decisioni umane,
+    impostazioni legacy rilevanti, modalità e data corrente. Esclude gli
+    output derivati del matcher (match/alias suggeriti/casi aperti e
+    riempimenti tracciati): così può essere calcolata sullo snapshot di
+    lettura prima della scrittura e resta stabile dopo il rebuild. Se un
+    input cambia durante il rebuild, la firma salvata è quella vecchia e
+    il controllo successivo rileva la differenza.
     """
     digest = hashlib.sha256()
     digest.update(ALGORITHM_VERSION.encode())
@@ -1902,7 +2062,17 @@ def _input_signature(db: Session, *, mode: str) -> str:
                 InvoiceRow.unita_originale,
                 InvoiceRow.unita_normalizzata,
                 InvoiceRow.totale_riga,
-            ).order_by(InvoiceRow.id),
+                InvoiceRowMatch.product_id,
+                InvoiceRowMatch.method,
+                InvoiceRowMatch.algorithm_version,
+                InvoiceRowMatch.decided_by,
+                InvoiceRowMatch.evidence_json,
+            )
+            .outerjoin(
+                InvoiceRowMatch,
+                InvoiceRowMatch.invoice_row_id == InvoiceRow.id,
+            )
+            .order_by(InvoiceRow.id),
         ),
         (
             "policies",
@@ -1917,7 +2087,6 @@ def _input_signature(db: Session, *, mode: str) -> str:
             "products",
             select(
                 Product.id,
-                Product.uuid,
                 Product.nome_canonico,
                 Product.nome_normalizzato,
                 Product.categoria,
@@ -1932,16 +2101,12 @@ def _input_signature(db: Session, *, mode: str) -> str:
                 Product.unita_base,
                 Product.status,
                 Product.merged_into_id,
-                Product.identity_state,
-                Product.source,
-                Product.version,
             ).order_by(Product.id),
         ),
         (
             "aliases",
             select(
                 ProductAlias.id,
-                ProductAlias.uuid,
                 ProductAlias.product_id,
                 ProductAlias.supplier_id,
                 ProductAlias.descrizione,
@@ -1952,14 +2117,16 @@ def _input_signature(db: Session, *, mode: str) -> str:
                 ProductAlias.status,
                 ProductAlias.confirmed,
                 ProductAlias.method,
-                ProductAlias.score,
-                ProductAlias.algorithm_version,
-                ProductAlias.evidence_json,
-                ProductAlias.decided_by,
                 ProductAlias.valid_from,
                 ProductAlias.valid_to,
-                ProductAlias.version,
-            ).order_by(ProductAlias.id),
+            )
+            .where(
+                or_(
+                    ProductAlias.method.is_(None),
+                    ProductAlias.method != "matcher",
+                )
+            )
+            .order_by(ProductAlias.id),
         ),
         (
             "relationships",
@@ -1970,10 +2137,7 @@ def _input_signature(db: Session, *, mode: str) -> str:
                 ProductRelationship.relation_type,
                 ProductRelationship.status,
                 ProductRelationship.method,
-                ProductRelationship.score,
-                ProductRelationship.evidence_json,
                 ProductRelationship.decided_by,
-                ProductRelationship.version,
             ).order_by(ProductRelationship.id),
         ),
         (
@@ -1985,38 +2149,41 @@ def _input_signature(db: Session, *, mode: str) -> str:
                 InvoiceRowMatch.alias_id,
                 InvoiceRowMatch.status,
                 InvoiceRowMatch.method,
-                InvoiceRowMatch.score,
                 InvoiceRowMatch.algorithm_version,
                 InvoiceRowMatch.evidence_json,
                 InvoiceRowMatch.decided_by,
-                InvoiceRowMatch.version,
-            ).order_by(InvoiceRowMatch.id),
+            )
+            .where(
+                or_(
+                    InvoiceRowMatch.algorithm_version.is_(None),
+                    InvoiceRowMatch.algorithm_version.notin_(
+                        _MATCHER_ALGORITHM_VERSIONS
+                    ),
+                    InvoiceRowMatch.method.is_(None),
+                    InvoiceRowMatch.method.notin_(_MATCHER_METHODS),
+                    InvoiceRowMatch.decided_by.is_not(None)
+                    & (InvoiceRowMatch.decided_by != "system"),
+                )
+            )
+            .order_by(InvoiceRowMatch.id),
         ),
         (
             "review_items",
             select(
                 ProductReviewItem.id,
-                ProductReviewItem.fingerprint,
-                ProductReviewItem.case_type,
                 ProductReviewItem.source_key,
                 ProductReviewItem.supplier_id,
                 ProductReviewItem.candidate_product_id,
-                ProductReviewItem.related_product_id,
                 ProductReviewItem.status,
-                ProductReviewItem.score,
-                ProductReviewItem.confidence_band,
-                ProductReviewItem.reasons_json,
-                ProductReviewItem.impact_spend_eur,
-                ProductReviewItem.impact_rows,
-                ProductReviewItem.impact_suppliers,
-                ProductReviewItem.impact_hotels,
-                ProductReviewItem.last_seen_at,
-                ProductReviewItem.priority_score,
                 ProductReviewItem.snoozed_until,
                 ProductReviewItem.decision_id,
-                ProductReviewItem.algorithm_version,
-                ProductReviewItem.version,
-            ).order_by(ProductReviewItem.id),
+            )
+            .where(
+                ProductReviewItem.status.in_(
+                    ["snoozed", "resolved", "dismissed"]
+                )
+            )
+            .order_by(ProductReviewItem.id),
         ),
         (
             "settings",
@@ -2038,17 +2205,58 @@ def _input_signature(db: Session, *, mode: str) -> str:
         digest.update(b"\n[")
         digest.update(label.encode())
         digest.update(b"]")
-        for record in db.execute(stmt):
+        for record in db.execute(stmt).yield_per(1000):
+            values = tuple(record)
+            if label == "rows":
+                # Ultime cinque colonne: match collegato. Un riempimento
+                # tracciato del matcher è output derivato, non input.
+                (
+                    match_product_id,
+                    match_method,
+                    match_algorithm,
+                    match_decided_by,
+                    match_evidence,
+                ) = values[-5:]
+                evidence = {}
+                if match_evidence:
+                    try:
+                        parsed = json.loads(match_evidence)
+                    except (TypeError, ValueError):
+                        parsed = {}
+                    evidence = parsed if isinstance(parsed, dict) else {}
+                matcher_filled = bool(
+                    values[2] is not None
+                    and values[2] == match_product_id
+                    and match_algorithm in _MATCHER_ALGORITHM_VERSIONS
+                    and match_method in _MATCHER_METHODS
+                    and match_decided_by in {None, "system"}
+                    and evidence.get("filled_product_id")
+                    and evidence.get("filled_by") == "product_identity_v1"
+                )
+                values = values[:2] + (None if matcher_filled else values[2],) + values[3:-5]
+            elif label == "aliases":
+                # Normalizza i default identità che il rebuild può
+                # materializzare, per non auto-invalidare la firma.
+                values = list(values)
+                if not values[7]:  # scope
+                    values[7] = "supplier" if values[2] else "global"
+                if not values[8]:  # status
+                    values[8] = "confirmed" if values[9] else "suggested"
+                values = tuple(values)
             # repr di tupla è deterministico per tipi SQLite/SQLAlchemy
             # (str/int/Decimal/date/bool/None) e molto più veloce di una
             # serializzazione campo per campo su archivi grandi.
-            digest.update(repr(tuple(record)).encode("utf-8"))
+            digest.update(repr(values).encode("utf-8"))
             digest.update(b"\n")
     return digest.hexdigest()
 
 
 def _active_product_clause():
     return (Product.status == "active") & (Product.merged_into_id.is_(None))
+
+
+def _non_matcher_alias_clause():
+    return or_(ProductAlias.method.is_(None), ProductAlias.method != "matcher")
 
 
 def _targeted_candidate_ids(
@@ -2088,6 +2296,7 @@ def _targeted_candidate_ids(
                     ProductAlias.supplier_id == cluster.supplier_id,
                     ProductAlias.supplier_code_normalized == source.supplier_code,
                     ProductAlias.status != "superseded",
+                    _non_matcher_alias_clause(),
                 )
             ),
             0,
@@ -2109,6 +2318,7 @@ def _targeted_candidate_ids(
                     _active_product_clause(),
                     ProductAlias.supplier_code == source.ean,
                     ProductAlias.status != "superseded",
+                    _non_matcher_alias_clause(),
                 )
             ),
             1,
@@ -2130,6 +2340,7 @@ def _targeted_candidate_ids(
                 _active_product_clause(),
                 ProductAlias.normalized == source.normalized,
                 ProductAlias.status != "superseded",
+                _non_matcher_alias_clause(),
             )
         ),
         2,
@@ -2167,6 +2378,7 @@ def _targeted_candidate_ids(
                 _active_product_clause(),
                 ProductAlias.normalized.like(pattern),
                 ProductAlias.status != "superseded",
+                _non_matcher_alias_clause(),
             )
         )
         combined = sorted(set(ids) | set(alias_ids))
@@ -2197,6 +2409,63 @@ def _previous_matcher_report(db: Session) -> dict[str, Any]:
     return {}
 
 
+def full_rebuild_running() -> bool:
+    with _FULL_REBUILD_COUNT_LOCK:
+        return _FULL_REBUILD_COUNT > 0
+
+
+def queue_incremental_rebuild(invoice_ids: Iterable[int]) -> bool:
+    """Accoda/coalesce import arrivati durante un rebuild completo.
+
+    L'import non aspetta l'intero full: un worker attende la fine e poi
+    processa tutti gli invoice accodati in un unico incrementale.
+    """
+    ids = {int(item) for item in invoice_ids}
+    if not ids:
+        return False
+    with _PENDING_LOCK:
+        _PENDING_INVOICE_IDS.update(ids)
+        if _PENDING_WORKER_RUNNING.is_set():
+            return True
+        _PENDING_WORKER_RUNNING.set()
+
+    def _drain() -> None:
+        while True:
+            _FULL_REBUILD_DONE.wait()
+            with _PENDING_LOCK:
+                pending = sorted(_PENDING_INVOICE_IDS)
+                _PENDING_INVOICE_IDS.clear()
+                if not pending:
+                    _PENDING_WORKER_RUNNING.clear()
+                    return
+            try:
+                from .database import SessionLocal
+
+                db = SessionLocal()
+                try:
+                    rebuild_product_candidates(db, invoice_ids=pending)
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                    import logging
+
+                    logging.getLogger(__name__).exception(
+                        "Matcher identità prodotti: incrementale accodato non completato"
+                    )
+                finally:
+                    db.close()
+            except Exception:  # noqa: BLE001
+                import logging
+
+                logging.getLogger(__name__).exception(
+                    "Matcher identità prodotti: worker incrementale non completato"
+                )
+
+    threading.Thread(
+        target=_drain, name="eye-product-matcher-incremental", daemon=True
+    ).start()
+    return True
+
+
 def rebuild_product_candidates(
     db: Session,
     *,
@@ -2205,10 +2474,35 @@ def rebuild_product_candidates(
     commit: bool = True,
 ) -> dict[str, Any]:
     """Genera candidati shadow/on in modo deterministico e idempotente."""
-    with _REBUILD_LOCK:
-        return _rebuild_product_candidates_locked(
-            db, row_ids=row_ids, invoice_ids=invoice_ids, commit=commit
-        )
+    full = row_ids is None and invoice_ids is None
+    if not full and commit and invoice_ids is not None and full_rebuild_running():
+        # Import durante il full: accoda/coalesce invece di aspettare il
+        # lock per l'intera generazione completa.
+        queue_incremental_rebuild(invoice_ids)
+        return {
+            "mode": get_product_identity_mode(db),
+            "algorithm_version": ALGORITHM_VERSION,
+            "full": False,
+            "skipped": False,
+            "queued": True,
+            "signature_scope": "incremental",
+        }
+    if full:
+        global _FULL_REBUILD_COUNT
+        with _FULL_REBUILD_COUNT_LOCK:
+            _FULL_REBUILD_COUNT += 1
+            _FULL_REBUILD_DONE.clear()
+    try:
+        with _REBUILD_LOCK:
+            return _rebuild_product_candidates_locked(
+                db, row_ids=row_ids, invoice_ids=invoice_ids, commit=commit
+            )
+    finally:
+        if full:
+            with _FULL_REBUILD_COUNT_LOCK:
+                _FULL_REBUILD_COUNT -= 1
+                if _FULL_REBUILD_COUNT == 0:
+                    _FULL_REBUILD_DONE.set()
 
 
 def _rebuild_product_candidates_locked(
@@ -2242,7 +2536,10 @@ def _rebuild_product_candidates_locked(
     if mode == "off":
         return report
 
-    clusters, matches, protected_rows = _load_clusters(
+    # Firma sullo snapshot di lettura, prima di qualunque scrittura: non
+    # tiene il write lock SQLite durante la scansione completa.
+    full_input_signature = _input_signature(db, mode=mode) if full else None
+    clusters, matches, protected_rows, seed_source_keys = _load_clusters(
         db, row_ids=row_ids, invoice_ids=invoice_ids
     )
     report["clusters"] = len(clusters)
@@ -2333,15 +2630,16 @@ def _rebuild_product_candidates_locked(
             if candidate_product_ids
             else []
         )
+        review_source_keys = seed_source_keys | {
+            cluster.source_key for cluster in clusters
+        }
         review_items = (
             db.scalars(
                 select(ProductReviewItem).where(
-                    ProductReviewItem.source_key.in_(
-                        [cluster.source_key for cluster in clusters]
-                    )
+                    ProductReviewItem.source_key.in_(review_source_keys)
                 )
             ).all()
-            if clusters
+            if review_source_keys
             else []
         )
 
@@ -2361,19 +2659,41 @@ def _rebuild_product_candidates_locked(
         ):
             matcher_aliases_by_source[(alias.supplier_id, alias.normalized)].append(alias)
 
-    review_by_identity: dict[tuple[str, int], ProductReviewItem] = {}
-    for item in sorted(
-        review_items,
-        key=lambda value: (
-            0 if value.status in {"snoozed", "resolved", "dismissed"} else 1,
-            value.id,
-        ),
-    ):
+    # Riconcilia duplicati preesistenti stessa sorgente+candidato: resta
+    # l'identità umana (risolta/rimandata), gli open/applied duplicati
+    # diventano stale invece di restare aperti con impatto arbitrario.
+    review_groups: dict[tuple[str, int], list[ProductReviewItem]] = defaultdict(list)
+    for item in review_items:
         if item.candidate_product_id is not None:
-            review_by_identity.setdefault(
-                (item.source_key, item.candidate_product_id), item
-            )
-    review_by_fingerprint = {item.fingerprint: item for item in review_items}
+            review_groups[(item.source_key, item.candidate_product_id)].append(item)
+
+    def _review_keeper_key(item: ProductReviewItem):
+        status_rank = {
+            "resolved": 0,
+            "dismissed": 0,
+            "snoozed": 1,
+            "applied": 2,
+            "open": 3,
+            "stale": 4,
+        }.get(item.status, 5)
+        snoozed_until = item.snoozed_until or datetime.min
+        return (status_rank, -snoozed_until.toordinal(), item.id)
+
+    review_by_identity: dict[tuple[str, int], ProductReviewItem] = {}
+    for identity, items in review_groups.items():
+        keeper = sorted(items, key=_review_keeper_key)[0]
+        review_by_identity[identity] = keeper
+        for duplicate in items:
+            if duplicate is not keeper and duplicate.status in {"open", "applied"}:
+                duplicate.status = "stale"
+                duplicate.updated_at = datetime.now()
+                duplicate.version = int(duplicate.version or 1) + 1
+                report["review_items_stale"] += 1
+    review_by_fingerprint = {
+        item.fingerprint: item
+        for item in review_by_identity.values()
+        if item.fingerprint
+    }
     seen_identities: set[tuple[str, int]] = set()
     band_counts: Counter[str] = Counter()
     evaluated_clusters: list[tuple[SourceCluster, Candidate | None, ProductAlias | None]] = []
@@ -2381,32 +2701,41 @@ def _rebuild_product_candidates_locked(
     with db.no_autoflush:
         for cluster in clusters:
             candidate_ids, truncated = candidate_ids_by_cluster[cluster.source_key]
-            if truncated:
-                report["candidates_truncated_clusters"] += 1
             if len(candidate_ids) > 15:
                 # Pre-filtro economico: valuta in dettaglio solo i 15 più
-                # promettenti; il taglio è dichiarato e blocca auto_high.
-                def _cheap_key(product_id: int) -> tuple[int, Decimal, int]:
+                # promettenti; il taglio è dichiarato e blocca automatismi.
+                def _cheap_key(product_id: int):
                     attrs = attributes_by_id[product_id]
-                    aliases = aliases_by_product.get(product_id, [])
-                    strong = bool(
-                        attrs.normalized == cluster.normalized
-                        or attrs.signature == cluster.attributes.signature
-                        or (
-                            cluster.attributes.ean
-                            and attrs.ean == cluster.attributes.ean
-                        )
-                        or any(
+                    aliases = [
+                        alias
+                        for alias in aliases_by_product.get(product_id, [])
+                        if alias.method != "matcher"
+                    ]
+                    confirmed_code = any(
+                        alias.status == "confirmed"
+                        and cluster.supplier_code
+                        and alias.scope == "supplier"
+                        and alias.supplier_id == cluster.supplier_id
+                        and alias.supplier_code_normalized == cluster.supplier_code
+                        for alias in aliases
+                    )
+                    confirmed_exact = any(
+                        alias.status == "confirmed"
+                        and alias.normalized == cluster.normalized
+                        and _alias_scope_applies(alias, cluster.supplier_id)
+                        for alias in aliases
+                    )
+                    exact_rank = (
+                        3
+                        if attrs.normalized == cluster.normalized
+                        else 2
+                        if any(
                             alias.normalized == cluster.normalized
-                            or (
-                                cluster.supplier_code
-                                and alias.scope == "supplier"
-                                and alias.supplier_id == cluster.supplier_id
-                                and alias.supplier_code_normalized
-                                == cluster.supplier_code
-                            )
                             for alias in aliases
                         )
+                        else 1
+                        if attrs.signature == cluster.attributes.signature
+                        else 0
                     )
                     union = cluster.attributes.tokens | attrs.tokens
                     overlap = (
@@ -2414,10 +2743,16 @@ def _rebuild_product_candidates_locked(
                         / Decimal(len(union))
                         if union else Decimal("0")
                     )
-                    return (0 if strong else 1, -overlap, product_id)
+                    return (
+                        -(3 if confirmed_code else 2 if confirmed_exact else 0),
+                        -exact_rank,
+                        -overlap,
+                        product_id,
+                    )
 
                 candidate_ids = sorted(candidate_ids, key=_cheap_key)[:15]
                 truncated = True
+            if truncated:
                 report["candidates_truncated_clusters"] += 1
             evaluated = [
                 evaluate_candidate(
@@ -2476,24 +2811,31 @@ def _rebuild_product_candidates_locked(
             )
             evaluated_clusters.append((cluster, candidate, alias))
 
-        if full:
-            for item in review_items:
-                if (
-                    item.algorithm_version in _MATCHER_ALGORITHM_VERSIONS
-                    and item.status in {"open", "applied"}
-                    and (
-                        item.candidate_product_id is None
-                        or (item.source_key, item.candidate_product_id)
-                        not in seen_identities
-                    )
-                ):
-                    item.status = "stale"
-                    item.updated_at = datetime.now()
-                    item.version = int(item.version or 1) + 1
-                    report["review_items_stale"] += 1
+        # Full: tutti i casi non rigenerati sono stale. Incrementale: solo
+        # i casi delle sorgenti seme valutate (candidato sparito/unmatched,
+        # cambiato, protetto o escluso), senza toccare il resto della coda.
+        for item in review_items:
+            if (
+                item.algorithm_version in _MATCHER_ALGORITHM_VERSIONS
+                and item.status in {"open", "applied"}
+                and (full or item.source_key in seed_source_keys)
+                and (
+                    item.candidate_product_id is None
+                    or (item.source_key, item.candidate_product_id)
+                    not in seen_identities
+                )
+            ):
+                item.status = "stale"
+                item.updated_at = datetime.now()
+                item.version = int(item.version or 1) + 1
+                report["review_items_stale"] += 1
 
     # Un solo flush assegna gli id di alias/review nuovi prima dei match.
+    # Commit immediato: rilascia il write lock SQLite prima della fase
+    # match, così altri scrittori non aspettano l'intero rebuild.
     db.flush()
+    if commit:
+        db.commit()
 
     match_inserts: list[dict[str, Any]] = []
     match_updates: list[dict[str, Any]] = []
@@ -2564,6 +2906,10 @@ def _rebuild_product_candidates_locked(
                 )
                 report["row_matches_created_or_updated"] += 1
 
+    # Commit a blocchi: il write lock SQLite viene rilasciato tra un
+    # blocco e l'altro. Un'interruzione lascia stato parziale ma
+    # idempotente: la firma/report finali non vengono salvati e il
+    # controllo stale rigenera.
     for target_product_id, changed_row_ids in row_product_updates.items():
         for start in range(0, len(changed_row_ids), 1000):
             db.execute(
@@ -2573,16 +2919,22 @@ def _rebuild_product_candidates_locked(
                 )
                 .values(product_id=target_product_id)
             )
+            if commit:
+                db.commit()
     for start in range(0, len(match_inserts), 1000):
         db.execute(insert(InvoiceRowMatch), match_inserts[start : start + 1000])
+        if commit:
+            db.commit()
     for start in range(0, len(match_updates), 1000):
         db.execute(update(InvoiceRowMatch), match_updates[start : start + 1000])
+        if commit:
+            db.commit()
 
     report["candidates"] = dict(sorted(band_counts.items()))
     report["generated_at"] = datetime.now().isoformat(timespec="seconds")
     db.flush()
     if full:
-        report["input_signature"] = _input_signature(db, mode=mode)
+        report["input_signature"] = full_input_signature
         stored_report = {**report, "last_incremental": previous.get("last_incremental")}
     else:
         # Un incrementale non dichiara aggiornato l'intero database: la

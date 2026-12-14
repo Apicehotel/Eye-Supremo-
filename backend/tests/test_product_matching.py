@@ -1088,6 +1088,55 @@ def test_simulated_large_archive_performance_is_bounded(db):
     assert report["clusters"] == cluster_count
     # Soglia larga anti-regressione quadratica, non benchmark fragile.
     assert full_elapsed < 10
+    # Ranking: l'esatto vince sul quasi uguale con id minore anche con
+    # score cappato uguale; la seconda full diretta non crea churn.
+    matches = db.scalars(
+        select(InvoiceRowMatch).order_by(InvoiceRowMatch.invoice_row_id)
+    ).all()
+    assert [match.product_id for match in matches] == list(
+        range(1, cluster_count + 1)
+    )
+    versions = (
+        [match.version for match in matches],
+        [
+            item.version
+            for item in db.scalars(
+                select(ProductReviewItem).order_by(ProductReviewItem.id)
+            ).all()
+        ],
+        [
+            alias.version
+            for alias in db.scalars(
+                select(ProductAlias)
+                .where(ProductAlias.method == "matcher")
+                .order_by(ProductAlias.id)
+            ).all()
+        ],
+    )
+    rebuild_product_candidates(db)
+    db.expire_all()
+    assert versions == (
+        [
+            match.version
+            for match in db.scalars(
+                select(InvoiceRowMatch).order_by(InvoiceRowMatch.invoice_row_id)
+            ).all()
+        ],
+        [
+            item.version
+            for item in db.scalars(
+                select(ProductReviewItem).order_by(ProductReviewItem.id)
+            ).all()
+        ],
+        [
+            alias.version
+            for alias in db.scalars(
+                select(ProductAlias)
+                .where(ProductAlias.method == "matcher")
+                .order_by(ProductAlias.id)
+            ).all()
+        ],
+    )
 
     new_row = _row(
         db,
@@ -1102,3 +1151,319 @@ def test_simulated_large_archive_performance_is_bounded(db):
     incremental_elapsed = time.perf_counter() - started
     assert incremental["rows_evaluated"] == 2
     assert incremental_elapsed < 2
+
+
+def test_truncated_candidates_block_confirmed_alias_and_code(db):
+    supplier = _supplier(db)
+    exact_products = [_complete_product(db) for _ in range(51)]
+    _alias(db, exact_products[0], "Succo Marca Test fragola 200 ml x 1")
+    _alias(db, exact_products[-1], "Succo Marca Test fragola 200 ml x 1")
+    exact_row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
+
+    code_products = [
+        _product(db, f"Detersivo inventato {index} professionale")
+        for index in range(51)
+    ]
+    for index, product in enumerate(code_products):
+        confirmed = index in {0, len(code_products) - 1}
+        _alias(
+            db,
+            product,
+            product.nome_canonico,
+            scope="supplier",
+            supplier_id=supplier.id,
+            supplier_code="ABC1",
+            supplier_code_normalized="ABC1",
+            status="confirmed" if confirmed else "suggested",
+            confirmed=confirmed,
+        )
+    code_row = _row(
+        db,
+        supplier,
+        code_products[0].nome_canonico,
+        code="ABC1",
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    report = rebuild_product_candidates(db)
+    assert report["candidates_truncated_clusters"] == 2
+    for row in (exact_row, code_row):
+        db.refresh(row)
+        evidence = _evidence(_match(db, row))
+        assert row.product_id is None
+        assert evidence["band"] == "conflict"
+        assert evidence["candidates_truncated"] is True
+        assert "candidati_troncati" in evidence["hard_conflicts"]
+
+
+def test_ranking_confirmed_and_exact_beat_capped_near_equal(db):
+    supplier = _supplier(db)
+    near = _product(
+        db,
+        "Prodotto inventato 0 fragola 200 ml",
+        marca="Marca Test",
+        gusto="fragola",
+        contenuto_quantita=Decimal("200"),
+        contenuto_unita="ml",
+    )
+    exact = _product(
+        db,
+        "Prodotto inventato 1 fragola 200 ml",
+        marca="Marca Test",
+        gusto="fragola",
+        contenuto_quantita=Decimal("200"),
+        contenuto_unita="ml",
+    )
+    exact_row = _row(db, supplier, "Prodotto inventato 1 fragola 200 ml")
+
+    exact_complete = _complete_product(db)
+    confirmed = _complete_product(
+        db, "Succo Marca Test fragola 200 ml x 1 bis"
+    )
+    _alias(db, confirmed, "Succo Marca Test fragola 200 ml x 1")
+    confirmed_row = _row(
+        db,
+        supplier,
+        "Succo Marca Test fragola 200 ml x 1",
+        total="21.00",
+    )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    assert _match(db, exact_row).product_id == exact.id
+    assert _match(db, exact_row).product_id != near.id
+    db.refresh(confirmed_row)
+    assert confirmed_row.product_id == confirmed.id
+    assert confirmed_row.product_id != exact_complete.id
+    assert _evidence(_match(db, confirmed_row))["band"] == "confirmed"
+    assert "filled_now" not in _evidence(_match(db, confirmed_row))
+
+
+def test_extra_semantic_tokens_block_auto_high(db):
+    supplier = _supplier(db)
+    _complete_product(db)
+    rows = []
+    for index, word in enumerate(
+        [
+            "decaffeinato",
+            "surgelato",
+            "affumicato",
+            "piccante",
+            "stagionato",
+            "congelato",
+            "aromatizzato",
+            "dolce",
+        ]
+    ):
+        rows.append(
+            _row(
+                db,
+                supplier,
+                f"Succo Marca Test fragola {word} 200 ml x 1",
+                total=f"{30 + index}.00",
+            )
+        )
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    for row in rows:
+        db.refresh(row)
+        evidence = _evidence(_match(db, row))
+        assert row.product_id is None
+        assert evidence["band"] != "auto_high"
+        assert evidence["unmatched_tokens"]
+        assert "token_significativi_diversi" in evidence["conflicts"]
+
+
+def test_incremental_legacy_normalization_stale_and_duplicate_cases(db):
+    supplier = _supplier(db)
+    product = _complete_product(db)
+    rows = [
+        _row(
+            db,
+            supplier,
+            "Succo Marca Test fragola 200 ml x 1",
+            total="10.00",
+            invoice_date=date(2026, 1, index + 1),
+        )
+        for index in range(5)
+    ]
+    for index, row in enumerate(rows):
+        row.descrizione_normalizzata = "" if index < 3 else "versione vecchia"
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+    rebuild_product_candidates(db)
+    item = db.scalar(select(ProductReviewItem))
+    assert (item.impact_rows, item.impact_spend_eur) == (5, Decimal("50.00"))
+
+    new_row = _row(
+        db,
+        supplier,
+        "Succo Marca Test fragola 200 ml x 1",
+        total="7.00",
+        invoice_date=date(2026, 2, 1),
+    )
+    db.commit()
+    incremental = rebuild_product_candidates(db, invoice_ids=[new_row.invoice_id])
+    db.refresh(item)
+    assert incremental["rows_evaluated"] == 6
+    assert (item.impact_rows, item.impact_spend_eur) == (6, Decimal("57.00"))
+
+    # Duplicato open accanto a un caso snoozed: viene riconciliato stale.
+    item.status = "snoozed"
+    duplicate = ProductReviewItem(
+        fingerprint="d" * 64,
+        case_type=item.case_type,
+        source_key=item.source_key,
+        supplier_id=item.supplier_id,
+        candidate_product_id=item.candidate_product_id,
+        status="open",
+        impact_rows=999,
+        impact_spend_eur=Decimal("999.00"),
+        algorithm_version=ALGORITHM_VERSION,
+    )
+    db.add(duplicate)
+    db.commit()
+    another = _row(
+        db,
+        supplier,
+        "Succo Marca Test fragola 200 ml x 1",
+        total="8.00",
+        invoice_date=date(2026, 2, 2),
+    )
+    db.commit()
+    rebuild_product_candidates(db, invoice_ids=[another.invoice_id])
+    db.refresh(item)
+    db.refresh(duplicate)
+    assert item.status == "snoozed"
+    assert duplicate.status == "stale"
+
+    # Candidato sparito: anche l'incrementale chiude il vecchio caso.
+    item.status = "open"
+    product.status = "inactive"
+    db.commit()
+    last = _row(
+        db,
+        supplier,
+        "Succo Marca Test fragola 200 ml x 1",
+        total="9.00",
+        invoice_date=date(2026, 2, 3),
+    )
+    db.commit()
+    rebuild_product_candidates(db, invoice_ids=[last.invoice_id])
+    db.refresh(item)
+    assert item.status == "stale"
+    assert _evidence(_match(db, last))["band"] == "unmatched"
+
+
+def test_not_same_beyond_second_candidate_and_legacy_row_ids_api(db, client):
+    supplier = _supplier(db)
+    top = _complete_product(db)
+    _complete_product(db, "Succo Marca Test fragola 200 ml x 1 bis")
+    third = _complete_product(db, "Succo Marca Test fragola 200 ml x 1 tris")
+    db.add(
+        ProductRelationship(
+            source_product_id=top.id,
+            target_product_id=third.id,
+            relation_type="not_same",
+            status="confirmed",
+            method="human",
+        )
+    )
+    row = _row(db, supplier, "Succo Marca Test fragola 200 ml x 1")
+    set_product_identity_mode(db, "on")
+    db.commit()
+    rebuild_product_candidates(db)
+    db.refresh(row)
+    evidence = _evidence(_match(db, row))
+    assert row.product_id is None
+    assert evidence["band"] == "conflict"
+    assert "relazione_not_same" in evidence["hard_conflicts"]
+
+    item = db.scalar(select(ProductReviewItem))
+    reasons = json.loads(item.reasons_json)
+    reasons["row_ids"] = ["non-numerico", None, row.id, {"id": row.id}, True]
+    item.reasons_json = json.dumps(reasons)
+    db.commit()
+    detail = client.get(f"/api/eye/product-identity/review-queue/{item.id}")
+    assert detail.status_code == 200
+    assert [example["row_id"] for example in detail.json()["examples"]] == [row.id]
+
+
+def test_import_during_full_rebuild_is_queued_not_blocked(db, monkeypatch):
+    import threading
+
+    from app import product_matching
+    from app.database import SessionLocal
+
+    supplier = _supplier(db)
+    _complete_product(db)
+    set_product_identity_mode(db, "shadow")
+    db.commit()
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    original_locked = product_matching._rebuild_product_candidates_locked
+
+    def fake_full(_db, **kwargs):
+        if kwargs.get("invoice_ids") is not None:
+            return original_locked(_db, **kwargs)
+        entered.set()
+        assert release.wait(timeout=10)
+        return {"full": True, "queued": False}
+
+    monkeypatch.setattr(
+        product_matching, "_rebuild_product_candidates_locked", fake_full
+    )
+    full_db = SessionLocal()
+    thread = threading.Thread(
+        target=lambda: product_matching.rebuild_product_candidates(full_db),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert entered.wait(timeout=5)
+        started = time.perf_counter()
+        invoice = create_invoice(
+            db,
+            InvoiceIn(
+                supplier_id=supplier.id,
+                numero="TEST-QUEUED",
+                data=date(2026, 1, 10),
+                imponibile=Decimal("20"),
+                iva=Decimal("0"),
+                totale=Decimal("20"),
+                rows=[
+                    {
+                        "descrizione_originale": "Succo Marca Test fragola 200 ml x 1",
+                        "quantita": Decimal("1"),
+                        "unita_originale": "PZ",
+                        "prezzo_unitario": Decimal("20"),
+                        "totale_riga": Decimal("20"),
+                    }
+                ],
+            ),
+        )
+        elapsed = time.perf_counter() - started
+        assert elapsed < 2
+        row = db.scalar(
+            select(InvoiceRow).where(InvoiceRow.invoice_id == invoice.id)
+        )
+        assert _match(db, row) is None
+    finally:
+        release.set()
+        thread.join(timeout=5)
+        full_db.close()
+
+    # Il worker drena la coda dopo il full e genera il candidato.
+    deadline = time.perf_counter() + 5
+    match = None
+    while time.perf_counter() < deadline:
+        db.expire_all()
+        match = _match(db, row)
+        if match is not None:
+            break
+        time.sleep(0.05)
+    assert match is not None
+    assert _evidence(match)["band"] == "auto_high"
