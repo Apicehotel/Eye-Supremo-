@@ -32,6 +32,7 @@ from .models import (
 )
 from .normalization import normalize_row_price
 from .product_identity import identity_diagnostics
+from .product_identity_integration import identity_coverage_diagnostics
 from .product_matching import matcher_diagnostics
 
 HEADER_TOLERANCE_EUR = Decimal("0.02")
@@ -828,6 +829,11 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
                 "candidati deterministici Fase 1 PR 2; in shadow sono proposte "
                 "spiegabili senza riempimento product_id né effetti economici"
             ),
+            "product_identity_coverage": (
+                "Fase 1 PR 4: off=comportamento legacy; shadow=affidabilità ed esclusioni "
+                "dichiarate senza cambiare numeri economici; on=confronti solo confirmed/auto_high "
+                "e stessa unità, suggeriti/ignoti esclusi e dichiarati per righe e spesa"
+            ),
         },
         "summary": {
             "invoices": db.scalar(select(func.count()).select_from(Invoice)) or 0,
@@ -842,6 +848,7 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
         "product_identity": identity,
         "product_identity_foundation": identity_diagnostics(db),
         "product_identity_matcher": matcher_diagnostics(db),
+        "product_identity_coverage": identity_coverage_diagnostics(db),
         "descriptions": descriptions,
         "aliases": _aliases(db),
         "normalized_prices": _normalized_prices(db),
@@ -945,6 +952,41 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         for dimension, item in matcher.get("row_match_coverage", {}).items():
             add("product_identity_matcher", "row_match_coverage_rows", dimension, item.get("rows"))
             add("product_identity_matcher", "row_match_coverage_absolute_spend", dimension, item.get("absolute_spend_eur"), "EUR")
+    coverage_identity = report.get("product_identity_coverage", {})
+    if coverage_identity:
+        for metric in (
+            "mode", "economic_effect", "applied", "total_rows", "total_absolute_spend_eur",
+            "included_rows", "included_absolute_spend_eur", "confirmed_rows", "auto_high_rows",
+            "reliable_percent_rows", "reliable_percent_spend", "excluded_rows",
+            "excluded_absolute_spend_eur", "configs", "tracking",
+        ):
+            add("product_identity_coverage", metric, "", coverage_identity.get(metric), "%" if "percent" in metric else "EUR" if metric.endswith("_eur") else "")
+        for item in coverage_identity.get("by_state", []):
+            dimension = item.get("state")
+            for metric in ("rows", "percent_rows", "spend_eur", "absolute_spend_eur", "percent_spend"):
+                add("product_identity_coverage", f"by_state_{metric}", dimension, item.get(metric), "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
+        for item in coverage_identity.get("excluded", []):
+            add("product_identity_coverage", "excluded_rows", item.get("reason"), item.get("rows"))
+            add("product_identity_coverage", "excluded_absolute_spend", item.get("reason"), item.get("absolute_spend_eur"), "EUR")
+        aliases_identity = coverage_identity.get("aliases", {})
+        for metric in ("total", "with_supplier_code", "conflicts", "supplier_code_conflicts"):
+            add("product_identity_coverage", f"aliases_{metric}", "", aliases_identity.get(metric))
+        for dimension, value in aliases_identity.get("by_status", {}).items():
+            add("product_identity_coverage", "aliases_by_status", dimension, value)
+        for dimension, value in aliases_identity.get("by_scope", {}).items():
+            add("product_identity_coverage", "aliases_by_scope", dimension, value)
+        for dimension, value in coverage_identity.get("products", {}).get("by_status", {}).items():
+            add("product_identity_coverage", "products_by_status", dimension, value)
+        for dimension, value in coverage_identity.get("products", {}).get("by_identity_state", {}).items():
+            add("product_identity_coverage", "products_by_identity_state", dimension, value)
+        review_identity = coverage_identity.get("review_items", {})
+        for metric in ("total", "open_rows", "open_spend_eur"):
+            add("product_identity_coverage", f"review_{metric}", "", review_identity.get(metric), "EUR" if metric.endswith("_eur") else "")
+        for dimension, value in review_identity.get("by_status", {}).items():
+            add("product_identity_coverage", "review_by_status", dimension, value)
+        code_coverage = coverage_identity.get("supplier_code_coverage", {})
+        for metric in ("rows_with_code", "total_rows", "percent_rows"):
+            add("product_identity_coverage", f"supplier_code_{metric}", "", code_coverage.get(metric), "%" if metric.startswith("percent") else "")
     for key, value in report["descriptions"].items():
         add("descriptions", key, "", value)
     for key, value in report["aliases"].items():

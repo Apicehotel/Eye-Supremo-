@@ -88,7 +88,8 @@ def parse_order_workbook(content: bytes) -> dict:
     return {"movements": movements, "prices": prices, "invoices": invoices, "sheet": title}
 
 
-def build_sheet_views(data: dict, year: int | None = None) -> dict:
+def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict | None = None, identity_mode: str = "off") -> dict:
+    identity_by_key = identity_by_key or {}
     movements = data.get("movements") or []
     prices = data.get("prices") or []
     registry = data.get("invoices") or []
@@ -109,10 +110,20 @@ def build_sheet_views(data: dict, year: int | None = None) -> dict:
             "unit_price": unit_price, "quantity": m["quantity"], "original_unit": m["unit"], "original_description": m["article"],
         }) if unit_price else {}
         credit = m["document_type"].lower().startswith("nota") or m["quantity"] < 0
+        original_key = m["code"] or m["article"]
+        identity = identity_by_key.get(original_key)
         rows.append({
             **m, "date": used, "uses_invoice_date": not m["order_date"], "credit": credit,
             "unit_price": unit_price, "price_from_xml": price is not None,
             "normalized_price": normalized.get("normalized_price"), "normalized_unit": normalized.get("normalized_unit"),
+            "key": original_key,
+            "original_key": original_key,
+            "stable_key": original_key,
+            "proposed_key": (identity or {}).get("proposed_key") or original_key,
+            "canonical_name": (identity or {}).get("canonical_name"),
+            "product_id": (identity or {}).get("product_id"),
+            "product_uuid": (identity or {}).get("product_uuid"),
+            "identity": identity,
         })
 
     # Riepilogo per articolo (per codice, come il foglio).
@@ -124,6 +135,12 @@ def build_sheet_views(data: dict, year: int | None = None) -> dict:
         order_dates = sorted(i["order_date"] for i in items if i["order_date"])
         summary.append({
             "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
+            "key": code, "original_key": code, "stable_key": code,
+            "proposed_key": items[0].get("proposed_key") or code,
+            "canonical_name": items[0].get("canonical_name"),
+            "product_id": items[0].get("product_id"),
+            "product_uuid": items[0].get("product_uuid"),
+            "identity": items[0].get("identity"),
             "net_quantity": round(sum(i["quantity"] for i in items), 4),
             "credited_quantity": round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
             "rows": len(items),
@@ -139,7 +156,14 @@ def build_sheet_views(data: dict, year: int | None = None) -> dict:
         if not r["date"] or chosen is None or int(r["date"][:4]) != chosen:
             continue
         key = r["code"] or r["article"]
-        entry = grid.setdefault(key, {"code": r["code"], "article": r["article"], "unit": r["unit"], "days": {}, "prices": {}, "invoice_date_days": []})
+        entry = grid.setdefault(key, {
+            "code": r["code"], "article": r["article"], "unit": r["unit"], "days": {}, "prices": {}, "invoice_date_days": [],
+            "key": key, "original_key": key, "stable_key": key,
+            "proposed_key": r.get("proposed_key") or key,
+            "canonical_name": r.get("canonical_name"),
+            "product_id": r.get("product_id"), "product_uuid": r.get("product_uuid"),
+            "identity": r.get("identity"),
+        })
         entry["days"][r["date"]] = round(entry["days"].get(r["date"], 0) + r["quantity"], 4)
         if r["unit_price"] is not None:
             entry["prices"][r["date"]] = r["unit_price"]
@@ -192,6 +216,25 @@ def build_sheet_views(data: dict, year: int | None = None) -> dict:
     } for r in rows if r["uses_invoice_date"] or r["credit"]]
     verify_rows.sort(key=lambda r: (r["date_used"] or "", r["origin_row"]))
 
+    price_rows = []
+    for price in prices:
+        original_key = price.get("code") or price.get("description") or ""
+        identity = identity_by_key.get(original_key)
+        price_rows.append({
+            **price,
+            "key": original_key,
+            "original_key": original_key,
+            "stable_key": original_key,
+            "proposed_key": (identity or {}).get("proposed_key") or original_key,
+            "canonical_name": (identity or {}).get("canonical_name"),
+            "product_id": (identity or {}).get("product_id"),
+            "product_uuid": (identity or {}).get("product_uuid"),
+            "identity": identity,
+        })
+    identity_states: dict[str, int] = {}
+    for identity in identity_by_key.values():
+        state = (identity or {}).get("state") or "unknown"
+        identity_states[state] = identity_states.get(state, 0) + 1
     checks = {
         "distinct_articles": len(by_code), "movements": len(rows), "undated_movements": len(undated),
         "credit_notes": sum(1 for r in rows if r["document_type"].lower().startswith("nota")),
@@ -203,22 +246,34 @@ def build_sheet_views(data: dict, year: int | None = None) -> dict:
         "quantity_mismatches": mismatches,
         "not_available": [],
         "verify_rows": verify_rows,
+        "identity_mode": identity_mode,
+        "identity_states": identity_states,
+        "identity_confirmed_articles": identity_states.get("confirmed", 0),
+        "identity_suggested_articles": identity_states.get("suggested", 0),
+        "identity_unknown_articles": identity_states.get("unknown", 0),
+        "identity_conflict_articles": identity_states.get("conflict", 0),
     }
     rows.sort(key=lambda r: (r["date"] or "", r["article"].lower()))
     return {
         "source": "sheet", "movements": rows, "summary": summary,
         "deliveries": {"year": chosen, "years": years, "rows": delivery_rows},
-        "prices": prices, "invoices": invoice_rows, "xml_checks": missing_rows, "checks": checks,
+        "prices": price_rows, "invoices": invoice_rows, "xml_checks": missing_rows, "checks": checks,
+        "identity": {"mode": identity_mode, "applied": False, "states": identity_states},
     }
 
 
-def article_page(data: dict, code: str) -> dict:
-    views = build_sheet_views(data)
-    items = [m for m in views["movements"] if (m["code"] or m["article"]) == code]
+def article_page(data: dict, code: str, identity_by_key: dict | None = None, identity_mode: str = "off") -> dict:
+    views = build_sheet_views(data, identity_by_key=identity_by_key, identity_mode=identity_mode)
+    items = [m for m in views["movements"] if (m["code"] or m["article"]) == code or m.get("proposed_key") == code]
     if not items:
         return {"code": code, "movements": []}
     return {
         "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
+        "key": items[0].get("key"), "original_key": items[0].get("original_key"),
+        "stable_key": items[0].get("stable_key"), "proposed_key": items[0].get("proposed_key"),
+        "canonical_name": items[0].get("canonical_name"),
+        "product_id": items[0].get("product_id"), "product_uuid": items[0].get("product_uuid"),
+        "identity": items[0].get("identity"),
         "movements": items,
         "net_quantity": round(sum(i["quantity"] for i in items), 4),
         "credited_quantity": round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
@@ -257,11 +312,11 @@ def build_workbook(views: dict, supplier: str) -> bytes:
 
     mv = views["movements"]
     sheet("Dettaglio articoli",
-          ["Articolo (Descrizione)", "Quantità", "UM", "Data ordine", "Cod. articolo", "N. ordine", "N. fattura", "Data fattura", "Tipo documento", "Note"],
-          [[m["article"], m["quantity"], m["unit"], m.get("order_date"), m.get("code"), m.get("order_number"), m["invoice_number"], m.get("invoice_date") or m.get("date"), m["document_type"], m.get("note")] for m in mv], first=True)
+          ["Articolo (Descrizione)", "Quantità", "UM", "Data ordine", "Cod. articolo", "N. ordine", "N. fattura", "Data fattura", "Tipo documento", "Note", "Prodotto canonico", "Stato identità", "UUID prodotto"],
+          [[m["article"], m["quantity"], m["unit"], m.get("order_date"), m.get("code"), m.get("order_number"), m["invoice_number"], m.get("invoice_date") or m.get("date"), m["document_type"], m.get("note"), m.get("canonical_name"), (m.get("identity") or {}).get("state"), m.get("product_uuid")] for m in mv], first=True)
     sheet("Riepilogo per articolo",
-          ["Articolo (Descrizione)", "Cod. articolo", "UM", "Quantità totale (netta)", "di cui resi (note di credito)", "N. righe", "Primo ordine", "Ultimo ordine"],
-          [[r["article"], r.get("code"), r["unit"], r["net_quantity"], r["credited_quantity"], r["rows"], r["first_date"], r["last_date"]] for r in views["summary"]])
+          ["Articolo (Descrizione)", "Cod. articolo", "UM", "Quantità totale (netta)", "di cui resi (note di credito)", "N. righe", "Primo ordine", "Ultimo ordine", "Prodotto canonico", "Stato identità", "UUID prodotto"],
+          [[r["article"], r.get("code"), r["unit"], r["net_quantity"], r["credited_quantity"], r["rows"], r["first_date"], r["last_date"], r.get("canonical_name"), (r.get("identity") or {}).get("state"), r.get("product_uuid")] for r in views["summary"]])
 
     # Consegne giornaliere: una colonna per giorno dell'anno, sotto ogni articolo la riga del prezzo.
     deliveries = views["deliveries"]

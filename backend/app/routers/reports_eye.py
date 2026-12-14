@@ -15,8 +15,15 @@ from ..normalization import fill_normalized_price, normalize_text
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product, set_user_groups
 from ..product_variants import annotate_variants, sort_variants, variant_info
 from ..product_taxonomy import is_catalog_product, is_family_match, is_product_search_match, merge_product_catalog, search_terms
-from ..product_identity import identity_write_lock
+from ..product_identity import get_product_identity_mode, identity_write_lock
 from ..product_identity_import import import_legacy_product_identity
+from ..product_identity_integration import (
+    config_for_product_or_row,
+    identity_mode_semantics,
+    reliability_summary,
+    resolve_product_reference,
+    stable_product_configs,
+)
 from ..report_service import historical_product_report, local_variant_matches, report_from_entries
 
 log = logging.getLogger(__name__)
@@ -28,18 +35,68 @@ def _with_variants(items):
 
 
 
+def _central_report_identity(db: Session, rows: list[dict], *, product_name: str | None = None) -> dict:
+    """Identità dichiarata per fallback centrale per nome.
+
+    Finché il centrale non persiste UUID/stato, il fallback resta per nome e
+    viene dichiarato non verificato: non viene presentato come affidabile.
+    Se le righe portano già il contratto ``product_identity``, l'affidabilità
+    viene calcolata da quello.
+    """
+    mode = get_product_identity_mode(db)
+    if mode == "off":
+        return {**identity_mode_semantics(mode), "applied": False, "source": "central_name"}
+    entries = []
+    for row in rows:
+        contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else {}
+        verified = bool(contract.get("reliable") and contract.get("product_uuid"))
+        entries.append({
+            "spend_eur": row.get("line_total") or row.get("totale_riga") or row.get("spend_eur") or 0,
+            "identity": {
+                "state": contract.get("match_band") or contract.get("match_status") or "unknown",
+                "would_include_in_on": verified,
+                "exclusion_reason": None if verified else "central_identity_unverified",
+            },
+        })
+    product = resolve_product_reference(db, source_name=product_name) if product_name else None
+    return {
+        **reliability_summary(entries, mode=mode),
+        "source": "central_name",
+        "fallback": "canonical_name",
+        "product_id": product.id if product else None,
+        "product_uuid": product.uuid if product else None,
+        "canonical_name": product.nome_canonico if product else product_name,
+        "identity_state": product.identity_state if product else None,
+    }
+
+
 @router.get("/reports/history-product")
-async def history_product(q: str = Query(min_length=1, max_length=180), db: Session = Depends(get_db)):
-    result = historical_product_report(db, q)
+async def history_product(
+    q: str = Query(min_length=1, max_length=180),
+    product_uuid: str | None = Query(default=None, max_length=64),
+    product_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    result = historical_product_report(db, q, product_uuid=product_uuid, product_id=product_id)
     # Family searches must pass through the same semantic guards for both the
     # local database and the central catalogue. Otherwise an old local broad
     # match could reintroduce ``lampada`` when the user asked for ``lampadine``.
     normalized_query = q.strip().lower()
-    if result.get("summary") and normalized_query not in {"lampadine", "a4", "carta a4", "acqua"}:
+    mode = get_product_identity_mode(db)
+    if mode == "on" and len(result.get("identity_matches") or []) > 1:
+        return {**result, "summary": None, "suppliers": [], "dates": [], "matches": sort_variants(result["identity_matches"], name_key="canonical_name")}
+    if result.get("summary") and not (product_uuid or product_id) and normalized_query not in {"lampadine", "a4", "carta a4", "acqua"}:
         # Gusti o formati diversi non vanno mescolati in un solo storico: prima si sceglie la variante.
         variants = local_variant_matches(result)
         if variants:
             return {**result, "summary": None, "suppliers": [], "dates": [], "matches": sort_variants(variants, name_key="canonical_name")}
+        return result
+    if mode == "on" and (result.get("identity_matches") or result.get("excluded_identity_points")):
+        # Identità locale risolta ma nessuna riga affidabile: dichiaralo,
+        # senza sostituire silenziosamente il confronto con righe centrali
+        # per nome non verificate.
+        if len(result.get("identity_matches") or []) > 1:
+            return {**result, "matches": sort_variants(result["identity_matches"], name_key="canonical_name")}
         return result
     if q.strip().lower() in {"a4", "carta a4"}:
         search_queries = [q]
@@ -61,7 +118,7 @@ async def history_product(q: str = Query(min_length=1, max_length=180), db: Sess
                 continue
             entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": str(row.get("normalized_unit") or row.get("original_unit") or "unità").lower(), "date": row.get("invoice_date"), "price": float(price), "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "description": row.get("original_description") or q})
         note = "Confronto famiglia Acqua: sono incluse le righe acqua compatibili di tutti i fornitori." if q.strip().lower() == "acqua" else "Confronto famiglia A4: sono incluse le righe prodotto A4 di tutti i fornitori."
-        family_report = report_from_entries(q, entries, product=q.strip().upper(), manufacturers=[], note=note)
+        family_report = report_from_entries(q, entries, product=q.strip().upper(), manufacturers=[], note=note, identity=_central_report_identity(db, list(merged_matches.values()), product_name=q.strip()))
         if family_report:
             return family_report
     # Local-first installations may have no Invoice rows while the shared
@@ -123,11 +180,11 @@ async def history_product(q: str = Query(min_length=1, max_length=180), db: Sess
                 price = float(row["unit_price"]) / pieces
                 unit = configured_unit
             entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("id"), "description": product_name})
-        built = report_from_entries(q, entries, product=product_name, manufacturers=[], note="Storico costruito direttamente sulle righe fattura centrali.")
+        built = report_from_entries(q, entries, product=product_name, manufacturers=[], note="Storico costruito direttamente sulle righe fattura centrali; identità locale non verificata.", identity=_central_report_identity(db, rows, product_name=product_name))
         if built:
             return built
         return result
-    matches = [{"canonical_name": x.get("nome_canonico"), "canonical_names": x.get("canonical_names") or [x.get("nome_canonico")], "brand": x.get("marca"), "purchases": x.get("purchases"), "avg_price": x.get("avg_price"), "recognition": x.get("recognition")} for x in page.get("items", []) if x.get("nome_canonico")]
+    matches = [{"canonical_name": x.get("nome_canonico"), "canonical_names": x.get("canonical_names") or [x.get("nome_canonico")], "brand": x.get("marca"), "purchases": x.get("purchases"), "avg_price": x.get("avg_price"), "recognition": x.get("recognition"), "identity": x.get("identity") or _central_report_identity(db, [], product_name=x.get("nome_canonico")), "product_uuid": (x.get("identity") or {}).get("product_uuid")} for x in page.get("items", []) if x.get("nome_canonico")]
     matches = sort_variants(annotate_variants(matches, name_key="canonical_name"), name_key="canonical_name")
     # A one-word family search (for example "acqua") is intentionally not
     # collapsed into the first catalogue row: let the user choose the exact
@@ -161,26 +218,21 @@ async def history_product(q: str = Query(min_length=1, max_length=180), db: Sess
             price = float(row["unit_price"]) / pieces
             unit = "pz"
         entries.append({"supplier": str(row.get("supplier_name") or "Fornitore"), "unit": unit, "date": row.get("invoice_date"), "price": price, "quantity": row.get("quantity"), "invoice": row.get("invoice_number"), "invoice_id": row.get("source_hash") or row.get("invoice_id"), "description": product["nome_canonico"]})
-    built = report_from_entries(q, entries, product=product["nome_canonico"], manufacturer=product.get("marca"), note="I confronti tra fornitori usano solo prezzi con la stessa unità normalizzata.")
+    built = report_from_entries(q, entries, product=product["nome_canonico"], manufacturer=product.get("marca"), note="Fallback centrale per nome: identità locale dichiarata separatamente; confronti solo stessa unità.", identity=_central_report_identity(db, history, product_name=product["nome_canonico"]))
     return built or result
 
 
 
 def _product_configs(db: Session) -> dict:
-    row = db.get(AppSetting, "product_configs")
-    try:
-        configs = json.loads(row.value) if row and row.value else {}
-    except (TypeError, ValueError):
-        log.warning("Configurazioni prodotto (product_configs) non leggibili: ignorate", exc_info=True)
-        return {}
-    return configs if isinstance(configs, dict) else {}
+    return stable_product_configs(db)
 
 
 def _normalization_config(db: Session, names: list[str]) -> tuple[float | None, str]:
-    """Pezzi per confezione e unità di normalizzazione configurati a mano per uno dei nomi dati."""
+    """Pezzi/unità da configurazione stabile per prodotto, poi fallback nome."""
     configs = _product_configs(db)
     for name in names:
-        config = configs.get(name)
+        product = resolve_product_reference(db, source_name=name)
+        config = config_for_product_or_row(db, configs, product=product, description=name)
         value = config.get("pieces_per_pack") if isinstance(config, dict) else None
         if value and float(value) > 0:
             return float(value), str(config.get("normalization_unit") or "pz")

@@ -791,6 +791,14 @@ def _resolve_product_by_name(
     return None, "non_trovato"
 
 
+def _resolve_stable_product_key(db: Session, source: str) -> Product | None:
+    if not source.startswith("product:"):
+        return None
+    product = db.scalar(select(Product).where(Product.uuid == source.removeprefix("product:")))
+    active = resolve_active_product(db, product) if product else None
+    return active if active is not None and active.status == "active" else None
+
+
 def _decimal_or_none(value: object) -> Decimal | None:
     if value is None or value == "":
         return None
@@ -824,18 +832,31 @@ def _import_configs(
         if not isinstance(value, dict):
             resolutions[source] = (None, "valore_non_valido", value)
             continue
-        # Solo source_name risolve: configured_name è un'etichetta, non identità.
-        product, reason = _resolve_product_by_name(db, candidates_by_name, source)
+        # Chiave stabile product:<uuid> (PR 4) oppure source_name legacy:
+        # configured_name resta un'etichetta, non identità.
+        product = _resolve_stable_product_key(db, source)
+        reason = None if product is not None else "non_trovato"
+        if product is None and not source.startswith("product:"):
+            product, reason = _resolve_product_by_name(db, candidates_by_name, source)
         resolutions[source] = (product, reason, value)
         if product is not None:
             claims[product.id].append(source)
 
+    stable_claims = {
+        product.id: source
+        for source, (product, _reason, _value) in resolutions.items()
+        if product is not None and source.startswith("product:")
+    }
     for source, (product, reason, value) in resolutions.items():
         if product is None:
             stats["unresolved"] += 1
             unresolved["product_configs"].append({"source_name": source, "reason": reason})
             continue
-        if len(claims[product.id]) > 1:
+        if product.id in stable_claims and source != stable_claims[product.id]:
+            # Stessa configurazione dichiarata anche col nome legacy/corrente:
+            # vince la chiave stabile, senza conflitto né doppia scrittura.
+            continue
+        if len(claims[product.id]) > 1 and product.id not in stable_claims:
             stats["unresolved"] += 1
             unresolved["product_configs"].append(
                 {"source_name": source, "reason": "prodotto_gia_configurato_da_altra_sorgente"}
@@ -866,6 +887,10 @@ def _import_configs(
             config.version = 1 if is_new else int(config.version or 1) + 1
         stats["resolved"] += 1
     for config in db.scalars(select(ProductConfig)).all():
+        product = db.get(Product, config.product_id)
+        stable_key = f"product:{product.uuid}" if product and product.uuid else None
+        if stable_key and stable_key in present_sources:
+            continue
         if config.source_name_legacy and config.source_name_legacy not in present_sources:
             db.delete(config)
     db.flush()
@@ -891,17 +916,27 @@ def _import_tracking(
     for source_name, value in raw.items():
         source = str(source_name)
         enabled = bool(value.get("enabled")) if isinstance(value, dict) else bool(value)
-        product, reason = _resolve_product_by_name(db, candidates_by_name, source)
+        product = _resolve_stable_product_key(db, source)
+        reason = None if product is not None else "non_trovato"
+        if product is None and not source.startswith("product:"):
+            product, reason = _resolve_product_by_name(db, candidates_by_name, source)
         resolutions[source] = (product, reason, enabled)
         if product is not None:
             claims[product.id].append(source)
 
+    stable_claims = {
+        product.id: source
+        for source, (product, _reason, _enabled) in resolutions.items()
+        if product is not None and source.startswith("product:")
+    }
     for source, (product, reason, enabled) in resolutions.items():
         if product is None:
             stats["unresolved"] += 1
             unresolved["product_tracking"].append({"source_name": source, "reason": reason})
             continue
-        if len(claims[product.id]) > 1:
+        if product.id in stable_claims and source != stable_claims[product.id]:
+            continue
+        if len(claims[product.id]) > 1 and product.id not in stable_claims:
             stats["unresolved"] += 1
             unresolved["product_tracking"].append(
                 {"source_name": source, "reason": "prodotto_gia_monitorato_da_altra_sorgente"}
@@ -924,6 +959,10 @@ def _import_tracking(
             tracking.version = 1 if is_new else int(tracking.version or 1) + 1
         stats["resolved"] += 1
     for tracking in db.scalars(select(ProductTracking)).all():
+        product = db.get(Product, tracking.product_id)
+        stable_key = f"product:{product.uuid}" if product and product.uuid else None
+        if stable_key and stable_key in present_sources:
+            continue
         if tracking.source_name_legacy and tracking.source_name_legacy not in present_sources:
             db.delete(tracking)
     db.flush()

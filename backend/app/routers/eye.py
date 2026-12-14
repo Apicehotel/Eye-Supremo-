@@ -29,6 +29,13 @@ from ..models import (
 )
 from ..normalization import normalize_text
 from ..product_identity import get_product_identity_mode, visible_products_clause
+from ..product_identity_integration import (
+    identity_mode_semantics,
+    load_row_identities,
+    product_identity_payloads,
+    resolve_product_reference,
+    row_identity_payload,
+)
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
                                 normalized_source, parse_review_document, review_identity, split_review_blocks)
 from ..sync_service import push_to_supabase, sync_configuration
@@ -822,6 +829,20 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
     try:
         detail = await central_product_detail(canonical_name)
         if detail.get("product"):
+            db = SessionLocal()
+            try:
+                mode = get_product_identity_mode(db)
+                product = resolve_product_reference(db, source_name=canonical_name)
+                if product is not None and mode != "off":
+                    identity = product_identity_payloads(db, [product.id], mode=mode, include_aliases=True).get(product.id)
+                    detail["identity"] = identity
+                    detail["aliases"] = (identity or {}).get("aliases", [])
+                    detail["product"] = {**detail["product"], "product_id": product.id, "product_uuid": product.uuid, "identity_state": product.identity_state}
+                else:
+                    detail["identity"] = {**identity_mode_semantics(mode), "applied": mode == "on", "state": "unknown" if mode != "off" else "legacy", "source": "central_name", "fallback": "canonical_name"}
+                detail["source"] = "central"
+            finally:
+                db.close()
             return detail
     except Exception:
         pass
@@ -837,11 +858,23 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
             for candidate in candidates
             if candidate.source not in {"legacy_group", "review_queue"} or get_product_identity_mode(db) == "on"
         ]
-        product = visible_candidates[0] if visible_candidates else None
+        product = visible_candidates[0] if visible_candidates else resolve_product_reference(db, source_name=canonical_name)
+        if product is not None and product.source in {"legacy_group", "review_queue"} and get_product_identity_mode(db) != "on":
+            product = None
         if not product:
             raise HTTPException(404, "Prodotto non trovato nella cache locale")
+        mode = get_product_identity_mode(db)
         history = db.execute(select(InvoiceRow, Invoice, Supplier).select_from(InvoiceRow).join(Invoice, InvoiceRow.invoice_id == Invoice.id).join(Supplier, Invoice.supplier_id == Supplier.id).where(InvoiceRow.product_id == product.id).order_by(Invoice.data)).all()
-        return {"offline": True, "product": {"nome_canonico": product.nome_canonico, "categoria": product.categoria, "marca": product.marca, "unita_base": product.unita_base}, "history": [{"date": i.data.isoformat(), "supplier": s.ragione_sociale, "quantity": float(r.quantita), "price": float(r.prezzo_unitario), "normalized_price": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id} for r, i, s in history]}
+        identities = load_row_identities(db, [r.id for r, _i, _s in history]) if mode != "off" else {}
+        identity = product_identity_payloads(db, [product.id], mode=mode, include_aliases=True).get(product.id)
+        history_items = []
+        for r, i, s in history:
+            item = {"date": i.data.isoformat(), "supplier": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": float(r.quantita), "price": float(r.prezzo_unitario), "normalized_price": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id, "row_id": r.id}
+            if mode != "off":
+                match, matched_product = identities.get(r.id, (None, None))
+                item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product or product, supplier=s)
+            history_items.append(item)
+        return {"offline": True, "source": "local", "identity": identity, "aliases": (identity or {}).get("aliases", []), "product": {"nome_canonico": product.nome_canonico, "categoria": product.categoria, "marca": product.marca, "unita_base": product.unita_base, "product_id": product.id, "product_uuid": product.uuid, "identity_state": product.identity_state}, "history": history_items}
     finally:
         db.close()
 
@@ -932,11 +965,11 @@ async def central_supplier_orders(supplier: str = Query(..., min_length=1), year
     """Ordini del fornitore: dal foglio caricato se c'è, altrimenti dalle fatture in cache del PC."""
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
-    from ..supplier_orders import supplier_orders
+    from ..supplier_orders import sheet_identity_map, supplier_orders
     from ..supplier_order_sheet import build_sheet_views
     sheet = await _shared_sheet(db, supplier)
     if sheet:
-        return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year)}
+        return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db))}
     return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year))}
 
 
@@ -977,11 +1010,12 @@ async def export_supplier_orders(supplier: str = Query(..., min_length=1), year:
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
     from fastapi.responses import Response
+    from ..supplier_orders import sheet_identity_map
     from ..supplier_order_sheet import build_sheet_views, build_workbook
     sheet = await _shared_sheet(db, supplier)
     if not sheet:
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
-    content = build_workbook(build_sheet_views(sheet["data"], year), supplier)
+    content = build_workbook(build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db)), supplier)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", supplier).strip("_") or "fornitore"
     return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="Ordini_{safe}.xlsx"'})
 
@@ -990,11 +1024,12 @@ async def export_supplier_orders(supplier: str = Query(..., min_length=1), year:
 async def central_supplier_order_article(supplier: str = Query(..., min_length=1), code: str = Query(..., min_length=1), role: str = Depends(current_role), db: Session = Depends(get_db)):
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
+    from ..supplier_orders import sheet_identity_map
     from ..supplier_order_sheet import article_page
     sheet = await _shared_sheet(db, supplier)
     if not sheet:
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
-    return article_page(sheet["data"], code)
+    return article_page(sheet["data"], code, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db))
 
 
 @router.get("/central/sync/status")

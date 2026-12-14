@@ -15,6 +15,7 @@ from .database import SessionLocal
 from .eye_services import invoice_search_summary, review_rankings
 from .model_layers import AiRuntime, generate_with_layers, resolve_ai_runtime
 from .models import CentralInvoiceCache, Hotel, Invoice, Review, Room, Supplier
+from .product_identity import get_product_identity_mode
 from .report_service import _cache_complete, historical_product_report
 from .review_cache import cached_review_search
 from .product_taxonomy import (
@@ -355,6 +356,9 @@ def _map_cache_item(item: dict[str, Any], *, source: str) -> dict[str, Any]:
         "unit": item.get("normalized_unit") or item.get("original_unit") or item.get("unit"),
         "analysis_status": item.get("analysis_status") or "product",
         "source": source,
+        "supplier_code": item.get("supplier_code") or item.get("codice_articolo_fornitore"),
+        "identity": item.get("identity"),
+        "product_identity": item.get("product_identity"),
     }
 
 
@@ -377,8 +381,23 @@ def _filter_product_rows(rows: list[dict[str, Any]], product_needle: str) -> lis
     return out
 
 
-def _report_from_rows(rows: list[dict[str, Any]], product_needle: str) -> dict[str, Any] | None:
-    """Storico fornitori costruito dalle righe trovate (cache/centrale), non solo da InvoiceRow locali."""
+def _row_identity_reliable(row: dict[str, Any]) -> bool:
+    identity = row.get("identity") if isinstance(row.get("identity"), dict) else {}
+    if identity.get("reliable") and identity.get("product_uuid"):
+        return True
+    contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else {}
+    return bool(contract.get("reliable") and contract.get("product_uuid"))
+
+
+def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identity_mode: str = "off") -> dict[str, Any] | None:
+    """Storico fornitori costruito dalle righe trovate (cache/centrale), non solo da InvoiceRow locali.
+
+    In modalità identità ``on`` questo percorso alternativo non deve aggirare
+    il gate del report storico: entrano solo righe locali affidabili o righe
+    cache/centrali con contratto identità affidabile.
+    """
+    if identity_mode == "on":
+        rows = [row for row in rows if _row_identity_reliable(row)]
     priced: list[dict[str, Any]] = []
     for row in rows:
         price = row.get("normalized_price")
@@ -393,6 +412,13 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str) -> dict[s
         priced.append({**row, "_price": price_f})
     if not priced:
         return None
+    if identity_mode == "on":
+        unit_counts: dict[str, int] = {}
+        for row in priced:
+            unit = str(row.get("unit") or "pz").lower()
+            unit_counts[unit] = unit_counts.get(unit, 0) + 1
+        dominant_unit = max(unit_counts, key=lambda unit: unit_counts[unit])
+        priced = [row for row in priced if str(row.get("unit") or "pz").lower() == dominant_unit]
 
     by_supplier: dict[str, list[dict[str, Any]]] = {}
     for row in priced:
@@ -506,7 +532,7 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
                 report = historical_product_report(db, search_query, limit=ASK_HISTORY_LIMIT)
             except Exception:
                 report = None
-            row_report = _report_from_rows(all_rows, product_needle) if all_rows else None
+            row_report = _report_from_rows(all_rows, product_needle, identity_mode=get_product_identity_mode(db)) if all_rows else None
             if not (report and report.get("summary")):
                 report = row_report
             elif row_report and row_report.get("suppliers"):

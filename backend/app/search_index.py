@@ -2,8 +2,15 @@ import re
 from rapidfuzz import fuzz
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.orm import Session, selectinload
-from .models import Invoice, InvoiceRow, Supplier
+from .models import Invoice, InvoiceRow, InvoiceRowMatch, Supplier
 from .normalization import normalize_text
+from .product_identity import get_product_identity_mode
+from .product_identity_integration import (
+    identity_search_candidates,
+    identity_mode_semantics,
+    load_row_identities,
+    row_identity_payload,
+)
 from .eye_services import row_visible_to_role
 from .product_taxonomy import (
     QUESTION_FILLERS,
@@ -88,8 +95,8 @@ def _base_stmt():
     )
 
 
-def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier) -> dict:
-    return {
+def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier, identity: dict | None = None) -> dict:
+    result = {
         "row_id": row.id,
         "invoice_id": inv.id,
         "invoice": inv.numero,
@@ -103,6 +110,15 @@ def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier) -> dict:
         "unit": row.unita_normalizzata,
         "analysis_status": row.policy.analysis_status if row.policy else "product",
     }
+    if identity is not None:
+        result.update({
+            "supplier_id": supplier.id,
+            "supplier_code": row.codice_articolo_fornitore,
+            "product_id": identity.get("product_id"),
+            "product_uuid": identity.get("product_uuid"),
+            "identity": identity,
+        })
+    return result
 
 
 def _product_match_clauses(needle: str):
@@ -138,6 +154,46 @@ def _product_match_clauses(needle: str):
             )
         )
     return clauses
+
+
+def _identity_candidate_rows(db: Session, query: str, year: str | None):
+    """Righe aggiuntive in modalità on da alias/nome/codice fornitore.
+
+    Un codice trova solo righe dello stesso fornitore dell'alias confermato
+    (o suggerito, etichettato come tale): codici uguali di fornitori diversi
+    restano separati. Alias rifiutati non sono candidati.
+    """
+    candidates = identity_search_candidates(db, query, limit=100)
+    if not candidates:
+        return [], {}
+    clauses = []
+    reasons: dict[int, dict] = {}
+    for candidate in candidates:
+        reasons.setdefault(candidate["product_id"], candidate)
+        alias = candidate.get("alias")
+        match_clause = InvoiceRow.id.in_(
+            select(InvoiceRowMatch.invoice_row_id).where(
+                InvoiceRowMatch.product_id == candidate["product_id"],
+                InvoiceRowMatch.status.in_(("confirmed", "auto_high", "suggested")),
+            )
+        )
+        if alias is not None and alias.scope == "supplier" and alias.supplier_id:
+            # Alias/codice di fornitore: mai righe di altri fornitori, anche
+            # se abbinate allo stesso prodotto canonico.
+            supplier_clauses = [match_clause]
+            if alias.supplier_code_normalized:
+                supplier_clauses.append(InvoiceRow.codice_articolo_normalizzato == alias.supplier_code_normalized)
+            if alias.normalized:
+                supplier_clauses.append(InvoiceRow.descrizione_normalizzata == alias.normalized)
+            clauses.append(and_(Invoice.supplier_id == alias.supplier_id, or_(*supplier_clauses)))
+            continue
+        clauses.append(match_clause)
+        if alias is not None and alias.normalized and alias.scope == "global":
+            clauses.append(InvoiceRow.descrizione_normalizzata == alias.normalized)
+    stmt = _base_stmt().where(or_(*clauses))
+    if year:
+        stmt = stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
+    return db.execute(stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())).all(), reasons
 
 
 def _collect_all_matches(
@@ -216,11 +272,32 @@ def _collect_all_matches(
         ]
         rows = [x for score, x in sorted(ranked, key=lambda z: z[0], reverse=True) if score >= 55]
 
+    mode = get_product_identity_mode(db)
+    candidate_reasons: dict[int, dict] = {}
+    if mode == "on":
+        identity_rows, candidate_reasons = _identity_candidate_rows(db, query, year)
+        seen_row_ids = {row.id for row, _inv, _supplier in rows}
+        rows = list(rows) + [item for item in identity_rows if item[0].id not in seen_row_ids]
+
+    identities = load_row_identities(db, [row.id for row, _inv, _supplier in rows]) if mode != "off" else {}
     result: list[dict] = []
     for row, inv, supplier in rows:
         if not row_visible_to_role(db, role_name, row, supplier):
             continue
-        result.append(_serialize_row(row, inv, supplier))
+        identity = None
+        if mode != "off":
+            match, product = identities.get(row.id, (None, None))
+            identity = row_identity_payload(mode=mode, row=row, match=match, product=product, supplier=supplier)
+            candidate = candidate_reasons.get(identity.get("product_id"))
+            if candidate:
+                identity["search_reason"] = candidate["reason"]
+                identity["search_rank"] = candidate["rank"]
+        result.append(_serialize_row(row, inv, supplier, identity))
+    if mode == "on":
+        # Affidabili prima, poi suggeriti, poi ignoti; a parità resta
+        # l'ordine legacy per data. Shadow non riordina nulla.
+        rank = {"confirmed": 0, "auto_high": 1, "suggested": 2}
+        result.sort(key=lambda item: rank.get((item.get("identity") or {}).get("state"), 3))
     # Diversifica: un fornitore con mille bomboloni non occupa tutta la prima pagina.
     return diversify_by_supplier(result, supplier_key="supplier")
 
@@ -254,8 +331,14 @@ def invoice_search_page(
     limit = max(1, int(limit or 50))
     page = records[offset: offset + limit]
     suppliers = supplier_breakdown(records, supplier_key="supplier")
+    mode = get_product_identity_mode(db)
+    identity_counts: dict[str, int] = {}
+    for record in records:
+        state = (record.get("identity") or {}).get("state") or "legacy"
+        identity_counts[state] = identity_counts.get(state, 0) + 1
     return {
         "query": query,
+        "identity": {**identity_mode_semantics(mode), "counts": identity_counts},
         "summary": invoice_search_summary(records),
         "results": page,
         "count": len(page),
