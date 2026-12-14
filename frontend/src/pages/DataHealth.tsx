@@ -226,7 +226,7 @@ function downloadBlob(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-export default function DataHealth() {
+export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
   const [data, setData] = useState<Health>();
   const [quality, setQuality] = useState<DataQuality>();
   const [error, setError] = useState("");
@@ -341,7 +341,7 @@ export default function DataHealth() {
 
         <section className="dashboard-grid data-health-columns">
           <article className="panel">
-            <div className="panel-title"><h2>Identità prodotti</h2><Status tone={quality.product_identity.without_product_id.rows ? "warn" : "ok"}>{percent(quality.product_identity.with_product_id.percent_rows)} collegato</Status></div>
+            <div className="panel-title"><h2>Identità prodotti</h2>{go&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={quality.product_identity.without_product_id.rows ? "warn" : "ok"}>{percent(quality.product_identity.with_product_id.percent_rows)} collegato</Status></div>
             <div className="health-list">
               <div><span>Righe prodotto</span><b>{number(quality.product_identity.total_product_rows)}</b></div>
               <div><span>Spesa righe prodotto</span><b>{euro(quality.product_identity.total_product_spend_eur)}</b></div>

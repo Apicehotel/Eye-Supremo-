@@ -494,7 +494,7 @@ def test_create_invoice_shadow_generates_candidate_without_product_id(db):
     assert _evidence(_match(db, row))["band"] == "auto_high"
 
 
-def test_read_only_api_and_diagnostics(db, client):
+def test_review_api_and_diagnostics(db, client):
     supplier = _supplier(db)
     _product(
         db,
@@ -517,7 +517,7 @@ def test_read_only_api_and_diagnostics(db, client):
     assert summary.status_code == 200
     assert summary.json()["matcher"]["mode"] == "shadow"
     assert summary.json()["matcher"]["review_items"]["open_impact_rows"] == 1
-    assert summary.json()["decisions_enabled"] is False
+    assert summary.json()["decisions_enabled"] is True
 
     queue = client.get(
         "/api/eye/product-identity/review-queue",

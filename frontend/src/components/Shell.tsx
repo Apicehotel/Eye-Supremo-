@@ -1,4 +1,4 @@
-import { ReactNode, useState } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import {
   LayoutDashboard,
   FileText,
@@ -26,6 +26,7 @@ import {
   Globe2,
   BedDouble,
   HeartPulse,
+  ClipboardCheck,
   House as Home,
 } from "lucide-react";
 import { clearAuth, currentUser, eyeApi } from "../lib/api";
@@ -39,6 +40,7 @@ export type Page =
   | "invoices"
   | "invoice-files"
   | "products"
+  | "product-review"
   | "suppliers"
   | "orders"
   | "import"
@@ -60,6 +62,7 @@ const nav: [Page, string, any][] = [
   ["invoices", "Fatture", FileText],
   ["invoice-files", "Archivio file", FolderOpen],
   ["products", "Prodotti", Package],
+  ["product-review", "Da verificare", ClipboardCheck],
   ["suppliers", "Fornitori", Users],
   ["orders", "Ordini", ClipboardList],
   ["import", "Importa", Upload],
@@ -103,6 +106,15 @@ export function Shell({
   const user = currentUser();
   // Permessi unificati: ogni profilo autenticato ha accesso completo.
   const isFullAccess = Boolean(user);
+  const [reviewOpenCount, setReviewOpenCount] = useState(0);
+  useEffect(() => {
+    if (supabaseOnline) return;
+    let cancelled = false;
+    eyeApi<any>("/product-identity/summary").then((result) => {
+      if (!cancelled) setReviewOpenCount(result?.queue?.open || 0);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [page]);
   const [reviewView, setReviewView] = useState<"overview" | "ranking" | "reviews" | "anonymous" | "anonymous-ranking" | "online" | "history" | "room-averages">("overview");
   const visibleNav = nav.filter(
     ([id]) => (supabaseOnline ? ONLINE_PAGES.includes(id) : id !== "users" && (isFullAccess || !["settings", "system"].includes(id))),
@@ -168,6 +180,7 @@ export function Shell({
               >
                 <Icon size={19} />
                 <span>{label}</span>
+                {id === "product-review" && reviewOpenCount > 0 && <b className="nav-badge">{reviewOpenCount}</b>}
               </button>
             ))}
           </nav>

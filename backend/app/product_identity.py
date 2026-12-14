@@ -127,15 +127,19 @@ def set_alias_status(alias: ProductAlias, status: str) -> ProductAlias:
 
 
 def visible_products_clause(db: Session):
-    """Prodotti creati dall'import legacy: visibili solo con identità attiva.
+    """Prodotti identità non ancora attivi: visibili solo con flag ``on``.
 
     I prodotti preesistenti (``legacy_product``/manuali) restano sempre
-    visibili; solo i provvisori ``legacy_group`` sono nascosti in ``off`` e
-    ``shadow``, così ricerca, fallback centrale e conteggi non cambiano.
+    visibili; i provvisori ``legacy_group`` e i prodotti creati dalla coda
+    ``review_queue`` sono nascosti in ``off`` e ``shadow``, così ricerca,
+    fallback centrale e conteggi non cambiano prima dell'attivazione.
     """
     if get_product_identity_mode(db) == "on":
         return None
-    return or_(Product.source.is_(None), Product.source != "legacy_group")
+    return or_(
+        Product.source.is_(None),
+        Product.source.notin_(("legacy_group", "review_queue")),
+    )
 
 
 def resolve_active_product(db: Session, product: Product | None) -> Product | None:
