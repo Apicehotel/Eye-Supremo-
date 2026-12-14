@@ -370,6 +370,7 @@ def _import_groups(
     )
     aliases_by_name = _aliases_by_normalized(aliases)
     grouped_names = {name for group in groups for name in group}
+    products_by_id = {product.id: product for product in products if product.id}
 
     for names in groups:
         blockers = _group_blockers(names, aliases_by_name)
@@ -379,11 +380,22 @@ def _import_groups(
             continue
         candidate_ids = set().union(*(candidates_by_name.get(name, set()) for name in names))
         active_ids: set[int] = set()
+        archived_ids: set[int] = set()
         for candidate_id in candidate_ids:
-            candidate = db.get(Product, candidate_id)
+            candidate = products_by_id.get(candidate_id) or db.get(Product, candidate_id)
             active = resolve_active_product(db, candidate)
             if active is not None and active.status == "active":
                 active_ids.add(active.id)
+            elif active is not None and active.status == "archived":
+                archived_ids.add(active.id)
+        if archived_ids:
+            # Omonimo archiviato: il gruppo legacy non viene ereditato
+            # dall'attivo né riesumato creando un duplicato.
+            stats["conflicts"] += 1
+            unresolved["product_groups"].append(
+                {"names": names, "reason": "omonimo_archiviato", "product_ids": sorted(archived_ids | active_ids)}
+            )
+            continue
         if len(active_ids) > 1:
             stats["conflicts"] += 1
             unresolved["product_groups"].append(
@@ -392,7 +404,7 @@ def _import_groups(
             continue
 
         if active_ids:
-            product = db.get(Product, next(iter(active_ids)))
+            product = products_by_id.get(next(iter(active_ids))) or db.get(Product, next(iter(active_ids)))
             stats["products_reused"] += 1
         else:
             product = Product(
@@ -407,6 +419,7 @@ def _import_groups(
             db.add(product)
             db.flush()
             products.append(product)
+            products_by_id[product.id] = product
             stats["products_created"] += 1
             for name in names:
                 candidates_by_name[name].add(product.id)
@@ -663,22 +676,33 @@ def _import_groups(
 
     # Rimozione dual-write: solo alias creati da questo import (legacy_group)
     # vengono superseded; alias umani/supplier preesistenti restano intatti.
-    for alias in list(aliases):
-        if (
-            alias.method != "legacy_group"
-            or alias.status != "confirmed"
-            or alias.normalized in grouped_names
-        ):
-            continue
-        set_alias_status(alias, "superseded")
-        matches = db.scalars(
-            select(InvoiceRowMatch).where(
-                InvoiceRowMatch.alias_id == alias.id,
-                InvoiceRowMatch.method == "legacy_group",
+    removed_aliases = [
+        alias for alias in aliases
+        if alias.method == "legacy_group"
+        and alias.status == "confirmed"
+        and alias.normalized not in grouped_names
+    ]
+    removed_matches = db.scalars(
+        select(InvoiceRowMatch).where(
+            InvoiceRowMatch.alias_id.in_([alias.id for alias in removed_aliases] or [0]),
+            InvoiceRowMatch.method == "legacy_group",
+        )
+    ).all() if removed_aliases else []
+    removed_rows = {
+        row.id: row
+        for row in db.scalars(
+            select(InvoiceRow).where(
+                InvoiceRow.id.in_([match.invoice_row_id for match in removed_matches] or [0])
             )
         ).all()
-        for match in matches:
-            row = db.get(InvoiceRow, match.invoice_row_id)
+    } if removed_matches else {}
+    matches_by_alias: dict[int, list[InvoiceRowMatch]] = defaultdict(list)
+    for match in removed_matches:
+        matches_by_alias[match.alias_id].append(match)
+    for alias in removed_aliases:
+        set_alias_status(alias, "superseded")
+        for match in matches_by_alias.get(alias.id, []):
+            row = removed_rows.get(match.invoice_row_id)
             evidence = _evidence(match)
             if row is not None and evidence.get("filled_product_id") and row.product_id == match.product_id:
                 row.product_id = None
@@ -771,8 +795,24 @@ def _backfill_legacy_rows(
     return stats
 
 
+def _resolve_from_map(product: Product | None, by_id: dict[int, Product] | None) -> Product | None:
+    if product is None or by_id is None:
+        return product
+    seen: set[int] = set()
+    current: Product | None = product
+    while current is not None and current.status == "merged" and current.merged_into_id:
+        if current.id in seen:
+            return None
+        seen.add(current.id)
+        current = by_id.get(current.merged_into_id)
+    return current
+
+
 def _resolve_product_by_name(
-    db: Session, candidates_by_name: dict[str, set[int]], *names: object
+    db: Session,
+    candidates_by_name: dict[str, set[int]],
+    *names: object,
+    by_id: dict[int, Product] | None = None,
 ) -> tuple[Product | None, str | None]:
     candidate_ids: set[int] = set()
     for name in names:
@@ -780,10 +820,18 @@ def _resolve_product_by_name(
         if normalized:
             candidate_ids.update(candidates_by_name.get(normalized, set()))
     active: dict[int, Product] = {}
+    archived: dict[int, Product] = {}
     for candidate_id in candidate_ids:
-        product = resolve_active_product(db, db.get(Product, candidate_id))
+        raw = by_id.get(candidate_id) if by_id is not None else db.get(Product, candidate_id)
+        product = _resolve_from_map(raw, by_id) if by_id is not None else resolve_active_product(db, raw)
         if product is not None and product.status == "active":
             active[product.id] = product
+        elif product is not None and product.status == "archived":
+            archived[product.id] = product
+    if archived:
+        # Dopo l'archiviazione un omonimo attivo non eredita config/
+        # tracking legacy per solo nome.
+        return None, "ambiguo_archiviato" if active else "archiviato"
     if len(active) == 1:
         return next(iter(active.values())), None
     if len(active) > 1:
@@ -791,22 +839,37 @@ def _resolve_product_by_name(
     return None, "non_trovato"
 
 
-def _resolve_stable_product_key(db: Session, source: str) -> Product | None:
+def _resolve_stable_product_key(
+    db: Session,
+    source: str,
+    *,
+    by_id: dict[int, Product] | None = None,
+    by_uuid: dict[str, Product] | None = None,
+) -> Product | None:
     if not source.startswith("product:"):
         return None
-    product = db.scalar(select(Product).where(Product.uuid == source.removeprefix("product:")))
-    active = resolve_active_product(db, product) if product else None
+    uuid = source.removeprefix("product:")
+    product = by_uuid.get(uuid) if by_uuid is not None else db.scalar(select(Product).where(Product.uuid == uuid))
+    active = _resolve_from_map(product, by_id) if by_id is not None else (
+        resolve_active_product(db, product) if product else None
+    )
     return active if active is not None and active.status == "active" else None
 
 
 def _decimal_or_none(value: object) -> Decimal | None:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return None
     try:
         result = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
         return None
-    return result if result > 0 else None
+    return result if result.is_finite() and result > 0 else None
+
+
+def _json_version(value: Any) -> int | None:
+    if isinstance(value, dict) and isinstance(value.get("version"), int) and not isinstance(value.get("version"), bool):
+        return int(value["version"])
+    return None
 
 
 def _import_configs(
@@ -815,8 +878,14 @@ def _import_configs(
     candidates_by_name: dict[str, set[int]],
     unresolved: dict[str, list[Any]],
     errors: list[str],
+    *,
+    products_by_id: dict[int, Product] | None = None,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {"total": 0, "resolved": 0, "unresolved": 0}
+    if products_by_id is None:
+        products_by_id = {product.id: product for product in db.scalars(select(Product)).all()}
+    products_by_uuid = {product.uuid: product for product in products_by_id.values() if product.uuid}
+    existing_configs = {config.product_id: config for config in db.scalars(select(ProductConfig)).all()}
     if not isinstance(raw, dict):
         errors.append("product_configs_formato_non_valido")
         return {**stats, "skipped": True}
@@ -834,10 +903,10 @@ def _import_configs(
             continue
         # Chiave stabile product:<uuid> (PR 4) oppure source_name legacy:
         # configured_name resta un'etichetta, non identità.
-        product = _resolve_stable_product_key(db, source)
+        product = _resolve_stable_product_key(db, source, by_id=products_by_id, by_uuid=products_by_uuid)
         reason = None if product is not None else "non_trovato"
         if product is None and not source.startswith("product:"):
-            product, reason = _resolve_product_by_name(db, candidates_by_name, source)
+            product, reason = _resolve_product_by_name(db, candidates_by_name, source, by_id=products_by_id)
         resolutions[source] = (product, reason, value)
         if product is not None:
             claims[product.id].append(source)
@@ -862,11 +931,19 @@ def _import_configs(
                 {"source_name": source, "reason": "prodotto_gia_configurato_da_altra_sorgente"}
             )
             continue
-        config = db.get(ProductConfig, product.id)
+        config = existing_configs.get(product.id)
+        json_version = _json_version(value)
+        if config is not None and json_version is not None and json_version < int(config.version or 0):
+            # JSON stale: non riesuma campi azzerati da un salvataggio newer.
+            stats["stale_skipped"] = stats.get("stale_skipped", 0) + 1
+            stats["unresolved"] += 1
+            unresolved["product_configs"].append({"source_name": source, "reason": "versione_json_obsoleta"})
+            continue
         is_new = config is None
         if is_new:
             config = ProductConfig(product_id=product.id)
             db.add(config)
+            existing_configs[product.id] = config
         new_values = {
             "display_name": str(value.get("configured_name") or "").strip() or None,
             "manufacturer": str(value.get("manufacturer") or "").strip() or None,
@@ -884,10 +961,15 @@ def _import_configs(
             for field, new_value in new_values.items():
                 setattr(config, field, new_value)
             config.updated_at = datetime.now()
-            config.version = 1 if is_new else int(config.version or 1) + 1
+            config.version = (
+                json_version if json_version is not None and json_version > int(config.version or 0)
+                else 1 if is_new else int(config.version or 1) + 1
+            )
+        elif json_version is not None and json_version > int(config.version or 0):
+            config.version = json_version
         stats["resolved"] += 1
-    for config in db.scalars(select(ProductConfig)).all():
-        product = db.get(Product, config.product_id)
+    for config in list(existing_configs.values()):
+        product = products_by_id.get(config.product_id)
         stable_key = f"product:{product.uuid}" if product and product.uuid else None
         if stable_key and stable_key in present_sources:
             continue
@@ -903,8 +985,14 @@ def _import_tracking(
     candidates_by_name: dict[str, set[int]],
     unresolved: dict[str, list[Any]],
     errors: list[str],
+    *,
+    products_by_id: dict[int, Product] | None = None,
 ) -> dict[str, Any]:
     stats: dict[str, Any] = {"total": 0, "resolved": 0, "unresolved": 0}
+    if products_by_id is None:
+        products_by_id = {product.id: product for product in db.scalars(select(Product)).all()}
+    products_by_uuid = {product.uuid: product for product in products_by_id.values() if product.uuid}
+    existing_tracking = {item.product_id: item for item in db.scalars(select(ProductTracking)).all()}
     if not isinstance(raw, dict):
         errors.append("product_tracking_formato_non_valido")
         return {**stats, "skipped": True}
@@ -917,11 +1005,11 @@ def _import_tracking(
         source = str(source_name)
         enabled = bool(value.get("enabled")) if isinstance(value, dict) else bool(value)
         legacy_source = str(value.get("source_name") or source) if isinstance(value, dict) and source.startswith("product:") else source
-        product = _resolve_stable_product_key(db, source)
+        product = _resolve_stable_product_key(db, source, by_id=products_by_id, by_uuid=products_by_uuid)
         reason = None if product is not None else "non_trovato"
         if product is None and not source.startswith("product:"):
-            product, reason = _resolve_product_by_name(db, candidates_by_name, source)
-        resolutions[source] = (product, reason, (enabled, legacy_source))
+            product, reason = _resolve_product_by_name(db, candidates_by_name, source, by_id=products_by_id)
+        resolutions[source] = (product, reason, (enabled, legacy_source, _json_version(value)))
         if product is not None:
             claims[product.id].append(source)
 
@@ -931,7 +1019,7 @@ def _import_tracking(
         if product is not None and source.startswith("product:")
     }
     for source, (product, reason, enabled_and_source) in resolutions.items():
-        enabled, legacy_source = enabled_and_source
+        enabled, legacy_source, json_version = enabled_and_source
         if product is None:
             stats["unresolved"] += 1
             unresolved["product_tracking"].append({"source_name": source, "reason": reason})
@@ -944,11 +1032,17 @@ def _import_tracking(
                 {"source_name": source, "reason": "prodotto_gia_monitorato_da_altra_sorgente"}
             )
             continue
-        tracking = db.get(ProductTracking, product.id)
+        tracking = existing_tracking.get(product.id)
+        if tracking is not None and json_version is not None and json_version < int(tracking.version or 0):
+            stats["stale_skipped"] = stats.get("stale_skipped", 0) + 1
+            stats["unresolved"] += 1
+            unresolved["product_tracking"].append({"source_name": source, "reason": "versione_json_obsoleta"})
+            continue
         is_new = tracking is None
         if is_new:
             tracking = ProductTracking(product_id=product.id)
             db.add(tracking)
+            existing_tracking[product.id] = tracking
         changed = (
             is_new
             or tracking.enabled != enabled
@@ -958,10 +1052,15 @@ def _import_tracking(
             tracking.enabled = enabled
             tracking.source_name_legacy = legacy_source
             tracking.updated_at = datetime.now()
-            tracking.version = 1 if is_new else int(tracking.version or 1) + 1
+            tracking.version = (
+                json_version if json_version is not None and json_version > int(tracking.version or 0)
+                else 1 if is_new else int(tracking.version or 1) + 1
+            )
+        elif json_version is not None and json_version > int(tracking.version or 0):
+            tracking.version = json_version
         stats["resolved"] += 1
-    for tracking in db.scalars(select(ProductTracking)).all():
-        product = db.get(Product, tracking.product_id)
+    for tracking in list(existing_tracking.values()):
+        product = products_by_id.get(tracking.product_id)
         stable_key = f"product:{product.uuid}" if product and product.uuid else None
         if stable_key and stable_key in present_sources:
             continue
@@ -1047,7 +1146,8 @@ def _import_legacy_product_identity_locked(
     raw_configs, configs_valid = _load_setting(db, "product_configs", {}, errors)
     if configs_valid:
         config_stats = _import_configs(
-            db, raw_configs, candidates_by_name, unresolved, errors
+            db, raw_configs, candidates_by_name, unresolved, errors,
+            products_by_id={product.id: product for product in products if product.id},
         )
     else:
         config_stats = {"total": 0, "resolved": 0, "unresolved": 0, "skipped": True}
@@ -1055,7 +1155,8 @@ def _import_legacy_product_identity_locked(
     raw_tracking, tracking_valid = _load_setting(db, "product_tracking", {}, errors)
     if tracking_valid:
         tracking_stats = _import_tracking(
-            db, raw_tracking, candidates_by_name, unresolved, errors
+            db, raw_tracking, candidates_by_name, unresolved, errors,
+            products_by_id={product.id: product for product in products if product.id},
         )
     else:
         tracking_stats = {"total": 0, "resolved": 0, "unresolved": 0, "skipped": True}

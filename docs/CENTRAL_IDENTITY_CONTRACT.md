@@ -53,22 +53,28 @@ fattura; codici uguali di fornitori diversi non sono la stessa identità.
   - `off`: comportamento legacy; `reliable=false` e nessun UUID applicato.
   - `shadow`: stato e preview sono dichiarati con `reliable=false` e
     `would_be_reliable` separato; non hanno cambiato i numeri economici locali.
-  - `on`: `reliable=true` solo per match `confirmed`/`auto_high` verso
-    prodotto attivo risolto.
+    L'eventuale UUID è solo candidato (`candidate_product_uuid`), mai identità
+    applicata o chiave stabile da persistere/usare per configurazioni.
+  - `on`: `reliable=true` solo per match applicati `confirmed`/`auto_high`
+    verso prodotto attivo risolto. Un match `suggested` con banda `auto_high`
+    resta una proposta esclusa: banda alta non basta a renderlo affidabile.
 - `product_uuid`: UUID stabile solo se identità applicata e affidabile in `on`, altrimenti `null`; è l'unico UUID che una futura PR centrale potrà persistere come identità.
-- `candidate_product_uuid`: UUID candidato per suggeriti/conflitti/shadow, mai da persistere come identità confermata.
+- `candidate_product_uuid`: UUID candidato per suggeriti/conflitti/shadow, mai da persistere come identità confermata e mai da usare per confronti economici, configurazioni stabili o aggregazioni. Se differisce da `product_uuid`, il contratto non è affidabile.
 - `canonical_name`: nome canonico applicato se affidabile in `on`, altrimenti fallback descrizione originale.
 - `candidate_canonical_name`: nome canonico candidato quando `product_uuid` è `null`.
 - `fallback_name`: descrizione originale della riga; non va riscritta.
 - `identity_state`: stato identità del prodotto (`confirmed`, `provisional`,
   `legacy`, oppure `null`).
 - `match_status` / `match_band`: stato/banda dell’abbinamento riga
-  (`confirmed`, `auto_high`, `suggested`, `conflict`, `rejected`,
-  `legacy_unknown`, `unmatched`).
+  (`confirmed`, `auto_high`, `suggested`, `conflict`, `mixed`, `rejected`,
+  `superseded`, `expired`, `future`, `identity_multiple_candidates`,
+  `legacy_unknown`, `unmatched`). `match_status="suggested"` con
+  `match_band="auto_high"` è una proposta da verificare ed esclusa, non un
+  match applicato.
 - `match_method`, `match_score`: metodo e punteggio spiegabile del matcher o
   della decisione umana, se presenti.
-- `reliable`: `true` solo per identità applicata e affidabile in `on`; sempre `false` in `off`/`shadow` e per suggeriti/conflitti/rifiuti/archiviati/stale.
-- `would_be_reliable`: preview separata di ciò che sarebbe affidabile in `on`; non autorizza confronti economici in `shadow`.
+- `reliable`: `true` solo per identità applicata e affidabile in `on`; sempre `false` in `off`/`shadow` e per suggeriti (anche banda `auto_high`), proposte non applicate, identità miste/più candidati, conflitti, rifiuti, sostituiti, scaduti/futuri, archiviati/stale.
+- `would_be_reliable`: preview separata di ciò che sarebbe affidabile in `on` solo se il match diventasse applicato `confirmed`/`auto_high`; per `suggested` deve restare `false`/assente ai fini economici e non autorizza confronti in `shadow`.
 - `product_status`: stato del prodotto risolto/candidato (`active`, `archived`, `merged`, oppure `null`); solo `active` può essere affidabile.
 - `supplier_code`, `supplier_code_normalized`: codice articolo fornitore
   originale e forma normalizzata derivata.
@@ -80,10 +86,16 @@ come affidabile solo se tutte queste condizioni sono vere: `contract_version`
 è `product-identity-v1`, `mode="on"`, `reliable=true`, `product_uuid` è una
 stringa non vuota, `candidate_product_uuid` è assente o uguale, `match_status`
 e `match_band` sono uguali e in {`confirmed`, `auto_high`}, `identity_state`
-è coerente e `product_status="active"`. Se è atteso un UUID specifico deve
-coincidere. Qualsiasi contratto stale, suggerito, in conflitto, archiviato o
-incoerente è non verificato: viene escluso e dichiarato, senza fallback
-economico per nome.
+è coerente con un prodotto applicabile (non `suggested`, `provisional`
+proposto, `rejected`, `superseded`, `expired`, `future`, `mixed`,
+`identity_multiple_candidates`, `archived` o `merged` non risolto) e
+`product_status="active"`. Se è atteso un UUID specifico deve coincidere; il
+codice fornitore, se usato come prova, deve appartenere allo stesso fornitore
+della riga. Qualsiasi contratto `off`/`shadow`, stale, suggerito (incluso
+`suggested`/`auto_high`), proposto non applicato, misto, con più candidati, in
+conflitto, rifiutato, sostituito, scaduto/futuro, archiviato o incoerente è non
+verificato: viene escluso e dichiarato, senza fallback economico per nome e
+senza usare `candidate_product_uuid`/`candidate_canonical_name` come identità.
 
 ## Compatibilità attuale
 

@@ -11,7 +11,7 @@ import json
 from collections import defaultdict
 from datetime import date, datetime
 
-from .normalization import fill_normalized_price
+from .normalization import fill_normalized_price, normalize_text
 
 _TOLERANCE = 0.02  # come il foglio: |imponibile + IVA - totale| <= 0,02
 
@@ -88,10 +88,118 @@ def parse_order_workbook(content: bytes) -> dict:
     return {"movements": movements, "prices": prices, "invoices": invoices, "sheet": title}
 
 
+def sheet_original_key(item: dict) -> str:
+    return str(item.get("code") or item.get("article") or item.get("description") or "")
+
+
+def sheet_key_type(item: dict) -> str:
+    return "code" if str(item.get("code") or "").strip() else "description"
+
+
+def sheet_internal_key(item: dict) -> str:
+    """Chiave interna distinta: un codice ``ABC`` e una descrizione ``ABC``
+    senza codice sono articoli diversi anche se la chiave originale coincide."""
+    return f"{sheet_key_type(item)}:{sheet_original_key(item)}"
+
+
+def sheet_identity_key(item: dict) -> str:
+    """Chiave mappa identità: interna + descrizione (stesso codice con
+    descrizioni diverse può avere evidenze codice/descrizione diverse)."""
+    description = normalize_text(str(item.get("article") or item.get("description") or ""))
+    return f"{sheet_internal_key(item)}\x1f{description}"
+
+
+def _identity_lookup(identity_by_key: dict, item: dict) -> dict | None:
+    for key in (sheet_identity_key(item), sheet_internal_key(item), sheet_original_key(item)):
+        value = identity_by_key.get(key)
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _identity_fields(identity: dict | None) -> dict:
+    identity = identity or {}
+    reliable = bool(identity.get("reliable"))
+    would_be = bool(identity.get("would_be_reliable"))
+    candidate = identity.get("candidate_product_uuid") or (
+        identity.get("product_uuid") if identity.get("state") == "suggested" else None
+    )
+    return {
+        "canonical_name": identity.get("canonical_name") if (reliable or would_be) else None,
+        "candidate_canonical_name": identity.get("candidate_canonical_name"),
+        "product_id": identity.get("product_id") if (reliable or would_be) else None,
+        "product_uuid": identity.get("product_uuid") if (reliable or would_be) else None,
+        "candidate_product_uuid": candidate,
+    }
+
+
+def _proposed_aggregate(items: list[dict]) -> dict:
+    proposed_keys = sorted({str(item.get("proposed_key")) for item in items if item.get("proposed_key")})
+    return {
+        "proposed_key": proposed_keys[0] if len(proposed_keys) == 1 else None,
+        "proposed_keys": proposed_keys,
+        "proposed_key_mixed": len(proposed_keys) > 1,
+    }
+
+
+def _aggregate_identity(items: list[dict], identity_mode: str) -> dict | None:
+    identities = [item.get("identity") for item in items if isinstance(item.get("identity"), dict)]
+    if not identities:
+        return None
+    if len({id(identity) for identity in identities}) == 1:
+        return identities[0]
+    states: dict[str, int] = {}
+    for identity in identities:
+        state = str(identity.get("state") or "unknown")
+        states[state] = states.get(state, 0) + 1
+    proposed = _proposed_aggregate(items)
+    reliable_uuids = {
+        identity.get("product_uuid") for identity in identities
+        if identity.get("reliable") and identity.get("product_uuid")
+    }
+    would_uuids = {
+        identity.get("product_uuid") for identity in identities
+        if identity.get("would_be_reliable") and identity.get("product_uuid")
+    }
+    candidate_uuids = {
+        identity.get("candidate_product_uuid") for identity in identities
+        if identity.get("candidate_product_uuid")
+    }
+    if len(identities) == len(items) and all(identity.get("reliable") for identity in identities) and len(reliable_uuids) == 1:
+        base = dict(identities[0])
+        base.update({"state": "confirmed", "states": states, "mixed": False, **proposed})
+        return base
+    if len(states) == 1 and len(candidate_uuids) <= 1 and len(would_uuids) <= 1:
+        base = dict(identities[0])
+        base.update({"states": states, "mixed": False, **proposed})
+        return base
+    return {
+        "mode": identity_mode,
+        "state": "mixed",
+        "states": states,
+        "mixed": True,
+        "reliable": False,
+        "would_be_reliable": False,
+        "would_include_in_on": False,
+        "exclusion_reason": "identity_mixed",
+        "product_id": None,
+        "product_uuid": None,
+        "candidate_product_uuid": next(iter(candidate_uuids)) if len(candidate_uuids) == 1 else None,
+        "candidate_product_uuids": sorted(candidate_uuids),
+        "canonical_name": None,
+        **proposed,
+    }
+
+
+def _is_product_row(item: dict) -> bool:
+    return (item.get("analysis_status") or "product") == "product"
+
+
 def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict | None = None, identity_mode: str = "off") -> dict:
     identity_by_key = identity_by_key or {}
-    movements = data.get("movements") or []
-    prices = data.get("prices") or []
+    # analysis_status != product è escluso sempre, anche off/shadow.
+    movements = [m for m in (data.get("movements") or []) if _is_product_row(m)]
+    prices = [p for p in (data.get("prices") or []) if _is_product_row(p)]
     registry = data.get("invoices") or []
 
     price_by_key: dict[tuple[str, str], dict] = {}
@@ -110,67 +218,87 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
             "unit_price": unit_price, "quantity": m["quantity"], "original_unit": m["unit"], "original_description": m["article"],
         }) if unit_price else {}
         credit = m["document_type"].lower().startswith("nota") or m["quantity"] < 0
-        original_key = m["code"] or m["article"]
-        identity = identity_by_key.get(original_key)
+        original_key = sheet_original_key(m)
+        internal_key = sheet_internal_key(m)
+        identity = _identity_lookup(identity_by_key, m)
         rows.append({
             **m, "date": used, "uses_invoice_date": not m["order_date"], "credit": credit,
             "unit_price": unit_price, "price_from_xml": price is not None,
             "normalized_price": normalized.get("normalized_price"), "normalized_unit": normalized.get("normalized_unit"),
             "key": original_key,
             "original_key": original_key,
+            "original_key_type": sheet_key_type(m),
+            "internal_key": internal_key,
             "stable_key": original_key,
             "proposed_key": (identity or {}).get("proposed_key") or original_key,
-            "canonical_name": (identity or {}).get("canonical_name"),
-            "product_id": (identity or {}).get("product_id"),
-            "product_uuid": (identity or {}).get("product_uuid"),
+            **_identity_fields(identity),
             "identity": identity,
         })
 
-    # Riepilogo per articolo (per codice, come il foglio).
+    # Riepilogo per articolo. Off/shadow: raggruppamento legacy per chiave
+    # originale (con chiave interna distinta per collisioni codice/
+    # descrizione), senza separazione per unità. On: unità separata.
     by_code: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rows:
-        by_code[(r["code"] or r["article"], str(r["unit"] or "").strip().lower())].append(r)
+        unit_key = normalize_text(str(r["unit"] or "")) if identity_mode == "on" else ""
+        r["group_unit"] = unit_key
+        r["group_key"] = f"{r['internal_key']}|unit:{unit_key}" if identity_mode == "on" else r["internal_key"]
+        by_code[(r["internal_key"], unit_key)].append(r)
     summary = []
-    for (code, _unit_key), items in by_code.items():
+    for (internal_key, unit_key), items in by_code.items():
         order_dates = sorted(i["order_date"] for i in items if i["order_date"])
+        identity = _aggregate_identity(items, identity_mode)
         summary.append({
-            "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
-            "key": code, "original_key": code, "stable_key": code,
-            "proposed_key": items[0].get("proposed_key") or code,
-            "canonical_name": items[0].get("canonical_name"),
-            "product_id": items[0].get("product_id"),
-            "product_uuid": items[0].get("product_uuid"),
-            "identity": items[0].get("identity"),
+            "code": items[0]["code"], "article": items[0]["article"],
+            "source_descriptions": sorted({i["article"] for i in items}),
+            "unit": items[0]["unit"] if identity_mode != "on" else ", ".join(sorted({i["unit"] for i in items if i["unit"]})),
+            "key": items[0]["original_key"], "original_key": items[0]["original_key"],
+            "original_key_type": items[0]["original_key_type"], "internal_key": internal_key,
+            "stable_key": items[0]["original_key"], "group_key": items[0]["group_key"],
+            "group_unit": unit_key,
+            **_proposed_aggregate(items),
+            **_identity_fields(identity),
+            "identity": identity,
             "net_quantity": round(sum(i["quantity"] for i in items), 4),
             "credited_quantity": round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
             "rows": len(items),
             "first_date": order_dates[0] if order_dates else None, "last_date": order_dates[-1] if order_dates else None,
         })
-    summary.sort(key=lambda r: r["article"].lower())
+    summary.sort(key=lambda r: (r["article"].lower(), r["internal_key"], r.get("group_unit") or ""))
 
     # Consegne giornaliere: articolo × giorno (data ordine, altrimenti fattura) con riga prezzo.
     years = sorted({int(r["date"][:4]) for r in rows if r["date"]})
     chosen = year if year in years else (years[-1] if years else None)
-    grid: dict[str, dict] = {}
+    grid: dict[tuple[str, str], dict] = {}
     for r in rows:
         if not r["date"] or chosen is None or int(r["date"][:4]) != chosen:
             continue
-        key = r["code"] or r["article"]
-        grid_key = (key, str(r["unit"] or "").strip().lower())
+        grid_key = (r["internal_key"], r.get("group_unit") or "")
         entry = grid.setdefault(grid_key, {
             "code": r["code"], "article": r["article"], "unit": r["unit"], "days": {}, "prices": {}, "invoice_date_days": [],
-            "key": key, "original_key": key, "stable_key": key,
-            "proposed_key": r.get("proposed_key") or key,
-            "canonical_name": r.get("canonical_name"),
-            "product_id": r.get("product_id"), "product_uuid": r.get("product_uuid"),
-            "identity": r.get("identity"),
+            "key": r["original_key"], "original_key": r["original_key"],
+            "original_key_type": r["original_key_type"], "internal_key": r["internal_key"],
+            "stable_key": r["original_key"], "group_key": r["group_key"], "group_unit": r.get("group_unit") or "",
+            "_items": [],
         })
+        entry["_items"].append(r)
         entry["days"][r["date"]] = round(entry["days"].get(r["date"], 0) + r["quantity"], 4)
         if r["unit_price"] is not None:
             entry["prices"][r["date"]] = r["unit_price"]
         if r["uses_invoice_date"] and r["date"] not in entry["invoice_date_days"]:
             entry["invoice_date_days"].append(r["date"])
-    delivery_rows = sorted(grid.values(), key=lambda r: r["article"].lower())
+    delivery_rows = []
+    for entry in grid.values():
+        items = entry.pop("_items")
+        identity = _aggregate_identity(items, identity_mode)
+        entry.update({
+            **_proposed_aggregate(items),
+            **_identity_fields(identity),
+            "identity": identity,
+            "source_descriptions": sorted({i["article"] for i in items}),
+        })
+        delivery_rows.append(entry)
+    delivery_rows.sort(key=lambda r: (r["article"].lower(), r["internal_key"], r.get("group_unit") or ""))
 
     # Registro fatture con quadratura come il foglio.
     lines_by_invoice: dict[str, list[dict]] = defaultdict(list)
@@ -219,25 +347,35 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
 
     price_rows = []
     for price in prices:
-        original_key = price.get("code") or price.get("description") or ""
-        identity = identity_by_key.get(original_key)
+        original_key = sheet_original_key(price)
+        identity = _identity_lookup(identity_by_key, price)
         price_rows.append({
             **price,
             "key": original_key,
             "original_key": original_key,
+            "original_key_type": sheet_key_type(price),
+            "internal_key": sheet_internal_key(price),
             "stable_key": original_key,
             "proposed_key": (identity or {}).get("proposed_key") or original_key,
-            "canonical_name": (identity or {}).get("canonical_name"),
-            "product_id": (identity or {}).get("product_id"),
-            "product_uuid": (identity or {}).get("product_uuid"),
+            **_identity_fields(identity),
             "identity": identity,
         })
+    # Conteggi identità per articolo distinto (chiave interna), non per
+    # entry della mappa (che distingue anche descrizione/unità).
+    identity_by_article: dict[str, dict | None] = {}
+    rows_by_article: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        rows_by_article[r["internal_key"]].append(r)
+    for internal_key, items in rows_by_article.items():
+        identity_by_article[internal_key] = _aggregate_identity(items, identity_mode)
     identity_states: dict[str, int] = {}
-    for identity in identity_by_key.values():
-        state = (identity or {}).get("state") or "unknown"
+    for identity in identity_by_article.values():
+        if identity is None:
+            continue
+        state = identity.get("state") or "unknown"
         identity_states[state] = identity_states.get(state, 0) + 1
     checks = {
-        "distinct_articles": len({code for code, _unit in by_code}),
+        "distinct_articles": len(rows_by_article),
         "distinct_article_units": len(by_code), "movements": len(rows), "undated_movements": len(undated),
         "credit_notes": sum(1 for r in rows if r["document_type"].lower().startswith("nota")),
         "invoices": len(invoice_rows), "price_rows": len(prices),
@@ -258,8 +396,10 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         "identity_superseded_articles": identity_states.get("superseded", 0),
         "identity_archived_articles": identity_states.get("archived", 0),
         "identity_expired_articles": identity_states.get("expired", 0),
+        "identity_future_articles": identity_states.get("future", 0),
+        "identity_mixed_articles": identity_states.get("mixed", 0),
     }
-    rows.sort(key=lambda r: (r["date"] or "", r["article"].lower()))
+    rows.sort(key=lambda r: (r["date"] or "", r["article"].lower(), r["internal_key"]))
     return {
         "source": "sheet", "movements": rows, "summary": summary,
         "deliveries": {"year": chosen, "years": years, "rows": delivery_rows},
@@ -268,22 +408,54 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
     }
 
 
-def article_page(data: dict, code: str, identity_by_key: dict | None = None, identity_mode: str = "off") -> dict:
+def article_page(data: dict, code: str, identity_by_key: dict | None = None, identity_mode: str = "off",
+                 *, key_type: str | None = None, unit: str | None = None) -> dict:
     views = build_sheet_views(data, identity_by_key=identity_by_key, identity_mode=identity_mode)
-    # Solo chiave originale: product:<uuid> non ri-aggrega chiavi foglio diverse.
-    items = [m for m in views["movements"] if (m["code"] or m["article"]) == code]
+    # Solo chiave originale interna: product:<uuid> non ri-aggrega chiavi
+    # foglio diverse; codice e descrizione omonimi non si fondono.
+    candidates = sorted({
+        m["internal_key"] for m in views["movements"]
+        if m["original_key"] == code and (key_type is None or m["original_key_type"] == key_type)
+    })
+    if len(candidates) > 1:
+        return {
+            "code": code, "ambiguous": True, "candidates": candidates,
+            "candidate_key_types": sorted({candidate.split(":", 1)[0] for candidate in candidates}),
+            "movements": [], "net_quantity": None, "credited_quantity": None,
+        }
+    items = [
+        m for m in views["movements"]
+        if m["original_key"] == code and (key_type is None or m["original_key_type"] == key_type)
+        and (unit is None or normalize_text(str(m["unit"] or "")) == normalize_text(unit))
+    ]
     if not items:
         return {"code": code, "movements": []}
+    identity = _aggregate_identity(items, identity_mode)
+    quantities_by_unit: dict[str, dict] = {}
+    for item in items:
+        unit_key = normalize_text(str(item["unit"] or ""))
+        bucket = quantities_by_unit.setdefault(unit_key, {
+            "unit": item["unit"], "net_quantity": 0.0, "credited_quantity": 0.0, "rows": 0,
+        })
+        bucket["net_quantity"] = round(bucket["net_quantity"] + item["quantity"], 4)
+        if item["quantity"] < 0:
+            bucket["credited_quantity"] = round(bucket["credited_quantity"] + item["quantity"], 4)
+        bucket["rows"] += 1
+    mixed_units = identity_mode == "on" and unit is None and len(quantities_by_unit) > 1
     return {
         "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
         "key": items[0].get("key"), "original_key": items[0].get("original_key"),
-        "stable_key": items[0].get("stable_key"), "proposed_key": items[0].get("proposed_key"),
-        "canonical_name": items[0].get("canonical_name"),
-        "product_id": items[0].get("product_id"), "product_uuid": items[0].get("product_uuid"),
-        "identity": items[0].get("identity"),
+        "original_key_type": items[0].get("original_key_type"),
+        "internal_key": items[0].get("internal_key"),
+        "stable_key": items[0].get("stable_key"),
+        **_proposed_aggregate(items),
+        **_identity_fields(identity),
+        "identity": identity,
         "movements": items,
-        "net_quantity": round(sum(i["quantity"] for i in items), 4),
-        "credited_quantity": round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
+        "mixed_units": mixed_units,
+        "quantities_by_unit": quantities_by_unit,
+        "net_quantity": None if mixed_units else round(sum(i["quantity"] for i in items), 4),
+        "credited_quantity": None if mixed_units else round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
         "without_order_date": sum(1 for i in items if i["uses_invoice_date"]),
     }
 

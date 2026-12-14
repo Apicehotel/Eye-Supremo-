@@ -1,5 +1,6 @@
-import asyncio, hashlib, json, logging, secrets
+import asyncio, hashlib, json, logging, math, secrets
 from datetime import date
+from types import SimpleNamespace
 import sqlite3
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
@@ -27,8 +28,6 @@ from ..product_identity_integration import (
     product_identity_payloads,
     resolve_product_reference,
     row_identity_payload,
-    stable_product_configs,
-    stable_product_tracking,
     tracking_payload,
 )
 from ..product_taxonomy import is_catalog_product, is_product_search_match, merge_product_catalog, search_terms
@@ -101,53 +100,307 @@ def _typo_match(query: str, name: str) -> bool:
     return all(any(fuzz.ratio(token, word) >= 80 or (len(word) > len(token) and fuzz.ratio(token, word[: len(token) + 1]) >= 85) for word in words) for token in tokens)
 
 
-def _shape(items: list, q: str, db: Session | None = None):
+def _shape(items: list, q: str, db: Session | None = None, *, add_alias_candidates: bool = True, alias_limit: int = 50):
     if db is not None and get_product_identity_mode(db) == "on":
-        # UUID locali distinti sono prodotti canonici distinti: il vecchio
-        # raggruppamento per nome non deve fonderli (varianti/not_same inclusi).
-        identified = [item for item in items if isinstance(item, dict) and (item.get("uuid") or item.get("product_uuid"))]
-        if identified:
-            identified_ids = {id(item) for item in identified}
-            rest = [item for item in items if id(item) not in identified_ids]
-            shaped = []
-            for item in identified:
-                shaped.extend(_with_variants(annotate_recognition(collapse_to_product(merge_product_catalog([item], collapse_family=None), q))))
-            if rest:
-                shaped.extend(_with_variants(annotate_recognition(collapse_to_product(merge_product_catalog(rest, collapse_family="acqua" if q.strip().lower() == "acqua" else None), q))))
-            return _enrich_catalog_identity(db, shaped, q)
+        # In on ogni voce è un'identità distinta (UUID, chiave centrale
+        # stabile o omonimo senza UUID): il raggruppamento legacy per nome
+        # non deve fonderle.
+        shaped = []
+        for item in items:
+            if isinstance(item, dict):
+                shaped_items = _with_variants(annotate_recognition(collapse_to_product(merge_product_catalog([dict(item)], collapse_family=None), q)))
+                for shaped_item in shaped_items:
+                    if isinstance(shaped_item, dict):
+                        # Identità on: nome canonico/nomi sorgente/chiave
+                        # stabile non vengono riscritti dal riconoscimento.
+                        if item.get("nome_canonico"):
+                            shaped_item["nome_canonico"] = item["nome_canonico"]
+                        names = []
+                        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or []), *(shaped_item.get("canonical_names") or [])]:
+                            if name and name not in names:
+                                names.append(name)
+                        if names:
+                            shaped_item["canonical_names"] = names
+                        for field in ("catalog_key", "stable_key", "product_uuid", "uuid"):
+                            if item.get(field) and not shaped_item.get(field):
+                                shaped_item[field] = item[field]
+                shaped.extend(shaped_items)
+            else:
+                shaped.append(item)
+        return _enrich_catalog_identity(db, shaped, q, add_alias_candidates=add_alias_candidates, alias_limit=alias_limit)
     shaped = _with_variants(annotate_recognition(collapse_to_product(merge_product_catalog(items, collapse_family="acqua" if q.strip().lower() == "acqua" else None), q)))
     if db is None:
         return shaped
-    return _enrich_catalog_identity(db, shaped, q)
+    return _enrich_catalog_identity(db, shaped, q, add_alias_candidates=add_alias_candidates, alias_limit=alias_limit)
 
 
-def _local_product_for_catalog_item(db: Session, item: dict) -> Product | None:
-    """Abbina una voce catalogo all'identità locale senza inventare fusioni.
+def _product_rows_by_id(db: Session) -> dict[int, SimpleNamespace]:
+    """Prodotti leggeri in una query: risoluzione merged/nomi senza N+1."""
+    rows = db.execute(select(
+        Product.id, Product.uuid, Product.nome_canonico, Product.nome_normalizzato,
+        Product.status, Product.merged_into_id, Product.identity_state, Product.source,
+    )).all()
+    return {
+        int(row.id): SimpleNamespace(
+            id=int(row.id), uuid=row.uuid, nome_canonico=row.nome_canonico,
+            nome_normalizzato=row.nome_normalizzato, status=row.status,
+            merged_into_id=row.merged_into_id, identity_state=row.identity_state,
+            source=row.source,
+        )
+        for row in rows
+    }
 
-    UUID esplicito vince; altrimenti solo nome canonico/alias globale
-    confermato univoco. Un id centrale non è un id locale.
+
+def _resolve_product_row(product, by_id: dict[int, SimpleNamespace]):
+    seen: set[int] = set()
+    current = product
+    while current is not None and current.status == "merged" and current.merged_into_id:
+        if current.id in seen:
+            return None
+        seen.add(current.id)
+        current = by_id.get(int(current.merged_into_id))
+    return current
+
+
+def _predecessor_ids(db: Session, active_id: int) -> set[int]:
+    """Predecessori merged (chiusura inversa) in una query leggera."""
+    edges = db.execute(
+        select(Product.id, Product.merged_into_id).where(
+            Product.status == "merged", Product.merged_into_id.is_not(None)
+        )
+    ).all()
+    reverse: dict[int, list[int]] = {}
+    for pid, target in edges:
+        if target:
+            reverse.setdefault(int(target), []).append(int(pid))
+    result = {int(active_id)}
+    stack = [int(active_id)]
+    while stack:
+        current = stack.pop()
+        for predecessor in reverse.get(current, []):
+            if predecessor not in result:
+                result.add(predecessor)
+                stack.append(predecessor)
+    return result
+
+
+def _batch_local_products(db: Session, items: list) -> list:
+    """Abbina voci catalogo all'identità locale in batch, senza fusioni.
+
+    UUID esplicito vince (archiviato incluso, per escluderlo in on);
+    altrimenti solo nome canonico/alias globale confermato univoco.
     """
+    if not items:
+        return []
+    by_id = _product_rows_by_id(db)
+    by_uuid = {product.uuid: product for product in by_id.values() if product.uuid}
+    canonical_active: dict[str, set[int]] = {}
+    for product in by_id.values():
+        if product.status != "active":
+            continue
+        for name in {product.nome_normalizzato, normalize_text(product.nome_canonico or "")}:
+            if name:
+                canonical_active.setdefault(name, set()).add(product.id)
+    names_needed = {
+        normalize_text(str(name))
+        for item in items if isinstance(item, dict) and not (item.get("product_uuid") or item.get("uuid"))
+        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
+        if name
+    }
+    alias_active: dict[str, set[int]] = {}
+    if names_needed:
+        today = date.today()
+        for normalized, product_id, valid_from, valid_to in db.execute(
+            select(ProductAlias.normalized, ProductAlias.product_id, ProductAlias.valid_from, ProductAlias.valid_to)
+            .where(
+                ProductAlias.normalized.in_(names_needed),
+                ProductAlias.scope == "global",
+                ProductAlias.supplier_id.is_(None),
+                ProductAlias.status == "confirmed",
+            )
+        ).all():
+            if valid_from and valid_from > today:
+                continue
+            if valid_to and valid_to < today:
+                continue
+            resolved = _resolve_product_row(by_id.get(int(product_id)), by_id)
+            if resolved is not None and resolved.status == "active":
+                alias_active.setdefault(normalized, set()).add(resolved.id)
+
+    def resolve_name(name: str):
+        normalized = normalize_text(name)
+        candidates = canonical_active.get(normalized, set())
+        if len(candidates) != 1:
+            candidates = alias_active.get(normalized, set())
+        return by_id[next(iter(candidates))] if len(candidates) == 1 else None
+
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            out.append(None)
+            continue
+        product_id = item.get("_identity_product_id")
+        if product_id:
+            out.append(_resolve_product_row(by_id.get(int(product_id)), by_id))
+            continue
+        uuid = item.get("product_uuid") or item.get("uuid")
+        if uuid:
+            product = by_uuid.get(str(uuid))
+            # UUID centrale sconosciuto: mai ricadere sul nome.
+            out.append(_resolve_product_row(product, by_id) if product is not None else None)
+            continue
+        candidates: dict[int, SimpleNamespace] = {}
+        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
+            if name:
+                product = resolve_name(str(name))
+                if product is not None:
+                    candidates[product.id] = product
+        out.append(next(iter(candidates.values())) if len(candidates) == 1 else None)
+    return out
+
+
+def _local_product_for_catalog_item(db: Session, item: dict):
+    return _batch_local_products(db, [item])[0]
+
+
+def _central_item_status(item: dict) -> str | None:
+    identity = item.get("identity") if isinstance(item.get("identity"), dict) else {}
+    for value in (item.get("product_status"), item.get("status"), identity.get("product_status")):
+        if value:
+            return str(value).strip().lower()
+    return None
+
+
+def _central_catalog_key(item: dict) -> tuple[str, str]:
+    """Chiave stabile centrale: UUID, poi id centrale, poi fingerprint dei
+    campi distintivi (omonimi senza UUID non si sovrascrivono)."""
     uuid = item.get("product_uuid") or item.get("uuid")
     if uuid:
-        product = db.scalar(select(Product).where(Product.uuid == str(uuid)))
-        # UUID centrale sconosciuto: mai ricadere sul nome e sovrascriverlo.
-        return resolve_active_product(db, product) if product is not None else None
-    names = [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
-    candidates: dict[int, Product] = {}
-    for name in names:
-        if not name:
+        return ("uuid", str(uuid))
+    for field in ("central_id", "product_id", "id"):
+        if item.get(field) not in (None, ""):
+            return ("central_id", str(item[field]))
+    fingerprint_fields = (
+        "nome_canonico", "marca", "gusto", "categoria", "sottocategoria",
+        "unita_base", "unita_vendita", "contenuto_quantita", "contenuto_unita",
+        "pezzi_confezione", "codice",
+    )
+    raw = json.dumps(
+        {field: item.get(field) for field in fingerprint_fields},
+        ensure_ascii=False, sort_keys=True, default=str,
+    )
+    return ("fingerprint", hashlib.sha256(raw.encode("utf-8")).hexdigest())
+
+
+def _merge_central_catalog_items(pages: list[dict], q: str, *, typo: bool = False) -> list[dict]:
+    """Fonde le pagine sinonimi senza perdere omonimi/nomi canonici.
+
+    Stesso UUID/id centrale: una voce con tutti i ``canonical_names``.
+    Senza UUID/id: fingerprint distintivo; ripetizioni identiche nella
+    stessa pagina restano voci distinte con occorrenza deterministica,
+    mentre la stessa occorrenza in pagine diverse è lo stesso articolo.
+    """
+    merged: dict[tuple[str, str, int], dict] = {}
+    for page in pages:
+        occurrence: dict[tuple[str, str], int] = {}
+        for raw_item in page.get("items", []) or []:
+            if not isinstance(raw_item, dict):
+                continue
+            name = raw_item.get("nome_canonico")
+            if not name or not is_catalog_product(name):
+                continue
+            if typo:
+                if not _typo_match(q, name):
+                    continue
+            elif not is_product_search_match(name, q):
+                continue
+            item = dict(raw_item)
+            base_key = _central_catalog_key(item)
+            index = occurrence.get(base_key, 0)
+            occurrence[base_key] = index + 1
+            # UUID/id sono identità: occorrenza irrilevante. Fingerprint:
+            # l'occorrenza distingue omonimi indistinguibili nella pagina.
+            key = (base_key[0], base_key[1], index if base_key[0] == "fingerprint" else 0)
+            names = []
+            for candidate in [name, *(item.get("canonical_names") or [])]:
+                if candidate and candidate not in names:
+                    names.append(candidate)
+            existing = merged.get(key)
+            if existing is None:
+                item["canonical_names"] = names
+                item["catalog_key"] = f"{key[0]}:{key[1]}" + (f"#{key[2]}" if key[0] == "fingerprint" and key[2] else "")
+                item["stable_key"] = item["catalog_key"]
+                merged[key] = item
+            else:
+                for candidate in names:
+                    if candidate not in existing["canonical_names"]:
+                        existing["canonical_names"].append(candidate)
+    return list(merged.values())
+
+
+def _catalog_sort_key(item: dict, q: str) -> tuple:
+    name = str(item.get("nome_canonico") or "")
+    normalized = normalize_text(name)
+    query = normalize_text(q)
+    if query and normalized == query:
+        rank = 0
+    elif query and normalized.startswith(query):
+        rank = 1
+    elif query and query in normalized:
+        rank = 2
+    else:
+        rank = 3
+    if item.get("_identity_search_reason") in {"supplier_code_exact", "alias_exact", "canonical_name_exact"}:
+        rank = -1
+    stable = str(
+        item.get("catalog_key") or item.get("stable_key")
+        or item.get("product_uuid") or item.get("uuid")
+        or item.get("id") or ""
+    )
+    return (rank, normalized, stable, tuple(item.get("canonical_names") or []))
+
+
+def _alias_catalog_items(db: Session, q: str, existing_uuids: set[str], limit: int) -> list[dict]:
+    """Candidati alias/codice da unire al pool prima di skip/limit."""
+    items = []
+    seen = set(existing_uuids)
+    for candidate in identity_search_candidates(db, q, limit=max(1, limit)):
+        product = candidate["product"]
+        if product.uuid in seen or product.status != "active":
             continue
-        product = resolve_product_reference(db, source_name=str(name))
-        if product is not None:
-            candidates[product.id] = product
-    return next(iter(candidates.values())) if len(candidates) == 1 else None
+        if not is_catalog_product(product.nome_canonico):
+            continue
+        items.append({
+            **ProductOut.model_validate(product).model_dump(),
+            "nome_canonico": product.nome_canonico,
+            "canonical_names": [product.nome_canonico],
+            "catalog_key": f"uuid:{product.uuid}",
+            "stable_key": f"uuid:{product.uuid}",
+            "purchases": 0,
+            "min_price": None,
+            "max_price": None,
+            "avg_price": None,
+            "source": "local_identity",
+            "_identity_product_id": product.id,
+            "_identity_search_reason": candidate["reason"],
+        })
+        seen.add(product.uuid)
+    return items
 
 
 def _local_identity_stats(db: Session, product_ids: list[int]) -> dict[int, dict]:
-    """Statistiche on per prodotto attivo, predecessori inclusi, unità separate."""
+    """Statistiche on aggregate in batch per prodotto attivo, predecessori
+    inclusi, unità separate. Archiviati: nessuna statistica economica."""
     requested = sorted({int(pid) for pid in product_ids if pid})
     if not requested:
         return {}
+    statuses = {
+        int(pid): status
+        for pid, status in db.execute(
+            select(Product.id, Product.status).where(Product.id.in_(requested))
+        ).all()
+    }
+    active_requested = [pid for pid in requested if statuses.get(pid) == "active"]
     edges = {
         int(pid): int(target)
         for pid, target in db.execute(
@@ -160,68 +413,72 @@ def _local_identity_stats(db: Session, product_ids: list[int]) -> dict[int, dict
         seen = set(); current = pid
         while current in edges and current not in seen:
             seen.add(current); current = edges[current]
-        return current if current in requested else None
-    related = {pid: active_id(pid) for pid in edges}
-    related = {pid: active for pid, active in related.items() if active is not None}
-    related_ids = sorted(set(requested) | set(related))
-    from ..models import InvoiceRowPolicy
-    rows = db.execute(
-        select(
-            InvoiceRowMatch.product_id,
-            InvoiceRow.unita_normalizzata,
-            func.count(InvoiceRow.id),
-            func.min(InvoiceRow.prezzo_normalizzato),
-            func.max(InvoiceRow.prezzo_normalizzato),
-            func.avg(InvoiceRow.prezzo_normalizzato),
-        )
-        .join(InvoiceRow, InvoiceRow.id == InvoiceRowMatch.invoice_row_id)
-        .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
-        .where(
-            InvoiceRowMatch.product_id.in_(related_ids),
-            InvoiceRowMatch.status.in_(("confirmed", "auto_high")),
-            InvoiceRow.prezzo_normalizzato.is_not(None),
-            InvoiceRow.prezzo_normalizzato > 0,
-            or_(InvoiceRowPolicy.analysis_status.is_(None), InvoiceRowPolicy.analysis_status == "product"),
-        )
-        .group_by(InvoiceRowMatch.product_id, InvoiceRow.unita_normalizzata)
-    ).all()
+        return current if current in active_requested else None
+    related = {pid: active for pid in edges if (active := active_id(pid)) is not None}
+    related_ids = sorted(set(active_requested) | set(related))
     by_product: dict[int, dict[str, dict]] = {}
-    for raw_id, unit, count, min_price, max_price, avg_price in rows:
-        active = related.get(raw_id, raw_id)
-        if active not in requested:
-            continue
-        unit_key = str(unit or "pz").lower()
-        bucket = by_product.setdefault(active, {}).setdefault(unit_key, {
-            "purchases": 0, "min_price": None, "max_price": None, "_avg_sum": 0.0,
-        })
-        count = int(count or 0)
-        bucket["purchases"] += count
-        bucket["_avg_sum"] += float(avg_price or 0) * count
-        if min_price is not None:
-            bucket["min_price"] = float(min_price) if bucket["min_price"] is None else min(bucket["min_price"], float(min_price))
-        if max_price is not None:
-            bucket["max_price"] = float(max_price) if bucket["max_price"] is None else max(bucket["max_price"], float(max_price))
+    if related_ids:
+        from ..models import InvoiceRowPolicy
+        rows = db.execute(
+            select(
+                InvoiceRowMatch.product_id,
+                InvoiceRow.unita_normalizzata,
+                func.count(InvoiceRow.id),
+                func.min(InvoiceRow.prezzo_normalizzato),
+                func.max(InvoiceRow.prezzo_normalizzato),
+                func.avg(InvoiceRow.prezzo_normalizzato),
+            )
+            .join(InvoiceRow, InvoiceRow.id == InvoiceRowMatch.invoice_row_id)
+            .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
+            .where(
+                InvoiceRowMatch.product_id.in_(related_ids),
+                InvoiceRowMatch.status.in_(("confirmed", "auto_high")),
+                InvoiceRow.prezzo_normalizzato.is_not(None),
+                InvoiceRow.prezzo_normalizzato > 0,
+                or_(InvoiceRowPolicy.analysis_status.is_(None), InvoiceRowPolicy.analysis_status == "product"),
+            )
+            .group_by(InvoiceRowMatch.product_id, InvoiceRow.unita_normalizzata)
+        ).all()
+        for raw_id, unit, count, min_price, max_price, avg_price in rows:
+            active = related.get(raw_id, raw_id)
+            if active not in active_requested:
+                continue
+            unit_key = str(unit or "pz").lower()
+            bucket = by_product.setdefault(active, {}).setdefault(unit_key, {
+                "purchases": 0, "min_price": None, "max_price": None, "_avg_sum": 0.0,
+            })
+            count = int(count or 0)
+            bucket["purchases"] += count
+            bucket["_avg_sum"] += float(avg_price or 0) * count
+            if min_price is not None:
+                bucket["min_price"] = float(min_price) if bucket["min_price"] is None else min(bucket["min_price"], float(min_price))
+            if max_price is not None:
+                bucket["max_price"] = float(max_price) if bucket["max_price"] is None else max(bucket["max_price"], float(max_price))
     out = {}
     for pid in requested:
-        units = by_product.get(pid, {})
+        units = by_product.get(pid, {}) if pid in active_requested else {}
         for bucket in units.values():
             bucket["avg_price"] = round(bucket.pop("_avg_sum") / bucket["purchases"], 4) if bucket["purchases"] else None
-        dominant = max(units, key=lambda unit: units[unit]["purchases"]) if units else None
+        dominant = (
+            sorted(units, key=lambda unit: (-units[unit]["purchases"], unit))[0]
+            if units else None
+        )
         stats = units.get(dominant, {}) if dominant else {}
         out[pid] = {
             "purchases": int(stats.get("purchases") or 0),
             "purchases_all_units": sum(bucket["purchases"] for bucket in units.values()),
-            "purchases_by_unit": {unit: bucket["purchases"] for unit, bucket in units.items()},
+            "purchases_by_unit": {unit: bucket["purchases"] for unit, bucket in sorted(units.items())},
             "price_unit": dominant,
             "min_price": stats.get("min_price"),
             "max_price": stats.get("max_price"),
             "avg_price": stats.get("avg_price"),
             "stats_by_unit": units,
+            "stats_excluded_reason": None if pid in active_requested else "product_not_active",
         }
     return out
 
 
-def _enrich_catalog_identity(db: Session, items: list, q: str) -> list:
+def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_candidates: bool = True, alias_limit: int = 50) -> list:
     mode = get_product_identity_mode(db)
     if mode == "off":
         for item in items:
@@ -233,70 +490,47 @@ def _enrich_catalog_identity(db: Session, items: list, q: str) -> list:
     # In on alias/codice possono far trovare un prodotto locale anche se il
     # catalogo centrale per nome non lo restituisce. In shadow no: i
     # risultati restano quelli legacy, solo annotati.
-    if mode == "on" and q.strip():
+    if mode == "on" and q.strip() and add_alias_candidates:
         existing_uuids = {str(item.get("uuid") or item.get("product_uuid") or "") for item in items if isinstance(item, dict)}
-        for candidate in identity_search_candidates(db, q, limit=50):
-            product = candidate["product"]
-            if product.uuid in existing_uuids:
-                continue
-            if not is_catalog_product(product.nome_canonico):
-                continue
-            items.append({
-                **ProductOut.model_validate(product).model_dump(),
-                "nome_canonico": product.nome_canonico,
-                "canonical_names": [product.nome_canonico],
-                "purchases": 0,
-                "min_price": None,
-                "max_price": None,
-                "avg_price": None,
-                "source": "local_identity",
-                "_identity_product_id": product.id,
-                "_identity_search_reason": candidate["reason"],
-            })
-            existing_uuids.add(product.uuid)
+        items = [*items, *_alias_catalog_items(db, q, existing_uuids, alias_limit)]
 
-    product_by_item: list[Product | None] = []
-    catalog_cache: dict[tuple, Product | None] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            product_by_item.append(None)
-            continue
-        product_id = item.pop("_identity_product_id", None)
-        if product_id:
-            product = db.get(Product, product_id)
-        else:
-            cache_key = (
-                item.get("product_uuid") or item.get("uuid"),
-                item.get("nome_canonico"),
-                tuple(item.get("canonical_names") or []),
-            )
-            if cache_key not in catalog_cache:
-                catalog_cache[cache_key] = _local_product_for_catalog_item(db, item)
-            product = catalog_cache[cache_key]
-        product_by_item.append(resolve_active_product(db, product) if product else None)
-    payloads = product_identity_payloads(
-        db,
-        [product.id for product in product_by_item if product is not None],
-        mode=mode,
-        include_aliases=False,
-    )
-    forbidden = not_same_pairs(db, [product.id for product in product_by_item if product is not None]) if mode == "on" else set()
-    local_stats = _local_identity_stats(db, [product.id for product in product_by_item if product is not None]) if mode == "on" else {}
+    product_by_item = _batch_local_products(db, items)
+    # Archiviato (locale per UUID o dichiarato dal centrale) in on: escluso
+    # dal catalogo economico, nessuna statistica.
+    kept_items: list = []
+    kept_products: list = []
+    for item, product in zip(items, product_by_item):
+        if mode == "on" and isinstance(item, dict):
+            if _central_item_status(item) == "archived" or (product is not None and product.status == "archived"):
+                continue
+        kept_items.append(item)
+        kept_products.append(product)
+    items, product_by_item = kept_items, kept_products
+
+    active_ids = [product.id for product in product_by_item if product is not None and product.status == "active"]
+    payloads = product_identity_payloads(db, active_ids, mode=mode, include_aliases=False)
+    forbidden = not_same_pairs(db, active_ids) if mode == "on" else set()
+    local_stats = _local_identity_stats(db, active_ids) if mode == "on" else {}
     for item, product in zip(items, product_by_item):
         if not isinstance(item, dict):
             continue
         item.setdefault("source", "central_or_local_name")
-        if product is None:
+        search_reason = item.pop("_identity_search_reason", None)
+        item.pop("_identity_product_id", None)
+        if product is None or product.status != "active":
             central_uuid = item.get("product_uuid") or item.get("uuid")
+            archived = (product is not None and product.status == "archived") or _central_item_status(item) == "archived"
             item["identity"] = {
                 **identity_mode_semantics(mode),
                 "applied": mode == "on",
-                "state": "unknown",
-                "product_id": None,
+                "state": "archived" if archived else "unknown",
+                "product_id": product.id if archived else None,
                 "product_uuid": central_uuid,
                 "fallback": "canonical_name",
                 "reliability": None,
             }
+            if search_reason:
+                item["identity"]["search_reason"] = search_reason
             if mode == "on":
                 item["purchases_unverified"] = item.get("purchases")
                 item["min_price_unverified"] = item.get("min_price")
@@ -307,7 +541,6 @@ def _enrich_catalog_identity(db: Session, items: list, q: str) -> list:
                 item["stats_source"] = "central_unverified_excluded"
             continue
         identity = dict(payloads.get(product.id) or {})
-        search_reason = item.pop("_identity_search_reason", None)
         if search_reason:
             identity["search_reason"] = search_reason
         item["identity"] = identity
@@ -327,18 +560,20 @@ def _enrich_catalog_identity(db: Session, items: list, q: str) -> list:
                 other for pair in forbidden if product.id in pair for other in pair if other != product.id
             )
     if mode == "on":
-        # Prodotti locali distinti (UUID diversi) o dichiarati diversi non
-        # vengono ri-fusi dal raggruppamento per nome già applicato a monte:
-        # se una voce raggruppata contiene più identità, resta una voce per
-        # identità con i suoi nomi sorgente dichiarati.
-        seen_uuids: set[str] = set()
+        by_uuid: dict[str, dict] = {}
         deduped = []
         for item in items:
             uuid = item.get("product_uuid") if isinstance(item, dict) else None
-            if uuid and uuid in seen_uuids:
+            if uuid and uuid in by_uuid:
+                # Stesso UUID da nomi canonici diversi: conserva tutti i nomi.
+                existing = by_uuid[uuid]
+                names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
+                for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
+                    if name and name not in names:
+                        names.append(name)
                 continue
             if uuid:
-                seen_uuids.add(uuid)
+                by_uuid[uuid] = item
             deduped.append(item)
         items = deduped
     return items
@@ -346,67 +581,100 @@ def _enrich_catalog_identity(db: Session, items: list, q: str) -> list:
 
 @router.get("/products")
 async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), db: Session = Depends(get_db)):
-    # The central catalogue is the source of truth when Supabase is enabled.
-    # Do not let an older/local product mirror reintroduce zero-price rows.
+    skip = max(0, int(skip or 0))
+    limit = max(1, int(limit or 50))
+    mode = get_product_identity_mode(db)
+    # Paginazione stabile: filtro + candidati alias + ordinamento
+    # deterministico prima di skip/limit.
+    # Margine per filtri (archiviati/catalogo) prima di skip/limit.
+    fetch_limit = min(2000, max(skip + limit, 200))
     try:
         terms = list(search_terms(q) if q.strip() else (q,))
         if len(q.split()) > 1:
             terms.append(q.split()[0])
         terms = tuple(dict.fromkeys(terms))
-        # Tutte le interrogazioni insieme (prima una alla volta: con i sinonimi sono decine).
-        pages = list(await asyncio.gather(*(central_product_page(term, limit) for term in terms)))
+        pages = list(await asyncio.gather(*(central_product_page(term, fetch_limit) for term in terms)))
         for page in pages:
             if page.get("message"):
                 log.warning("Catalogo centrale (/products q=%r): %s", q, page["message"])
         central = pages[0] if pages else {"enabled": False, "items": []}
-        # Se il centrale è irraggiungibile (tutte le interrogazioni in errore) non è una risposta «nessun prodotto»:
-        # si passa all'archivio locale invece di mostrare una lista vuota.
         central_answered = any(not page.get("message") for page in pages)
         if central.get("enabled") and central_answered and (any(page.get("items") for page in pages) or q.strip()):
-            merged = {}
-            for page in pages:
-                for item in page.get("items", []):
-                    if item.get("nome_canonico") and is_catalog_product(item["nome_canonico"]) and is_product_search_match(item["nome_canonico"], q):
-                        merged[(item.get("product_uuid") or item.get("uuid") or "", item["nome_canonico"])] = item
-            if not merged and len(q.strip()) >= 4:
-                # Nessun risultato: forse un errore di battitura. Cerca per prefisso e confronta in modo approssimato.
-                for item in (await central_product_page(q.strip()[:3], 2000)).get("items", []):
-                    name = item.get("nome_canonico")
-                    if name and is_catalog_product(name) and _typo_match(q, name):
-                        merged[(item.get("product_uuid") or item.get("uuid") or "", name)] = item
-            return _shape(list(merged.values()), q, db)
+            pool = _merge_central_catalog_items(pages, q)
+            if not pool and len(q.strip()) >= 4:
+                typo_page = await central_product_page(q.strip()[:3], 2000)
+                pool = _merge_central_catalog_items([typo_page], q, typo=True)
+            if mode == "on":
+                # Archiviati esclusi prima di ordinamento/paginazione.
+                local_products = _batch_local_products(db, pool)
+                pool = [
+                    item for item, product in zip(pool, local_products)
+                    if _central_item_status(item) != "archived"
+                    and not (product is not None and product.status == "archived")
+                ]
+            if mode == "on" and q.strip():
+                existing_uuids = {str(item.get("uuid") or item.get("product_uuid") or "") for item in pool}
+                pool = [*pool, *_alias_catalog_items(db, q, existing_uuids, max(100, skip + limit))]
+            pool.sort(key=lambda item: _catalog_sort_key(item, q))
+            page_items = pool[skip:skip + limit]
+            # Lo shape on può escludere archiviati; l'ordine del pool
+            # deterministico viene preservato.
+            return _shape(page_items, q, db, add_alias_candidates=False)
     except Exception:  # noqa: BLE001 - si ripiega sull'archivio locale, ma lasciando traccia
         log.warning("Ricerca prodotti centrale fallita (q=%r), uso l'archivio locale", q, exc_info=True)
     stmt = select(Product)
-    if get_product_identity_mode(db) == "on":
+    if mode == "on":
         stmt = stmt.where(Product.status == "active")
     visible = visible_products_clause(db)
     if visible is not None:
         stmt = stmt.where(visible)
     if q.strip():
-        # Stessa semantica della ricerca centrale: sinonimi, parole in qualsiasi ordine, famiglie.
         clauses = [Product.nome_canonico.ilike(f"%{term}%") for term in dict.fromkeys((*search_terms(q), q.strip())) if term]
         stmt = stmt.where(or_(*clauses))
-    candidates = db.scalars(stmt.order_by(Product.nome_canonico).limit(2000)).all()
-    mode = get_product_identity_mode(db)
+    # Niente tetto arbitrario prima di filtro/paginazione: pre-filtro SQL,
+    # poi match/catalogo/alias, ordinamento deterministico, skip/limit.
+    candidates = db.scalars(stmt.order_by(Product.nome_normalizzato, Product.nome_canonico, Product.id)).all()
+    alias_candidate_ids: set[int] = set()
     if q.strip():
         matched = [p for p in candidates if is_product_search_match(p.nome_canonico, q)]
         if mode == "on":
             seen = {p.id for p in matched}
-            for candidate in identity_search_candidates(db, q, limit=100):
+            for candidate in identity_search_candidates(db, q, limit=max(100, skip + limit)):
                 product = candidate["product"]
-                if product.id not in seen:
+                if product.status == "active":
+                    alias_candidate_ids.add(product.id)
+                if product.id not in seen and product.status == "active":
                     matched.append(product)
                     seen.add(product.id)
         if not matched and len(q.strip()) >= 4:
-            matched = [p for p in db.scalars(select(Product).where(visible).order_by(Product.nome_canonico).limit(20000) if visible is not None else select(Product).order_by(Product.nome_canonico).limit(20000)).all() if _typo_match(q, p.nome_canonico) and (mode != "on" or p.status == "active")]
+            typo_stmt = select(Product)
+            if visible is not None:
+                typo_stmt = typo_stmt.where(visible)
+            if mode == "on":
+                typo_stmt = typo_stmt.where(Product.status == "active")
+            matched = [
+                p for p in db.scalars(typo_stmt.order_by(Product.nome_normalizzato, Product.nome_canonico, Product.id)).all()
+                if _typo_match(q, p.nome_canonico)
+            ]
         candidates = matched
-    items = [p for p in candidates[skip: skip + limit] if is_catalog_product(p.nome_canonico)]
+    candidates = [p for p in candidates if is_catalog_product(p.nome_canonico)]
+    candidates.sort(key=lambda p: (
+        0 if p.id in alias_candidate_ids else 1,
+        *_catalog_sort_key(
+            {"nome_canonico": p.nome_canonico, "catalog_key": f"uuid:{p.uuid}", "canonical_names": [p.nome_canonico]}, q
+        ),
+    ))
+    items = candidates[skip:skip + limit]
     result = []
     if mode == "on":
         stats_by_product = _local_identity_stats(db, [p.id for p in items])
         for p in items:
-            result.append({**ProductOut.model_validate(p).model_dump(), "source": "local", **stats_by_product.get(p.id, {})})
+            result.append({
+                **ProductOut.model_validate(p).model_dump(), "source": "local",
+                "canonical_names": [p.nome_canonico],
+                "catalog_key": f"uuid:{p.uuid}", "stable_key": f"uuid:{p.uuid}",
+                **stats_by_product.get(p.id, {}),
+            })
     else:
         legacy_stats = {
             int(pid): (min_price, max_price, avg_price, count)
@@ -422,13 +690,26 @@ async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), d
         }
         for p in items:
             stats = legacy_stats.get(p.id, (None, None, None, 0))
-            result.append({**ProductOut.model_validate(p).model_dump(), "source": "local", "min_price": float(stats[0]) if stats[0] else None, "max_price": float(stats[1]) if stats[1] else None, "avg_price": float(stats[2]) if stats[2] else None, "purchases": stats[3]})
+            result.append({
+                **ProductOut.model_validate(p).model_dump(), "source": "local",
+                "canonical_names": [p.nome_canonico],
+                "catalog_key": f"uuid:{p.uuid}", "stable_key": f"uuid:{p.uuid}",
+                "min_price": float(stats[0]) if stats[0] else None,
+                "max_price": float(stats[1]) if stats[1] else None,
+                "avg_price": float(stats[2]) if stats[2] else None,
+                "purchases": stats[3],
+            })
     if result:
-        return _shape(result, q, db)
+        return _shape(result, q, db, add_alias_candidates=False)
     try:
-        central = await central_product_page(q, limit)
-        items = [item for item in central.get("items", []) if is_catalog_product(item.get("nome_canonico", ""))]
-        return _shape(items, q, db)
+        central = await central_product_page(q, fetch_limit)
+        pool = _merge_central_catalog_items([central], q) if q.strip() else [
+            {**item, "canonical_names": item.get("canonical_names") or [item.get("nome_canonico")]}
+            for item in central.get("items", [])
+            if isinstance(item, dict) and is_catalog_product(item.get("nome_canonico", ""))
+        ]
+        pool.sort(key=lambda item: _catalog_sort_key(item, q))
+        return _shape(pool[skip:skip + limit], q, db, add_alias_candidates=False)
     except Exception:  # noqa: BLE001
         log.warning("Ricerca prodotti: nessuna fonte disponibile (q=%r)", q, exc_info=True)
         return result
@@ -447,11 +728,277 @@ def add_product(payload: ProductIn, db: Session = Depends(get_db)):
         return item
 
 
+def _legacy_setting_dict(db: Session, key: str) -> dict:
+    setting = db.get(AppSetting, key)
+    try:
+        value = json.loads(setting.value) if setting and setting.value else {}
+    except (TypeError, ValueError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _expected_version(payload: dict) -> int | None:
+    for field in ("expected_version", "version"):
+        if field in payload and payload[field] is not None:
+            value = payload[field]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise HTTPException(400, "Versione attesa non valida")
+            return value
+    return None
+
+
+def _check_expected_version(payload: dict, current_version: int) -> None:
+    expected = _expected_version(payload)
+    if expected is not None and expected != int(current_version or 0):
+        raise HTTPException(409, {
+            "message": "Versione non aggiornata: ricarica prima di salvare",
+            "current_version": int(current_version or 0),
+            "expected_version": expected,
+        })
+
+
+def _canonical_name_counts(by_id: dict[int, SimpleNamespace]) -> tuple[dict[str, set[int]], dict[str, set[int]]]:
+    active: dict[str, set[int]] = {}
+    all_products: dict[str, set[int]] = {}
+    for product in by_id.values():
+        normalized = normalize_text(product.nome_canonico or "")
+        if not normalized:
+            continue
+        if product.status in {"active", "archived"}:
+            all_products.setdefault(normalized, set()).add(product.id)
+        if product.status == "active":
+            active.setdefault(normalized, set()).add(product.id)
+    return active, all_products
+
+
+def _name_key_is_unambiguous(product, active_names: dict, all_names: dict) -> bool:
+    normalized = normalize_text(product.nome_canonico or "")
+    return (
+        active_names.get(normalized) == {product.id}
+        and all_names.get(normalized) == {product.id}
+    )
+
+
+def _sanitize_config_payload(payload: dict) -> dict:
+    pieces = payload.get("pieces_per_pack")
+    if pieces is not None:
+        try:
+            value = float(pieces)
+        except (TypeError, ValueError):
+            value = math.nan
+        payload["pieces_per_pack"] = value if math.isfinite(value) and value > 0 else None
+    return payload
+
+
+def _stable_configs_local(db: Session) -> dict[str, dict]:
+    """Config stabili batch senza leak omonimi/archiviati.
+
+    La tabella è autorevole quando esiste (JSON stale non riesuma campi
+    azzerati); il fallback nome legacy vale solo se univoco e dichiarato.
+    """
+    by_id = _product_rows_by_id(db)
+    by_uuid = {product.uuid: product for product in by_id.values() if product.uuid}
+    active_names, all_names = _canonical_name_counts(by_id)
+    # Config DB: successore vince sul predecessore.
+    db_configs: dict[int, tuple[ProductConfig, SimpleNamespace, bool]] = {}
+    for config in db.scalars(select(ProductConfig).order_by(ProductConfig.product_id)).all():
+        owner = _resolve_product_row(by_id.get(config.product_id), by_id)
+        if owner is None or owner.status != "active" or not owner.uuid:
+            continue
+        is_predecessor = config.product_id != owner.id
+        current = db_configs.get(owner.id)
+        if current is None or (current[2] and not is_predecessor):
+            db_configs[owner.id] = (config, owner, is_predecessor)
+
+    out: dict[str, dict] = {}
+    legacy = _legacy_setting_dict(db, "product_configs")
+    for key, value in legacy.items():
+        if not isinstance(value, dict):
+            continue
+        key = str(key)
+        if key.startswith("product:"):
+            owner = _resolve_product_row(by_uuid.get(key.removeprefix("product:")), by_id)
+            if owner is None or owner.status != "active":
+                continue
+            db_entry = db_configs.get(owner.id)
+            json_version = value.get("version") if isinstance(value.get("version"), int) else None
+            if db_entry is not None and not (json_version is not None and json_version > int(db_entry[0].version or 0)):
+                continue
+            payload = _sanitize_config_payload(dict(value))
+            payload.update({
+                "product_id": owner.id, "product_uuid": owner.uuid,
+                "stable_key": f"product:{owner.uuid}",
+                "name_fallback": "legacy_stable_json",
+            })
+            out[payload["stable_key"]] = payload
+            continue
+        explicit_uuid = value.get("product_uuid")
+        explicit_id = value.get("product_id")
+        owner = None
+        if explicit_uuid:
+            owner = _resolve_product_row(by_uuid.get(str(explicit_uuid)), by_id)
+        elif isinstance(explicit_id, int) and not isinstance(explicit_id, bool):
+            owner = _resolve_product_row(by_id.get(explicit_id), by_id)
+        normalized_key = normalize_text(key)
+        if owner is not None:
+            # Chiave nome esplicita di un altro prodotto/archiviato: niente leak.
+            if owner.status != "active" or normalized_key != normalize_text(owner.nome_canonico or ""):
+                continue
+            if owner.id in db_configs:
+                continue
+            if not _name_key_is_unambiguous(owner, active_names, all_names):
+                continue
+            payload = _sanitize_config_payload(dict(value))
+            payload.update({
+                "product_id": owner.id, "product_uuid": owner.uuid,
+                "stable_key": f"product:{owner.uuid}",
+                "name_fallback": "legacy_unique",
+            })
+            out[key] = payload
+            out[payload["stable_key"]] = payload
+            continue
+        candidates = active_names.get(normalized_key, set())
+        if not all_names.get(normalized_key):
+            # Config legacy per descrizione sorgente, nessun prodotto
+            # canonico omonimo: resta dichiarata come legacy.
+            payload = _sanitize_config_payload(dict(value))
+            payload.update({
+                "name_fallback": "legacy_declared",
+                "version": value.get("version") if isinstance(value.get("version"), int) else 0,
+            })
+            out[key] = payload
+            continue
+        if len(candidates) != 1 or len(all_names.get(normalized_key, set())) != 1:
+            # Omonimi attivi/archiviati: fallback nome ambiguo, non esposto.
+            continue
+        owner = by_id[next(iter(candidates))]
+        if owner.id in db_configs:
+            continue
+        payload = _sanitize_config_payload(dict(value))
+        payload.update({
+            "product_id": owner.id, "product_uuid": owner.uuid,
+            "stable_key": f"product:{owner.uuid}",
+            "name_fallback": "legacy_unique",
+            "version": value.get("version") if isinstance(value.get("version"), int) else 0,
+        })
+        out[key] = payload
+        out[payload["stable_key"]] = payload
+
+    for config, owner, _is_predecessor in db_configs.values():
+        payload = config_payload(config, owner)
+        payload["product_id"] = owner.id
+        out[payload["stable_key"]] = payload
+        if _name_key_is_unambiguous(owner, active_names, all_names):
+            out[owner.nome_canonico] = payload
+    return out
+
+
+def _stable_tracking_local(db: Session) -> dict:
+    by_id = _product_rows_by_id(db)
+    by_uuid = {product.uuid: product for product in by_id.values() if product.uuid}
+    active_names, all_names = _canonical_name_counts(by_id)
+    db_tracking: dict[int, tuple[ProductTracking, SimpleNamespace, bool]] = {}
+    for item in db.scalars(select(ProductTracking).order_by(ProductTracking.product_id)).all():
+        owner = _resolve_product_row(by_id.get(item.product_id), by_id)
+        if owner is None or owner.status != "active" or not owner.uuid:
+            continue
+        is_predecessor = item.product_id != owner.id
+        current = db_tracking.get(owner.id)
+        if current is None or (current[2] and not is_predecessor):
+            db_tracking[owner.id] = (item, owner, is_predecessor)
+
+    out: dict = {}
+    legacy = _legacy_setting_dict(db, "product_tracking")
+    for key, value in legacy.items():
+        key = str(key)
+        enabled = bool(value.get("enabled")) if isinstance(value, dict) else bool(value)
+        if key.startswith("product:"):
+            owner = _resolve_product_row(by_uuid.get(key.removeprefix("product:")), by_id)
+            if owner is None or owner.status != "active":
+                continue
+            db_entry = db_tracking.get(owner.id)
+            json_version = value.get("version") if isinstance(value, dict) and isinstance(value.get("version"), int) else None
+            if db_entry is not None and not (json_version is not None and json_version > int(db_entry[0].version or 0)):
+                continue
+            payload = _sanitize_config_payload(dict(value)) if isinstance(value, dict) else {}
+            payload.update({
+                "enabled": enabled, "product_id": owner.id,
+                "product_uuid": owner.uuid, "stable_key": f"product:{owner.uuid}",
+                "name_fallback": "legacy_stable_json",
+            })
+            out[payload["stable_key"]] = payload
+            continue
+        explicit_uuid = value.get("product_uuid") if isinstance(value, dict) else None
+        explicit_id = value.get("product_id") if isinstance(value, dict) else None
+        owner = None
+        if explicit_uuid:
+            owner = _resolve_product_row(by_uuid.get(str(explicit_uuid)), by_id)
+        elif isinstance(explicit_id, int) and not isinstance(explicit_id, bool):
+            owner = _resolve_product_row(by_id.get(explicit_id), by_id)
+        normalized_key = normalize_text(key)
+        if owner is not None:
+            if owner.status != "active" or normalized_key != normalize_text(owner.nome_canonico or ""):
+                continue
+            if owner.id in db_tracking or not _name_key_is_unambiguous(owner, active_names, all_names):
+                continue
+        else:
+            candidates = active_names.get(normalized_key, set())
+            if len(candidates) != 1 or len(all_names.get(normalized_key, set())) != 1:
+                # Nome legacy senza prodotto univoco: resta dichiarato solo
+                # se non corrisponde ad alcun prodotto (compatibilità).
+                if not all_names.get(normalized_key) and enabled:
+                    out[key] = True
+                continue
+            owner = by_id[next(iter(candidates))]
+            if owner.id in db_tracking:
+                continue
+        if enabled:
+            out[key] = True
+            out[f"product:{owner.uuid}"] = {
+                "enabled": True, "product_id": owner.id, "product_uuid": owner.uuid,
+                "stable_key": f"product:{owner.uuid}", "source_name": key,
+                "name_fallback": "legacy_unique",
+                "version": value.get("version") if isinstance(value, dict) and isinstance(value.get("version"), int) else 0,
+            }
+    for item, owner, _is_predecessor in db_tracking.values():
+        payload = tracking_payload(item, owner)
+        payload["product_id"] = owner.id
+        out[payload["stable_key"]] = payload
+        if _name_key_is_unambiguous(owner, active_names, all_names):
+            if item.enabled:
+                out[owner.nome_canonico] = True
+            else:
+                out.pop(owner.nome_canonico, None)
+    return out
+
+
+def _cleanup_product_json_keys(configs: dict, db: Session, product, source_name: str, old_source: str | None = None) -> None:
+    """Rimuove chiavi JSON stale dello stesso prodotto, senza toccare omonimi."""
+    by_id = _product_rows_by_id(db)
+    active_names, all_names = _canonical_name_counts(by_id)
+    owner_row = by_id.get(product.id)
+    unambiguous = bool(owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names))
+    own_names = {
+        normalize_text(name) for name in (product.nome_canonico, source_name, old_source) if name
+    }
+    for key in list(configs):
+        value = configs.get(key)
+        explicit_uuid = value.get("product_uuid") if isinstance(value, dict) else None
+        explicit_id = value.get("product_id") if isinstance(value, dict) else None
+        if key == f"product:{product.uuid}" or explicit_uuid == product.uuid or explicit_id == product.id:
+            configs.pop(key, None)
+        elif normalize_text(str(key)) in own_names and (
+            unambiguous
+            or normalize_text(str(key)) == normalize_text(old_source or "")
+            or (isinstance(value, dict) and normalize_text(str(value.get("source_name") or "")) in own_names and explicit_uuid)
+        ):
+            configs.pop(key, None)
+
+
 @router.get("/product-config")
 def product_configs(db: Session = Depends(get_db)):
-    # Chiavi legacy per nome + chiavi stabili product:<uuid>: la seconda
-    # sopravvive alla rinomina del prodotto.
-    return stable_product_configs(db)
+    # Chiavi legacy per nome solo se univoche + chiavi stabili product:<uuid>.
+    return _stable_configs_local(db)
 
 
 @router.put("/product-config")
@@ -459,6 +1006,7 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
     for field in ("source_name", "configured_name", "manufacturer", "category", "subcategory", "normalization_unit"):
         if field in payload and payload[field] is not None and not isinstance(payload[field], str):
             raise HTTPException(400, f"Campo {field} non valido")
+    _expected_version(payload)
     source_name = str(payload.get("source_name") or "").strip()
     product = resolve_product_reference(
         db,
@@ -472,36 +1020,36 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
         source_name = source_name or product.nome_canonico
     if len(source_name) < 2:
         raise HTTPException(400, "Nome prodotto obbligatorio")
-    # Read-modify-write JSON + dual-write identità sono un'unica sezione
-    # critica: un rebuild o un altro salvataggio non possono interleave.
     with identity_write_lock(db, expire=True):
         if product is not None:
             product = resolve_product_reference(db, product_id=product.id, product_uuid=product.uuid)
-        setting = db.get(AppSetting, "product_configs")
-        try:
-            configs = json.loads(setting.value) if setting and setting.value else {}
-        except (TypeError, ValueError):
-            configs = {}
-        if not isinstance(configs, dict):
-            configs = {}
-        existing: dict = {}
-        if product is not None:
-            record_existing = db.get(ProductConfig, product.id)
-            if record_existing is not None:
-                existing = {
-                    "configured_name": record_existing.display_name,
-                    "manufacturer": record_existing.manufacturer,
-                    "category": record_existing.category,
-                    "subcategory": record_existing.subcategory,
-                    "pieces_per_pack": float(record_existing.pieces_per_pack) if record_existing.pieces_per_pack is not None else None,
-                    "normalization_unit": record_existing.normalization_unit,
-                }
-            for key in (f"product:{product.uuid}", product.nome_canonico, source_name):
-                if isinstance(configs.get(key), dict):
-                    existing = {**configs[key], **{k: v for k, v in existing.items() if v is not None}}
-                    break
-        elif isinstance(configs.get(source_name), dict):
-            existing = dict(configs[source_name])
+            if product is None:
+                raise HTTPException(400, "Riferimento prodotto non valido o incoerente")
+        configs = _legacy_setting_dict(db, "product_configs")
+        record_existing = db.get(ProductConfig, product.id) if product is not None else None
+        legacy_existing = configs.get(f"product:{product.uuid}") if product is not None else configs.get(source_name)
+        if not isinstance(legacy_existing, dict):
+            legacy_existing = configs.get(source_name) if isinstance(configs.get(source_name), dict) else {}
+        current_version = (
+            int(record_existing.version or 0) if record_existing is not None
+            else int(legacy_existing.get("version") or 0) if isinstance(legacy_existing.get("version"), int)
+            else 0
+        )
+        _check_expected_version(payload, current_version)
+        # Tabella autorevole: JSON stale non riesuma campi azzerati.
+        if record_existing is not None:
+            existing = {
+                "configured_name": record_existing.display_name,
+                "manufacturer": record_existing.manufacturer,
+                "category": record_existing.category,
+                "subcategory": record_existing.subcategory,
+                "pieces_per_pack": float(record_existing.pieces_per_pack) if record_existing.pieces_per_pack is not None else None,
+                "normalization_unit": record_existing.normalization_unit,
+            }
+            old_source = record_existing.source_name_legacy
+        else:
+            existing = dict(legacy_existing)
+            old_source = existing.get("source_name")
         config = {
             "configured_name": existing.get("configured_name") or (product.nome_canonico if product else source_name),
             "manufacturer": existing.get("manufacturer"),
@@ -516,26 +1064,42 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
         if not config.get("configured_name") or len(str(config["configured_name"])) < 2:
             raise HTTPException(400, "Nome configurato obbligatorio")
         if "pieces_per_pack" in payload:
-            if isinstance(payload.get("pieces_per_pack"), bool):
-                raise HTTPException(400, "Pezzi per confezione non valido")
+            raw_pieces = payload.get("pieces_per_pack")
+            if raw_pieces is None:
+                config["pieces_per_pack"] = None
+            else:
+                if isinstance(raw_pieces, bool):
+                    raise HTTPException(400, "Pezzi per confezione non valido")
+                try:
+                    pieces = float(raw_pieces)
+                except (TypeError, ValueError):
+                    raise HTTPException(400, "Pezzi per confezione non valido")
+                if not math.isfinite(pieces) or pieces <= 0:
+                    raise HTTPException(400, "Pezzi per confezione non valido")
+                config["pieces_per_pack"] = pieces
+        elif config.get("pieces_per_pack") is not None:
             try:
-                pieces = float(payload.get("pieces_per_pack") or 0)
+                existing_pieces = float(config["pieces_per_pack"])
             except (TypeError, ValueError):
-                raise HTTPException(400, "Pezzi per confezione non valido")
-            config["pieces_per_pack"] = pieces if pieces > 0 else None
+                existing_pieces = math.nan
+            config["pieces_per_pack"] = existing_pieces if math.isfinite(existing_pieces) and existing_pieces > 0 else None
         config = {key: value for key, value in config.items() if value is not None}
-        if product is None or normalize_text(source_name) == normalize_text(product.nome_canonico or ""):
-            configs[source_name] = config
-        else:
-            configs.pop(source_name, None)
-        stable_key = None
+        new_version = current_version + 1
         if product is not None and product.uuid:
+            _cleanup_product_json_keys(configs, db, product, source_name, old_source)
             stable_key = f"product:{product.uuid}"
-            configs[stable_key] = {**config, "product_id": product.id, "product_uuid": product.uuid, "source_name": source_name}
-            configs[product.nome_canonico] = configs[stable_key]
-            record = db.get(ProductConfig, product.id)
-            if record is None:
-                record = ProductConfig(product_id=product.id)
+            stored = {
+                **config, "product_id": product.id, "product_uuid": product.uuid,
+                "source_name": source_name, "version": new_version,
+            }
+            configs[stable_key] = stored
+            by_id = _product_rows_by_id(db)
+            active_names, all_names = _canonical_name_counts(by_id)
+            owner_row = by_id.get(product.id)
+            if owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names):
+                configs[product.nome_canonico] = stored
+            record = record_existing or ProductConfig(product_id=product.id)
+            if record_existing is None:
                 db.add(record)
             record.display_name = config.get("configured_name")
             record.manufacturer = config.get("manufacturer")
@@ -545,7 +1109,10 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
             record.pieces_per_pack = Decimal(str(config["pieces_per_pack"])) if config.get("pieces_per_pack") is not None else None
             record.normalization_unit = config.get("normalization_unit")
             record.source_name_legacy = source_name
-            record.version = int(record.version or 1) + 1
+            record.version = new_version
+        else:
+            stored = {**config, "source_name": source_name, "version": new_version}
+            configs[source_name] = stored
         db.merge(AppSetting(key="product_configs", value=json.dumps(configs, ensure_ascii=False)))
         audit(db, "product.configured", f"Configurato prodotto {source_name} come {config.get('configured_name')}")
         db.commit()
@@ -558,20 +1125,22 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
             record = db.get(ProductConfig, product.id)
             if record is not None:
                 return {**config, **config_payload(record, product)}
-        return configs.get(source_name, config)
+        # Forma legacy invariata; la versione è esposta dalla GET.
+        return dict(config)
 
 
 @router.get("/product-tracking")
 def product_tracking(db: Session = Depends(get_db)):
-    return stable_product_tracking(db)
+    return _stable_tracking_local(db)
 
 
 @router.put("/product-tracking")
 def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
     if "source_name" in payload and payload["source_name"] is not None and not isinstance(payload["source_name"], str):
         raise HTTPException(400, "Campo source_name non valido")
-    if "enabled" in payload and not isinstance(payload["enabled"], bool):
+    if "enabled" in payload and payload["enabled"] is not None and not isinstance(payload["enabled"], bool):
         raise HTTPException(400, "Campo enabled non valido")
+    _expected_version(payload)
     source_name = str(payload.get("source_name") or "").strip()
     product = resolve_product_reference(
         db,
@@ -588,40 +1157,58 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
     with identity_write_lock(db, expire=True):
         if product is not None:
             product = resolve_product_reference(db, product_id=product.id, product_uuid=product.uuid)
-        setting = db.get(AppSetting, "product_tracking")
-        try:
-            tracking = json.loads(setting.value) if setting and setting.value else {}
-        except (TypeError, ValueError):
-            tracking = {}
-        if not isinstance(tracking, dict):
-            tracking = {}
-        enabled = bool(payload.get("enabled"))
-        if product is None or normalize_text(source_name) == normalize_text(product.nome_canonico or ""):
-            if enabled:
-                tracking[source_name] = True
-            else:
-                tracking.pop(source_name, None)
+            if product is None:
+                raise HTTPException(400, "Riferimento prodotto non valido o incoerente")
+        tracking = _legacy_setting_dict(db, "product_tracking")
+        record_existing = db.get(ProductTracking, product.id) if product is not None else None
+        legacy_existing = tracking.get(f"product:{product.uuid}") if product is not None else tracking.get(source_name)
+        if legacy_existing is None and product is not None:
+            legacy_existing = tracking.get(source_name)
+        legacy_version = (
+            int(legacy_existing.get("version") or 0)
+            if isinstance(legacy_existing, dict) and isinstance(legacy_existing.get("version"), int)
+            else 0
+        )
+        current_version = int(record_existing.version or 0) if record_existing is not None else legacy_version
+        _check_expected_version(payload, current_version)
+        # Partial senza enabled: preserva lo stato esistente.
+        if "enabled" in payload and payload["enabled"] is not None:
+            enabled = bool(payload["enabled"])
+        elif record_existing is not None:
+            enabled = bool(record_existing.enabled)
+        elif isinstance(legacy_existing, dict):
+            enabled = bool(legacy_existing.get("enabled"))
+        elif legacy_existing is not None:
+            enabled = bool(legacy_existing)
         else:
-            tracking.pop(source_name, None)
+            enabled = False
+        new_version = current_version + 1
+        old_source = record_existing.source_name_legacy if record_existing is not None else None
         if product is not None and product.uuid:
+            _cleanup_product_json_keys(tracking, db, product, source_name, old_source)
             stable_key = f"product:{product.uuid}"
             tracking[stable_key] = {
                 "enabled": enabled,
                 "product_id": product.id,
                 "product_uuid": product.uuid,
                 "source_name": source_name,
+                "version": new_version,
             }
-            if enabled:
+            by_id = _product_rows_by_id(db)
+            active_names, all_names = _canonical_name_counts(by_id)
+            owner_row = by_id.get(product.id)
+            if enabled and owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names):
                 tracking[product.nome_canonico] = True
-            else:
-                tracking.pop(product.nome_canonico, None)
-            record = db.get(ProductTracking, product.id)
-            if record is None:
-                record = ProductTracking(product_id=product.id)
+            record = record_existing or ProductTracking(product_id=product.id)
+            if record_existing is None:
                 db.add(record)
             record.enabled = enabled
             record.source_name_legacy = source_name
-            record.version = int(record.version or 1) + 1
+            record.version = new_version
+        else:
+            tracking[source_name] = {
+                "enabled": enabled, "source_name": source_name, "version": new_version,
+            }
         db.merge(AppSetting(key="product_tracking", value=json.dumps(tracking, ensure_ascii=False)))
         audit(db, "product.tracking_updated", f"Monitoraggio prezzo {'attivato' if enabled else 'disattivato'} per {source_name}")
         db.commit()
@@ -643,40 +1230,50 @@ def product_detail(product_id: int, db: Session = Depends(get_db)):
     if not product: raise HTTPException(404, "Prodotto non trovato")
     active = resolve_active_product(db, product) or product
     mode = get_product_identity_mode(db)
+    # Predecessori merged inclusi: history e stats coerenti sul successore.
+    related_ids = _predecessor_ids(db, active.id) | {product_id, active.id}
+    from ..models import InvoiceRowPolicy
     history = db.execute(
-        select(InvoiceRow, Invoice, Supplier)
+        select(InvoiceRow, Invoice, Supplier, InvoiceRowPolicy.analysis_status)
         .select_from(InvoiceRow)
         .join(Invoice, InvoiceRow.invoice_id == Invoice.id)
         .join(Supplier, Invoice.supplier_id == Supplier.id)
         .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
-        .where(or_(InvoiceRow.product_id.in_({product_id, active.id}), InvoiceRowMatch.product_id.in_({product_id, active.id})))
-        .order_by(Invoice.data)
+        .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
+        .where(or_(InvoiceRow.product_id.in_(related_ids), InvoiceRowMatch.product_id.in_(related_ids)))
+        .order_by(Invoice.data, InvoiceRow.id)
     ).all()
-    identities = load_row_identities(db, [r.id for r, _i, _s in history]) if mode != "off" else {}
+    identities = load_row_identities(db, [r.id for r, _i, _s, _a in history]) if mode != "off" else {}
     history_items = []
     seen_rows = set()
-    for r, i, s in history:
+    for r, i, s, analysis_status in history:
         if r.id in seen_rows:
             continue
         seen_rows.add(r.id)
-        item = {"date": i.data, "supplier": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": r.quantita, "price": r.prezzo_unitario, "normalized_price": r.prezzo_normalizzato, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id, "row_id": r.id}
+        item = {"date": i.data, "supplier": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": r.quantita, "price": r.prezzo_unitario, "normalized_price": r.prezzo_normalizzato, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id, "row_id": r.id, "analysis_status": analysis_status or "product"}
         if mode != "off":
             match, matched_product = identities.get(r.id, (None, None))
             item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product, supplier=s)
+            if item["analysis_status"] != "product":
+                item["identity"] = {**item["identity"], "reliable": False, "would_include_in_on": False, "exclusion_reason": "analysis_status_not_product"}
         history_items.append(item)
     identity = product_identity_payloads(db, [active.id], mode=mode, include_aliases=True).get(active.id)
+    if active.status == "archived" and isinstance(identity, dict):
+        identity = {**identity, "state": "archived", "archived": True}
     stats = _local_identity_stats(db, [active.id]).get(active.id) if mode == "on" else None
     return {
         "product": ProductOut.model_validate(active),
         "requested_product_id": product_id,
         "requested_status": product.status,
         "resolved_from_merged": product.id != active.id,
+        "related_product_ids": sorted(related_ids),
         "identity": identity,
         "aliases": (identity or {}).get("aliases", []),
         "history": history_items,
-        "history_reliable": [item for item in history_items if (item.get("identity") or {}).get("reliable")],
-        "history_excluded": [item for item in history_items if mode == "on" and not (item.get("identity") or {}).get("reliable")],
+        "history_reliable": [item for item in history_items if (item.get("identity") or {}).get("reliable") and item.get("analysis_status") == "product"],
+        "history_excluded": [item for item in history_items if mode == "on" and not ((item.get("identity") or {}).get("reliable") and item.get("analysis_status") == "product")],
         "stats": stats,
+        "stats_excluded_reason": (stats or {}).get("stats_excluded_reason") if mode == "on" else None,
     }
 
 

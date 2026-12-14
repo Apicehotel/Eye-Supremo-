@@ -1,8 +1,10 @@
 import re
+from collections import deque
+from types import SimpleNamespace
 from rapidfuzz import fuzz
 from sqlalchemy import and_, or_, select, text
-from sqlalchemy.orm import Session, selectinload
-from .models import Invoice, InvoiceRow, InvoiceRowMatch, Supplier
+from sqlalchemy.orm import Session
+from .models import Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRowPolicy, Product, Supplier
 from .normalization import normalize_text
 from .product_identity import get_product_identity_mode
 from .product_identity_integration import (
@@ -11,10 +13,9 @@ from .product_identity_integration import (
     load_row_identities,
     row_identity_payload,
 )
-from .eye_services import row_visible_to_role
+from .eye_services import role_exclusions, row_visible_to_role
 from .product_taxonomy import (
     QUESTION_FILLERS,
-    diversify_by_supplier,
     extract_product_query,
     product_stem,
     search_terms,
@@ -26,6 +27,61 @@ STOPWORDS = set(QUESTION_FILLERS) | {
     "nel", "nella", "negli", "da", "di", "il", "la", "le", "i", "un", "una", "fammi",
     "vedere", "mostra", "per",
 }
+
+
+def _diversify_by_supplier(records: list[dict], *, supplier_key: str = "supplier") -> list[dict]:
+    """Interleave per fornitore in O(n), senza pop(0) quadratico."""
+    buckets: dict[str, deque] = {}
+    order: list[str] = []
+    for row in records:
+        key = str(row.get(supplier_key) or "—")
+        if key not in buckets:
+            buckets[key] = deque()
+            order.append(key)
+        buckets[key].append(row)
+    out: list[dict] = []
+    remaining = len(records)
+    while remaining:
+        for key in order:
+            bucket = buckets[key]
+            if bucket:
+                out.append(bucket.popleft())
+                remaining -= 1
+    return out
+
+
+def _search_reason(candidate_reason: str, identity: dict) -> str:
+    """Reason per riga: un alias esatto non rende esatta una riga rifiutata."""
+    state = str(identity.get("state") or "unknown")
+    if candidate_reason.startswith("supplier_code"):
+        if state == "confirmed":
+            return "supplier_code_exact"
+        if state == "auto_high":
+            return "supplier_code_auto_high"
+        if state == "suggested":
+            return "supplier_code_suggested"
+        if state in {"rejected", "conflict"}:
+            return f"supplier_code_{state}"
+        return "supplier_code_unverified"
+    if candidate_reason.startswith("alias"):
+        if state == "confirmed":
+            return candidate_reason
+        if state == "auto_high":
+            return "alias_auto_high"
+        if state == "suggested":
+            return "alias_suggested"
+        if state in {"rejected", "conflict"}:
+            return f"alias_{state}"
+        return "alias_unverified"
+    if candidate_reason.startswith("canonical_name"):
+        if state in {"confirmed", "auto_high"}:
+            return candidate_reason
+        if state == "suggested":
+            return "canonical_name_suggested"
+        if state in {"rejected", "conflict"}:
+            return f"canonical_name_{state}"
+        return "canonical_name_unverified"
+    return candidate_reason
 
 
 def ensure_fts5(engine) -> bool:
@@ -86,13 +142,50 @@ def _fts_match_expr(needle: str) -> str | None:
 
 
 def _base_stmt():
+    """Colonne leggere per token comuni: niente ORM completi per riga."""
     return (
-        select(InvoiceRow, Invoice, Supplier)
+        select(
+            InvoiceRow.id, InvoiceRow.invoice_id, InvoiceRow.product_id,
+            InvoiceRow.descrizione_originale, InvoiceRow.descrizione_normalizzata,
+            InvoiceRow.codice_articolo_fornitore, InvoiceRow.codice_articolo_normalizzato,
+            InvoiceRow.quantita, InvoiceRow.prezzo_unitario, InvoiceRow.totale_riga,
+            InvoiceRow.prezzo_normalizzato, InvoiceRow.unita_normalizzata,
+            Invoice.id, Invoice.numero, Invoice.data,
+            Supplier.id, Supplier.ragione_sociale,
+            InvoiceRowPolicy.analysis_status,
+            Product.id, Product.nome_canonico, Product.categoria,
+        )
         .select_from(InvoiceRow)
         .join(Invoice, InvoiceRow.invoice_id == Invoice.id)
         .join(Supplier, Invoice.supplier_id == Supplier.id)
-        .options(selectinload(InvoiceRow.policy), selectinload(InvoiceRow.product))
+        .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
+        .outerjoin(Product, Product.id == InvoiceRow.product_id)
     )
+
+
+def _record_tuple(values):
+    (
+        row_id, invoice_id, product_id, description, normalized_description,
+        supplier_code, supplier_code_normalized, quantity, unit_price, row_total,
+        normalized_price, unit, inv_id, invoice_number, invoice_date,
+        supplier_id, supplier_name, analysis_status,
+        linked_product_id, canonical_name, category,
+    ) = values
+    row = SimpleNamespace(
+        id=row_id, invoice_id=invoice_id, product_id=product_id,
+        descrizione_originale=description, descrizione_normalizzata=normalized_description,
+        codice_articolo_fornitore=supplier_code,
+        codice_articolo_normalizzato=supplier_code_normalized,
+        quantita=quantity, prezzo_unitario=unit_price, totale_riga=row_total,
+        prezzo_normalizzato=normalized_price, unita_normalizzata=unit,
+        policy=SimpleNamespace(analysis_status=analysis_status) if analysis_status is not None else None,
+        product=SimpleNamespace(
+            id=linked_product_id, nome_canonico=canonical_name, categoria=category
+        ) if linked_product_id is not None else None,
+    )
+    invoice = SimpleNamespace(id=inv_id, numero=invoice_number, data=invoice_date)
+    supplier = SimpleNamespace(id=supplier_id, ragione_sociale=supplier_name)
+    return row, invoice, supplier
 
 
 def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier, identity: dict | None = None) -> dict:
@@ -200,7 +293,9 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
         stmt = stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
     # Tetto reale alle righe aggiunte dall'identità (la ricerca legacy resta
     # quella dichiarata full-archive).
-    rows = db.execute(stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc()).limit(1000)).all()
+    rows = [_record_tuple(values) for values in db.execute(
+        stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc()).limit(1000)
+    ).all()]
     matches = {
         match.invoice_row_id: match
         for match in db.scalars(
@@ -281,7 +376,9 @@ def _collect_all_matches(
 
     # Nessun .limit(): tutte le fatture/righe che matchano.
     try:
-        rows = db.execute(stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())).all()
+        rows = [_record_tuple(values) for values in db.execute(
+            stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())
+        ).all()]
     except Exception:
         # FTS assente/corrotto: riprova solo con ILIKE/stem.
         db.rollback()
@@ -290,7 +387,9 @@ def _collect_all_matches(
             stmt = stmt.where(or_(*product_clauses))
         if year:
             stmt = stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
-        rows = db.execute(stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())).all()
+        rows = [_record_tuple(values) for values in db.execute(
+            stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())
+        ).all()]
 
     if needle and not rows:
         # Fallback fuzzy su TUTTE le righe che contengono almeno un token prodotto.
@@ -319,7 +418,7 @@ def _collect_all_matches(
             candidate_stmt = candidate_stmt.where(or_(*fuzzy_bits))
         if year:
             candidate_stmt = candidate_stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
-        candidates = db.execute(candidate_stmt).all()
+        candidates = [_record_tuple(values) for values in db.execute(candidate_stmt).all()]
         ranked = [
             (fuzz.WRatio(needle, normalize_text(r.descrizione_originale)), (r, i, s))
             for r, i, s in candidates
@@ -334,20 +433,36 @@ def _collect_all_matches(
         rows = list(rows) + [item for item in identity_rows if item[0].id not in seen_row_ids]
 
     identities = load_row_identities(db, [row.id for row, _inv, _supplier in rows]) if mode != "off" else {}
+    has_role_rules = bool(role_exclusions(db, role_name))
+    identity_cache: dict[tuple, dict] = {}
     result: list[dict] = []
     for row, inv, supplier in rows:
-        if not row_visible_to_role(db, role_name, row, supplier):
+        if has_role_rules:
+            if not row_visible_to_role(db, role_name, row, supplier):
+                continue
+        elif row.policy and row.policy.analysis_status == "accounting_excluded":
             continue
         identity = None
         if mode != "off":
             match, product = identities.get(row.id, (None, None))
-            identity = row_identity_payload(mode=mode, row=row, match=match, product=product, supplier=supplier)
+            identity_key = (
+                match.status if match else None, match.method if match else None,
+                str(match.score) if match else None, match.evidence_json if match else None,
+                match.product_id if match else None,
+                product.id if product else None, supplier.id,
+                row.codice_articolo_fornitore, row.codice_articolo_normalizzato,
+                row.product_id,
+            )
+            template = identity_cache.get(identity_key)
+            if template is None:
+                template = row_identity_payload(
+                    mode=mode, row=row, match=match, product=product, supplier=supplier
+                )
+                identity_cache[identity_key] = template
+            identity = dict(template)
             candidate = candidate_reasons.get(row.id)
             if candidate:
-                reason = candidate["reason"]
-                if reason == "supplier_code_exact" and identity.get("state") != "confirmed":
-                    reason = "supplier_code_unverified"
-                identity["search_reason"] = reason
+                identity["search_reason"] = _search_reason(candidate["reason"], identity)
                 identity["search_rank"] = candidate["rank"]
         result.append(_serialize_row(row, inv, supplier, identity))
     if mode == "on":
@@ -356,7 +471,7 @@ def _collect_all_matches(
         rank = {"confirmed": 0, "auto_high": 1, "suggested": 2}
         result.sort(key=lambda item: rank.get((item.get("identity") or {}).get("state"), 3))
     # Diversifica: un fornitore con mille bomboloni non occupa tutta la prima pagina.
-    return diversify_by_supplier(result, supplier_key="supplier")
+    return _diversify_by_supplier(result, supplier_key="supplier")
 
 
 def invoice_search(
@@ -381,33 +496,77 @@ def invoice_search_page(
     offset: int = 0,
 ) -> dict:
     """Cerca su tutto l'archivio; paginazione solo per la risposta UI."""
-    from .eye_services import invoice_search_summary
-
     records = _collect_all_matches(db, query, role_name=role_name)
     offset = max(0, int(offset or 0))
     limit = max(1, int(limit or 50))
     page = records[offset: offset + limit]
-    suppliers = supplier_breakdown(records, supplier_key="supplier")
     mode = get_product_identity_mode(db)
+
+    # Una sola passata per summary/supplier/counts su token comuni.
+    def aggregate() -> dict:
+        return {"rows": 0, "invoices": set(), "row_total": 0.0, "quantity": 0.0, "suppliers": {}}
+
+    totals = {
+        "all": aggregate(),
+        "reliable": aggregate(),
+        "unverified": aggregate(),
+        "would_be": aggregate(),
+        "would_include": aggregate(),
+    }
     identity_counts: dict[str, int] = {}
+    search_reason_counts: dict[str, int] = {}
     for record in records:
-        state = (record.get("identity") or {}).get("state") or "legacy"
+        identity = record.get("identity") or {}
+        state = identity.get("state") or "legacy"
         identity_counts[state] = identity_counts.get(state, 0) + 1
-    reliable_records = [
-        record for record in records
-        if (record.get("identity") or {}).get("reliable") is True
-    ]
-    reliable_ids = {id(record) for record in reliable_records}
-    unverified_records = [record for record in records if id(record) not in reliable_ids]
+        reason = identity.get("search_reason")
+        if reason:
+            search_reason_counts[reason] = search_reason_counts.get(reason, 0) + 1
+        buckets = ["all", "reliable" if identity.get("reliable") is True else "unverified"]
+        if identity.get("would_be_reliable"):
+            buckets.append("would_be")
+        if identity.get("would_include_in_on"):
+            buckets.append("would_include")
+        for bucket_name in buckets:
+            bucket = totals[bucket_name]
+            bucket["rows"] += 1
+            bucket["invoices"].add(record.get("invoice_id"))
+            bucket["row_total"] += float(record.get("row_total") or 0)
+            bucket["quantity"] += float(record.get("quantity") or 0)
+            supplier = str(record.get("supplier") or "—")
+            bucket["suppliers"][supplier] = bucket["suppliers"].get(supplier, 0) + 1
+
+    def summary(bucket: dict) -> dict:
+        return {
+            "rows": bucket["rows"],
+            "invoices": len(bucket["invoices"]),
+            "row_total": round(bucket["row_total"], 2),
+            "quantity": round(bucket["quantity"], 4),
+        }
+
+    def breakdown(bucket: dict) -> list[dict]:
+        return [
+            {"supplier": name, "rows": count}
+            for name, count in sorted(bucket["suppliers"].items(), key=lambda item: (-item[1], item[0].lower()))
+        ]
+
+    suppliers = breakdown(totals["all"])
     return {
         "query": query,
-        "identity": {**identity_mode_semantics(mode), "counts": identity_counts},
-        "summary": invoice_search_summary(reliable_records if mode == "on" else records),
-        "summary_all": invoice_search_summary(records),
-        "summary_reliable": invoice_search_summary(reliable_records),
-        "summary_unverified": invoice_search_summary(unverified_records),
-        "suppliers_reliable": supplier_breakdown(reliable_records, supplier_key="supplier"),
-        "suppliers_unverified": supplier_breakdown(unverified_records, supplier_key="supplier"),
+        "identity": {
+            **identity_mode_semantics(mode),
+            "counts": identity_counts,
+            "search_reason_counts": search_reason_counts,
+        },
+        "summary": summary(totals["reliable"] if mode == "on" else totals["all"]),
+        "summary_all": summary(totals["all"]),
+        "summary_reliable": summary(totals["reliable"]),
+        "summary_unverified": summary(totals["unverified"]),
+        "summary_would_be_reliable": summary(totals["would_be"]),
+        "summary_would_include": summary(totals["would_include"]),
+        "suppliers_reliable": breakdown(totals["reliable"]),
+        "suppliers_unverified": breakdown(totals["unverified"]),
+        "suppliers_would_be_reliable": breakdown(totals["would_be"]),
         "results": page,
         "count": len(page),
         "total": len(records),

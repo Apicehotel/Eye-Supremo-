@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  aliasDetailText,
+  aliasValidityLabel,
+  autocompleteKeyAction,
+  buildSupplierDateMatrix,
+  canonicalNameAmbiguous,
   excludedSummaryText,
+  exportLimitText,
   exportScopeText,
   hasUnverifiedFallback,
   identityCsvHeaders,
@@ -12,19 +18,35 @@ import {
   identityStateLabel,
   identityStateLabelFor,
   identitySummaryText,
+  identitySupplierCodesText,
   identityTone,
+  invoiceIdentityToReview,
   isIdentityPreview,
+  isProposedIdentity,
   isIdentityToReview,
   isIdentityVisible,
+  mergeSavedProductConfig,
+  mergeSavedProductTracking,
   nextListIndex,
+  nextVisibleLimit,
+  normalizeUnitLabel,
+  orderRowKey,
+  productDetailUrl,
+  productIdentityPayload,
+  selectProductDetail,
   stableConfigFor,
+  supplierMatrixKey,
   stableTrackingFor,
+  supplierCodeLabel,
   supplierIdentityCheckboxVisible,
+  visiblePage,
+  groupProductHistoryByUnit,
 } from "../src/lib/productIdentity.ts";
 
 test("etichette identità e modalità sono esplicite", () => {
   assert.equal(identityStateLabel("confirmed"), "Confermato");
-  assert.equal(identityStateLabel("auto_high"), "Automatico affidabile");
+  assert.equal(identityStateLabel("auto_high"), "Automatico proposto · da verificare");
+  assert.equal(identityStateLabelFor({ mode: "on", state: "auto_high", reliable: true }), "Automatico affidabile");
   assert.equal(identityStateLabel("suggested"), "Suggerito · da verificare");
   assert.equal(identityStateLabel("conflict"), "Conflitto identità · da verificare");
   assert.equal(identityStateLabel("archived"), "Archiviato · identità non utilizzabile");
@@ -53,18 +75,18 @@ test("riepilogo shadow usa includerebbe/escluderebbe e reliable resta non applic
   assert.match(summary, /60% righe sarebbero affidabili/);
   assert.match(summary, /escluderebbe 2 righe/);
   assert.doesNotMatch(summary, /righe affidabili incluse|escluse 2 righe/);
-  assert.match(excludedSummaryText(identity), /^escluderebbe — identità suggerita: 1 righe/);
+  assert.match(excludedSummaryText(identity), /^escluderebbe — identità suggerita \(proposta esclusa\): 1 righe/);
   assert.match(excludedSummaryText(identity), /prodotto archiviato: 1 righe/);
   assert.equal(identityExcludedHeading(identity), "Escluderebbe se l’identità fosse attiva");
   assert.equal(isIdentityPreview(identity), true);
   assert.equal(identityTone({ mode: "shadow", state: "confirmed", reliable: false, would_be_reliable: true }), "warn");
   assert.equal(
     identityReliabilityLabel({ mode: "shadow", reliable: false, would_be_reliable: true, would_include_in_on: true }),
-    "sarebbe inclusa se l’identità fosse attiva",
+    "sarebbe inclusa se l’identità fosse attiva · ora non applicata",
   );
   assert.equal(
     identityReliabilityLabel({ mode: "shadow", reliable: false, would_be_reliable: false, would_include_in_on: false }),
-    "non sarebbe inclusa se l’identità fosse attiva",
+    "proposta non applicata · non sarebbe inclusa se l’identità fosse attiva",
   );
 });
 
@@ -130,13 +152,13 @@ test("CSV identità dichiara stato, affidabilità shadow e ambito/filtri", () =>
     "Prodotto canonico identità",
     "Stato identità",
     "Affidabilità identità",
-    "UUID prodotto",
+    "UUID prodotto/candidato dichiarato",
     "Modalità identità",
-    "Esclusioni identità",
+    "Esclusioni identità (ambito aggregato dichiarato)",
   ]);
   assert.equal(values[1], "Conflitto identità · da verificare");
-  assert.equal(values[2], "non sarebbe inclusa se l’identità fosse attiva");
-  assert.match(values[5], /^escluderebbe — conflitto identità/);
+  assert.equal(values[2], "proposta non applicata · non sarebbe inclusa se l’identità fosse attiva");
+  assert.match(values[5], /^ambito aggregato dichiarato — escluderebbe — conflitto identità/);
   assert.equal(
     exportScopeText("Consegne anno 2026", ["testo “inventato”", "solo identità da verificare"]),
     "Consegne anno 2026 · filtri applicati: testo “inventato” · solo identità da verificare",
@@ -151,19 +173,21 @@ test("filtro da verificare include suggeriti/ignoti/conflitti/archiviati, non af
   assert.equal(isIdentityToReview({ mode: "on", state: "archived" }), true);
   assert.equal(isIdentityToReview({ mode: "on", state: "identity_archived" }), true);
   assert.equal(isIdentityToReview({ mode: "on", state: "confirmed" }), false);
-  assert.equal(isIdentityToReview({ mode: "shadow", state: "auto_high", reliable: false, would_be_reliable: true }), false);
+  assert.equal(isIdentityToReview({ mode: "shadow", state: "auto_high", reliable: false, would_be_reliable: true }), true);
+  assert.equal(isIdentityToReview({ mode: "on", state: "auto_high", reliable: true }), false);
   assert.equal(isIdentityToReview(undefined), false);
 });
 
-test("checkbox identità ordini solo foglio, modalità visibile e tab pertinenti", () => {
+test("checkbox identità ordini foglio/fatture, modalità visibile e tab pertinenti", () => {
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "deliveries", mode: "shadow" }), true);
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "movements", mode: "on" }), true);
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "summary", mode: "on" }), true);
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "prices", mode: "on" }), true);
-  assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "invoices", mode: "on" }), false);
+  assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "invoices", mode: "on" }), true);
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "checks", mode: "on" }), false);
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "xml", mode: "on" }), false);
-  assert.equal(supplierIdentityCheckboxVisible({ sheet: false, tab: "deliveries", mode: "on" }), false);
+  assert.equal(supplierIdentityCheckboxVisible({ sheet: false, tab: "deliveries", mode: "on" }), true);
+  assert.equal(supplierIdentityCheckboxVisible({ sheet: false, tab: "invoices", mode: "shadow" }), true);
   assert.equal(supplierIdentityCheckboxVisible({ sheet: true, tab: "deliveries", mode: "off" }), false);
 });
 
@@ -184,9 +208,224 @@ test("configurazione e monitoraggio stabili vincono sul nome legacy, ma off rest
     "product:uuid-inventato": { configured_name: "Stabile", pieces_per_pack: 24 },
   };
   assert.equal(stableConfigFor(configs, item, "on").configured_name, "Stabile");
-  assert.equal(stableConfigFor(configs, item, "shadow").configured_name, "Stabile");
+  assert.equal(stableConfigFor(configs, item, "shadow").configured_name, "Legacy");
   assert.equal(stableConfigFor(configs, item, "off").configured_name, "Legacy");
   assert.equal(stableTrackingFor({ "product:uuid-inventato": { enabled: true }, "Nome nuovo": false }, item, "on"), true);
   assert.equal(stableTrackingFor({ "product:uuid-inventato": { enabled: true }, "Nome nuovo": false }, item, "off"), false);
-  assert.equal(stableTrackingFor({ "Nome nuovo": true }, item), true);
+  assert.equal(stableTrackingFor({ "Nome nuovo": true }, item, "shadow"), true);
+  assert.equal(stableTrackingFor({ "product:uuid-inventato": { enabled: true }, "Nome nuovo": false }, item, "shadow"), false);
+});
+
+test("suggested con banda auto_high è proposta esclusa, warn e da verificare", () => {
+  const proposed = {
+    mode: "on",
+    state: "suggested",
+    band: "auto_high",
+    match_status: "suggested",
+    match_band: "auto_high",
+    reliable: false,
+    candidate_product_uuid: "uuid-candidato-inventato",
+  };
+  assert.equal(isProposedIdentity(proposed), true);
+  assert.equal(identityStateLabelFor(proposed), "Automatico suggerito · da verificare");
+  assert.equal(identityTone(proposed), "warn");
+  assert.equal(isIdentityToReview(proposed), true);
+  assert.equal(identityReliabilityLabel(proposed), "proposta esclusa dai confronti affidabili");
+  assert.match(identitySummaryText(proposed), /proposta esclusa dai confronti affidabili/);
+
+  const shadowProposed = { ...proposed, mode: "shadow", would_be_reliable: true, would_include_in_on: true };
+  assert.equal(identityReliabilityLabel(shadowProposed), "proposta non applicata · esclusa dai confronti affidabili");
+  assert.equal(identityTone(shadowProposed), "warn");
+
+  const applied = { mode: "on", state: "auto_high", band: "auto_high", reliable: true };
+  assert.equal(isProposedIdentity(applied), false);
+  assert.equal(identityStateLabelFor(applied), "Automatico affidabile");
+  assert.equal(identityTone(applied), "ok");
+  assert.equal(isIdentityToReview(applied), false);
+});
+
+test("stati ordini mixed/rejected/superseded/expired/future/multiple sono da verificare", () => {
+  for (const state of [
+    "mixed",
+    "identity_mixed",
+    "rejected",
+    "identity_rejected",
+    "superseded",
+    "identity_superseded",
+    "expired",
+    "identity_expired",
+    "future",
+    "identity_future",
+    "not_yet_valid",
+    "identity_multiple_candidates",
+  ]) {
+    assert.equal(isIdentityToReview({ mode: "on", state }), true, state);
+    assert.match(identityStateLabel(state), /da verificare/, state);
+    assert.notEqual(identityTone({ mode: "on", state }), "ok", state);
+  }
+  assert.equal(invoiceIdentityToReview({ identity_states: { mixed: 1 } }, "on"), true);
+  assert.equal(invoiceIdentityToReview({ identity_review_rows: 2 }, "shadow"), true);
+  assert.equal(invoiceIdentityToReview({ rows: [{ identity: { state: "expired" } }] }, "on"), true);
+  assert.equal(invoiceIdentityToReview({ identity: { state: "confirmed", reliable: true } }, "on"), false);
+  assert.equal(invoiceIdentityToReview({ identity_states: { mixed: 1 } }, "off"), false);
+});
+
+test("config stabile solo on, fallback nome solo univoco e niente leak omonimi in sessione", () => {
+  const homonymA = { product_uuid: "uuid-a-inventato", nome_canonico: "Prodotto omonimo" };
+  const homonymB = { product_uuid: "uuid-b-inventato", nome_canonico: "Prodotto omonimo" };
+  const configs = { "Prodotto omonimo": { configured_name: "Legacy condivisa" } };
+  assert.equal(stableConfigFor(configs, homonymA, "shadow")?.configured_name, "Legacy condivisa");
+  assert.equal(stableConfigFor(configs, homonymA, "on"), undefined);
+  assert.equal(
+    stableConfigFor({ "Prodotto omonimo": { configured_name: "Univoca", name_key_unique: true } }, homonymA, "on")?.configured_name,
+    "Univoca",
+  );
+  assert.equal(
+    stableConfigFor(
+      { "Prodotto omonimo": { configured_name: "Altro", product_uuid: "uuid-b-inventato", name_key_unique: true } },
+      homonymA,
+      "on",
+    ),
+    undefined,
+  );
+  assert.deepEqual(productIdentityPayload({ productId: 7, productUuid: "uuid-a-inventato", identity: { mode: "shadow" } }), {
+    product_id: null,
+    product_uuid: null,
+  });
+  assert.deepEqual(productIdentityPayload({ productId: 7, productUuid: "uuid-a-inventato", identity: { mode: "on" } }), {
+    product_id: 7,
+    product_uuid: "uuid-a-inventato",
+  });
+
+  const saved = { configured_name: "Solo A", stable_key: "product:uuid-a-inventato" };
+  const merged = mergeSavedProductConfig(configs, "Prodotto omonimo", saved, { nameAmbiguous: true });
+  assert.equal(merged["product:uuid-a-inventato"].configured_name, "Solo A");
+  assert.equal(merged["Prodotto omonimo"], undefined);
+  assert.equal(stableConfigFor(merged, homonymB, "on"), undefined);
+
+  const tracking = mergeSavedProductTracking(
+    { "Prodotto omonimo": true },
+    "Prodotto omonimo",
+    { enabled: true, stable_key: "product:uuid-a-inventato" },
+    true,
+    { nameAmbiguous: true },
+  );
+  assert.equal(tracking["Prodotto omonimo"], undefined);
+  assert.equal(stableTrackingFor(tracking, homonymA, "on"), true);
+  assert.equal(stableTrackingFor(tracking, homonymB, "on"), false);
+  assert.equal(canonicalNameAmbiguous([homonymA, homonymB], "Prodotto omonimo"), true);
+});
+
+test("alias e codici mostrano stato, validità e qualifiche expired/rejected", () => {
+  assert.equal(
+    aliasValidityLabel({ validity_status: "expired", valid_from: "2025-01-01", valid_to: "2025-12-31" }),
+    "scaduto · da verificare · valido dal 2025-01-01 al 2025-12-31",
+  );
+  assert.match(aliasValidityLabel({ validity_status: "future", valid_from: "2027-01-01" }), /non ancora valido/);
+  assert.match(
+    aliasDetailText({
+      description: "Descrizione inventata",
+      scope: "supplier",
+      supplier_name: "Fornitore inventato",
+      status: "rejected",
+      validity_status: "expired",
+      valid_to: "2025-12-31",
+      supplier_code: "ABC123",
+    }),
+    /Collegamento rifiutato · da verificare.*codice ABC123.*scaduto/,
+  );
+  assert.match(
+    supplierCodeLabel({ code: "XYZ", supplier_name: "Fornitore inventato", status: "superseded", valid_to: "2025-06-30" }),
+    /codice XYZ · fornitore Fornitore inventato · Collegamento sostituito · da verificare · valido fino al 2025-06-30/,
+  );
+  assert.match(
+    identitySupplierCodesText({ supplier_codes: [{ code: "OLD", status: "expired" }] }),
+    /codice OLD · Alias scaduto · da verificare/,
+  );
+});
+
+test("dettaglio prodotto seleziona UUID/unità senza sommare omonimi o unità", () => {
+  const details = [
+    { product: { canonical_name: "Omonimo", product_uuid: "uuid-a", price_unit: "kg" }, history: [{ normalized_unit: "kg" }] },
+    { product: { canonical_name: "Omonimo", product_uuid: "uuid-b", price_unit: "pz" }, history: [{ normalized_unit: "pz" }] },
+    { product: { canonical_name: "Omonimo", product_uuid: "uuid-a", price_unit: "pz" }, history: [{ normalized_unit: "pz" }] },
+  ];
+  assert.equal(selectProductDetail(details, { productUuid: "uuid-a", unit: "kg" })?.product.price_unit, "kg");
+  assert.equal(selectProductDetail(details, { productUuid: "uuid-assente", unit: "kg" }), undefined);
+  assert.equal(selectProductDetail(details, { unit: "kg" })?.product.product_uuid, "uuid-a");
+  assert.equal(productDetailUrl("Prodotto inventato", "uuid-a"), "/central/products/Prodotto%20inventato?product_uuid=uuid-a");
+  assert.deepEqual(
+    groupProductHistoryByUnit([
+      { normalized_unit: "kg", normalized_price: 2 },
+      { normalized_unit: "pz", normalized_price: 3 },
+      { normalized_unit: "kg", normalized_price: 4 },
+    ]).map((group) => [group.unit, group.rows.length]),
+    [["kg", 2], ["pz", 1]],
+  );
+});
+
+test("CSV allineato, chiavi ordini con unità, limiti e paginazione leggera", () => {
+  const aggregate = { mode: "on", excluded: [{ reason: "identity_mixed", rows: 1, absolute_spend_eur: 5 }] };
+  const values = identityCsvValues({ identity: { mode: "off", state: "legacy" } }, aggregate);
+  assert.equal(values.length, identityCsvHeaders(true).length);
+  assert.equal(values[4], "Identità disattivata · comportamento legacy");
+  const filteredValues = identityCsvValues(
+    { canonical_name: "Inventato", identity: { mode: "on", state: "mixed", reliable: false } },
+    aggregate,
+    { aggregateScope: "esclusioni aggregate intero ambito, non filtrate" },
+  );
+  assert.match(filteredValues[5], /non filtrate — escluse — identità mista/);
+  assert.notEqual(
+    orderRowKey({ key: "articolo", code: "ABC", unit: "kg" }),
+    orderRowKey({ key: "articolo", code: "ABC", unit: "pz" }),
+  );
+  assert.deepEqual(visiblePage([1, 2, 3], 2), [1, 2]);
+  assert.equal(nextVisibleLimit(200, 450), 400);
+  assert.match(exportLimitText({ truncated: true, limit: 1000 }), /troncati.*1000/);
+  assert.match(exportLimitText({}), /nessun limite frontend/);
+});
+
+test("matrice storico precalcolata e Home/End autocomplete solo a lista aperta", () => {
+  const suppliers = [
+    {
+      supplier_id: 1,
+      supplier: "Fornitore inventato",
+      unit: "kg",
+      points: [
+        { date: "2026-01-01", price: 2 },
+        { date: "2026-01-01", price: 3 },
+        { date: "2026-02-01", price: 4 },
+      ],
+    },
+  ];
+  const matrix = buildSupplierDateMatrix(suppliers);
+  assert.equal(matrix.get(supplierMatrixKey(suppliers[0]))?.get("2026-01-01")?.length, 2);
+  assert.equal(matrix.get(supplierMatrixKey(suppliers[0]))?.get("2026-03-01"), undefined);
+
+  assert.deepEqual(autocompleteKeyAction({ key: "Home", visible: false, length: 3, activeIndex: 1 }), {
+    handled: false,
+    nextIndex: 1,
+  });
+  assert.deepEqual(autocompleteKeyAction({ key: "End", visible: false, length: 3, activeIndex: 1 }), {
+    handled: false,
+    nextIndex: 1,
+  });
+  assert.deepEqual(autocompleteKeyAction({ key: "End", visible: true, length: 3, activeIndex: 0 }), {
+    handled: true,
+    nextIndex: 2,
+    open: true,
+  });
+});
+
+test("UUID candidato proposto non viene inviato per config e unità prezzo sono normalizzate", () => {
+  assert.deepEqual(
+    productIdentityPayload({
+      productId: 9,
+      productUuid: "uuid-candidato-inventato",
+      identity: { mode: "on", state: "suggested", band: "auto_high", reliable: false },
+    }),
+    { product_id: null, product_uuid: null },
+  );
+  assert.equal(normalizeUnitLabel("€/kg"), "kg");
+  assert.equal(normalizeUnitLabel(" kg "), "kg");
 });

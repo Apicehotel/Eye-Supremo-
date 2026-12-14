@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { eyeApi, eyeBlob, euro, shortDate } from "../../lib/api";
 import { Empty, Loading, Status } from "../../components/UI";
 import { csvOf } from "../../lib/csv";
-import { exportScopeText, identityCsvHeaders, identityCsvValues, identityModeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, isIdentityPreview, isIdentityToReview, isIdentityVisible, nextListIndex, supplierIdentityCheckboxVisible } from "../../lib/productIdentity";
+import { exportLimitText, exportScopeText, identityCsvHeaders, identityCsvValues, identityModeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, invoiceIdentityToReview, isIdentityPreview, isIdentityReviewState, isIdentityToReview, isIdentityVisible, nextListIndex, nextVisibleLimit, orderRowKey, supplierIdentityCheckboxVisible, visiblePage } from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 
 type Row = (string | number | null | undefined)[];
@@ -29,6 +29,8 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   const [filter, setFilter] = useState("");
   const [onlyIdentityReview, setOnlyIdentityReview] = useState(false);
   const [article, setArticle] = useState<any>();
+  const [visibleLimit, setVisibleLimit] = useState(200);
+  const [articleLimit, setArticleLimit] = useState(200);
   const [message, setMessage] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const load = useCallback((signal?: AbortSignal) => {
@@ -59,14 +61,17 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
       a.href = url; a.download = `Ordini_${supplier.replace(/[^A-Za-z0-9._-]+/g, "_")}.xlsx`; a.click(); URL.revokeObjectURL(url);
     } catch (e: any) { setMessage(String(e?.message || e)); }
   }
-  async function openArticle(code: string) {
+  async function openArticle(code: string, unit?: string, key?: string) {
     if (supabaseOnline) { setMessage("Dettaglio articolo ordini non disponibile nella versione online: usa l’app locale."); return; }
-    try { setArticle(await eyeApi<any>(`/central/supplier-orders/article?supplier=${encodeURIComponent(supplier)}&code=${encodeURIComponent(code)}`)); } catch (e: any) { setMessage(String(e?.message || e)); }
+    try {
+      setArticleLimit(200);
+      setArticle(await eyeApi<any>(`/central/supplier-orders/article?supplier=${encodeURIComponent(supplier)}&code=${encodeURIComponent(code)}${unit ? `&unit=${encodeURIComponent(unit)}` : ""}${key ? `&key=${encodeURIComponent(key)}` : ""}`));
+    } catch (e: any) { setMessage(String(e?.message || e)); }
   }
 
   const sheet = data?.source === "sheet";
   const identityMode = data?.identity?.mode || data?.checks?.identity?.mode || data?.checks?.identity_mode ||
-    [...(data?.deliveries?.rows || []), ...(data?.movements || []), ...(data?.summary || []), ...(data?.prices || [])]
+    [...(data?.deliveries?.rows || []), ...(data?.movements || []), ...(data?.summary || []), ...(data?.prices || []), ...(data?.invoices || [])]
       .find((item: any) => item?.identity?.mode)?.identity?.mode;
   const identityVisible = identityMode === "shadow" || identityMode === "on";
   const aggregateIdentity = data?.checks?.identity
@@ -74,7 +79,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
     : data?.identity;
   const checkboxVisible = supplierIdentityCheckboxVisible({ sheet, tab, mode: identityMode });
   const effectiveOnlyIdentityReview = onlyIdentityReview && checkboxVisible;
-  useEffect(() => { if (!checkboxVisible && onlyIdentityReview) setOnlyIdentityReview(false); }, [checkboxVisible, onlyIdentityReview]);
+  useEffect(() => { setVisibleLimit(200); }, [tab, filter, onlyIdentityReview, month, year, supplier]);
   const needle = filter.trim().toLowerCase();
   const match = (text: string) => !needle || text.toLowerCase().includes(needle);
   const identityMatch = (item: any, text: string) => {
@@ -97,21 +102,31 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   const filteredMovements = (data?.movements || []).filter((m: any) => identityMatch(m, `${m.article} ${m.invoice_number} ${m.code || ""}`));
   const filteredSummary = (data?.summary || []).filter((r: any) => identityMatch(r, `${r.article} ${r.code || ""}`));
   const filteredPrices = (data?.prices || []).filter((price: any) => identityMatch(price, sheet ? `${price.description} ${price.invoice_number} ${price.code}` : price.article));
-  const filteredInvoices = (data?.invoices || []).filter((i: any) => match(i.invoice_number || ""));
-  const scopeFor = (scope: string) => exportScopeText(scope, [
+  const filteredInvoices = (data?.invoices || []).filter((i: any) => {
+    const text = `${i.invoice_number || ""} ${i.canonical_name || ""} ${i.identity?.canonical_name || ""} ${i.identity?.state || ""} ${i.identity?.identity_state || ""} ${Object.keys(i.identity_states || {}).join(" ")}`;
+    return match(text) && (!effectiveOnlyIdentityReview || invoiceIdentityToReview(i, identityMode));
+  });
+  const scopeFor = (scope: string) => exportScopeText(`${scope} · ${exportLimitText(data)} · limite rendering UI non applicato al CSV`, [
     filter.trim() ? `testo “${filter.trim()}”` : null,
     effectiveOnlyIdentityReview ? "solo identità da verificare" : null,
   ]);
-  const identityHeadersFor = (rows: any[]) => identityCsvHeaders(identityVisible && rows.some((row) => row?.identity));
+  // Header e valori derivano dalla stessa modalità/sorgente: non dalla
+  // presenza di identity in un'altra tab o in un sottoinsieme filtrato.
+  const identityHeadersFor = (_rows?: any[]) => identityCsvHeaders(identityVisible);
+  const aggregateScope = filter.trim() || effectiveOnlyIdentityReview
+    ? "esclusioni aggregate intero ambito fornitore/periodo caricato, non filtrate dai filtri CSV"
+    : "esclusioni aggregate intero ambito esportato";
   const identityValues = (item: any) => identityCsvValues({
     canonical_name: item?.canonical_name,
+    candidate_canonical_name: item?.candidate_canonical_name,
     product_uuid: item?.product_uuid,
+    candidate_product_uuid: item?.candidate_product_uuid,
     identity: item?.identity ? { ...item.identity, mode: item.identity.mode || identityMode } : identityVisible ? { mode: identityMode } : null,
-  }, aggregateIdentity);
+  }, aggregateIdentity, { aggregateScope });
   const exportDeliveriesCsv = () => {
     const all = [...new Set<string>(filteredDeliveries.flatMap((r: any) => Object.keys(r.days)))].sort();
     const scope = scopeFor(`Consegne giornaliere · anno ${data?.deliveries?.year || ""} · tutti i giorni con consegne nell’anno`);
-    const deliveryIdentityHeaders = identityCsvHeaders(identityVisible && filteredDeliveries.some((r: any) => r.identity));
+    const deliveryIdentityHeaders = identityHeadersFor(filteredDeliveries);
     download(`consegne-${data?.deliveries?.year}.csv`, [
       ["Ambito export", "Articolo", "UM", ...deliveryIdentityHeaders, ...all],
       ...filteredDeliveries.flatMap((r: any) => [
@@ -125,7 +140,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
     ...filteredMovements.map((m: any) => [scopeFor("Dettaglio articoli"), m.article, m.quantity, m.unit, m.order_date ?? (sheet ? "" : m.date), m.code, m.order_number, m.invoice_number, m.invoice_date ?? m.date, m.document_type, m.unit_price, ...(identityHeadersFor(filteredMovements).length ? identityValues(m) : []), m.key]),
   ]);
   const exportSummaryCsv = () => download("riepilogo-articoli.csv", [
-    ["Ambito export", "Articolo", "Cod. articolo", "UM", "Quantità totale (netta)", "di cui resi", "N. righe", "Primo ordine", "Ultimo ordine", ...identityHeadersFor(filteredMovements), "Chiave articolo"],
+    ["Ambito export", "Articolo", "Cod. articolo", "UM", "Quantità totale (netta)", "di cui resi", "N. righe", "Primo ordine", "Ultimo ordine", ...identityHeadersFor(filteredSummary), "Chiave articolo"],
     ...filteredSummary.map((r: any) => [scopeFor("Riepilogo per articolo"), r.article, r.code, r.unit, r.net_quantity, r.credited_quantity, r.rows, r.first_date, r.last_date, ...(identityHeadersFor(filteredSummary).length ? identityValues(r) : []), r.key]),
   ]);
   const exportPricesCsv = () => {
@@ -136,18 +151,18 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
       ]);
     } else {
       download("prezzi-articoli.csv", [
-        ["Ambito export", "Articolo", "Ultima data", "Ultimo prezzo", "Minimo", "Massimo", "Normalizzato", "Unità normalizzata", ...identityHeadersFor(filteredMovements), "Chiave articolo"],
+        ["Ambito export", "Articolo", "Ultima data", "Ultimo prezzo", "Minimo", "Massimo", "Normalizzato", "Unità normalizzata", ...identityHeadersFor(filteredPrices), "Chiave articolo"],
         ...filteredPrices.map((price: any) => [scopeFor("Prezzi da fatture"), price.article, price.last_date, price.last_price, price.min_price, price.max_price, price.last_normalized_price, price.normalized_unit, ...(identityHeadersFor(filteredPrices).length ? identityValues(price) : []), price.key]),
       ]);
     }
   };
   const exportInvoicesCsv = () => download("fatture-ricevute.csv", [
-    ["Ambito export", "Data fattura", "Numero fattura", "Data DDT", "Tipo", "Righe prodotto", "Imponibile da righe €", "IVA riepilogo €", "Totale fattura €", "XML origine", "Esito quadratura", "Differenza €"],
-    ...filteredInvoices.map((i: any) => [exportScopeText("Fatture ricevute", [filter.trim() ? `testo “${filter.trim()}”` : null]), i.invoice_date, i.invoice_number, i.ddt_date, i.doc_type ?? i.type, i.product_rows, i.rows_amount, i.vat, i.total, i.xml_file ?? i.source_filename, i.outcome, i.difference]),
+    ["Ambito export", "Data fattura", "Numero fattura", "Data DDT", "Tipo", "Righe prodotto", "Imponibile da righe €", "IVA riepilogo €", "Totale fattura €", "XML origine", "Esito quadratura", "Differenza €", ...identityHeadersFor(filteredInvoices), ...(identityVisible ? ["Identità da verificare"] : [])],
+    ...filteredInvoices.map((i: any) => [scopeFor("Fatture ricevute"), i.invoice_date, i.invoice_number, i.ddt_date, i.doc_type ?? i.type, i.product_rows, i.rows_amount, i.vat, i.total, i.xml_file ?? i.source_filename, i.outcome, i.difference, ...(identityHeadersFor(filteredInvoices).length ? identityValues(i) : []), ...(identityVisible ? [invoiceIdentityToReview(i, identityMode) ? "sì" : "no"] : [])]),
   ]);
   const exportXmlCsv = () => download("fatture-senza-xml.csv", [
     ["Ambito export", "N. fattura mancante", "Data fattura", "Movimenti", "Note", "XML ricevuto?"],
-    ...(data?.xml_checks || []).map((r: any) => [exportScopeText("Controlli XML", []), r.invoice_number, r.invoice_date, r.movements, r.note, "NO"]),
+    ...(data?.xml_checks || []).map((r: any) => [exportScopeText(`Controlli XML · intero controllo caricato · ${exportLimitText(data)}`, []), r.invoice_number, r.invoice_date, r.movements, r.note, "NO"]),
   ]);
   const visibleTabs = TABS.filter(([k]) => sheet || !["xml"].includes(k));
   const panelId = "supplier-orders-panel";
@@ -161,10 +176,17 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
     window.setTimeout(() => document.getElementById(`supplier-orders-tab-${next[0]}`)?.focus(), 0);
   };
 
+  const renderMore = (total: number, limit = visibleLimit, setLimit: (value: number) => void = setVisibleLimit) => total > limit ? (
+    <p role="status">
+      <small>Mostrate {Math.min(limit, total)} di {total} righe per non appesantire la pagina; CSV export include tutte le righe filtrate caricate.</small>{" "}
+      <button type="button" className="secondary-btn" onClick={() => setLimit(nextVisibleLimit(limit, total))}>Mostra altre {Math.min(200, total - limit)}</button>
+    </p>
+  ) : total > 200 ? <p role="status"><small>Mostrate tutte le {total} righe filtrate.</small></p> : null;
+
   const uploader = <div className="button-row">
     <input ref={input} type="file" accept=".xlsx" hidden onChange={(e) => upload(e.target.files)} />
     <button className="secondary-btn" disabled={supabaseOnline} title={supabaseOnline ? "Disponibile solo nell’app locale" : undefined} onClick={() => input.current?.click()}>Usa un mio foglio ordini (.xlsx, facoltativo)</button>
-    {data?.source === "sheet" && <button className="secondary-btn" disabled={supabaseOnline} onClick={exportExcel}>Scarica Excel (intero foglio, senza filtri)</button>}
+    {data?.source === "sheet" && <><button className="secondary-btn" disabled={supabaseOnline} onClick={exportExcel}>Scarica Excel (intero foglio, senza filtri)</button><small>Excel backend: intero foglio/anno, ignora filtri testo, identità e mese; CSV frontend: righe filtrate caricate.</small></>}
     {message && <span role="status">{message}</span>}
   </div>;
 
@@ -191,9 +213,9 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
         <div className="panel-title"><h3>↩ {article.article}</h3><button className="secondary-btn" onClick={() => setArticle(undefined)}>Torna alle consegne</button></div>
         <p><b>Codice:</b> {article.code} · <b>Unità:</b> {article.unit} · <b>Quantità netta:</b> {qty(article.net_quantity)} · <b>Resi:</b> {qty(article.credited_quantity)} · <b>Movimenti:</b> {article.movements.length} · <b>Senza data ordine:</b> {article.without_order_date}</p>
         {identityVisible && article.identity && <p role="status"><b>Identità:</b> {identityStateLabelFor({ ...article.identity, mode: article.identity.mode || identityMode })}{identityReliabilityLabel({ ...article.identity, mode: article.identity.mode || identityMode }) ? ` · ${identityReliabilityLabel({ ...article.identity, mode: article.identity.mode || identityMode })}` : ""}{article.canonical_name ? ` · ${article.canonical_name}` : ""}{article.product_uuid ? ` · UUID ${article.product_uuid}` : ""} · chiave originale {article.original_key || article.code || article.article}</p>}
-        <div className="table-wrap"><table><thead><tr><th>Data</th><th>Quantità</th><th>Prezzo unit.</th><th>Fattura</th><th>N. ordine</th>{identityVisible && article.movements.some((m: any) => m.identity) && <th>Identità</th>}</tr></thead>
-          <tbody>{article.movements.map((m: any, i: number) => <tr key={i} style={m.credit ? { background: "#fde2e2" } : m.uses_invoice_date ? { background: "#fff6bf" } : undefined}><td>{m.date ? day(m.date) : "—"}</td><td>{qty(m.quantity)}</td><td>{m.unit_price != null ? euro(m.unit_price) : "—"}</td><td>{m.invoice_number}</td><td>{m.order_number}</td>{identityVisible && article.movements.some((entry: any) => entry.identity) && <td>{m.identity ? identityStateLabelFor({ ...m.identity, mode: m.identity.mode || identityMode }) : "—"}</td>}</tr>)}</tbody></table></div>
-        <p><small>Giallo = data fattura (data ordine mancante) · Rosso = nota di credito / reso</small></p>
+        <div className="table-wrap"><table><thead><tr><th scope="col">Data</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Fattura</th><th scope="col">N. ordine</th>{identityVisible && article.movements.some((m: any) => m.identity) && <th scope="col">Identità</th>}</tr></thead>
+          <tbody>{visiblePage(article.movements, articleLimit).map((m: any, i: number) => <tr key={`${orderRowKey(m, article.article)}|${m.invoice_number || ""}|${m.date || ""}|${i}`} style={m.credit ? { background: "#fde2e2" } : m.uses_invoice_date ? { background: "#fff6bf" } : undefined}><td>{m.date ? day(m.date) : "—"}</td><td>{qty(m.quantity)}</td><td>{m.unit_price != null ? euro(m.unit_price) : "—"}</td><td>{m.invoice_number}</td><td>{m.order_number}</td>{identityVisible && article.movements.some((entry: any) => entry.identity) && <td>{m.identity ? identityStateLabelFor({ ...m.identity, mode: m.identity.mode || identityMode }) : "—"}</td>}</tr>)}</tbody></table></div>
+        {renderMore(article.movements.length, articleLimit, setArticleLimit)}<p><small>Giallo = data fattura (data ordine mancante) · Rosso = nota di credito / reso</small></p>
       </article>}
 
       {!article && tab === "deliveries" && <>
@@ -201,22 +223,22 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
         <label>Mese <select value={month} onChange={(e) => setMonth(Number(e.target.value))}>{MONTHS.map((m, i) => <option key={m} value={i}>{m}</option>)}</select></label>
         <button className="secondary-btn" onClick={exportDeliveriesCsv}>Scarica CSV (anno, filtri applicati)</button>
         <p><small>Clicca sull'articolo per il dettaglio. Giallo = data fattura (data ordine mancante) · Rosso = reso. Sotto ogni articolo il prezzo da fattura.</small></p>
-        <div className="table-wrap"><table><thead><tr><th>ARTICOLO / PRODOTTO (sotto: prezzo)</th>{days.map((d) => <th key={d}>{Number(d.slice(8))}</th>)}</tr></thead>
-          <tbody>{filteredDeliveries.flatMap((r: any) => [
-            <tr key={r.key || r.article}><td><button className="link-btn" onClick={() => openArticle(r.code || r.article)} style={{ border: 0, background: "transparent", padding: 0, font: "inherit", textDecoration: "underline", cursor: "pointer" }}>{r.article}</button>{identityBadge(r)}</td>
+        <div className="table-wrap"><table><thead><tr><th scope="col">ARTICOLO / PRODOTTO (sotto: prezzo)</th>{days.map((d) => <th scope="col" key={d}>{Number(d.slice(8))}</th>)}</tr></thead>
+          <tbody>{visiblePage(filteredDeliveries, visibleLimit).flatMap((r: any) => [
+            <tr key={orderRowKey(r)}><td><button className="link-btn" onClick={() => openArticle(r.code || r.article, r.unit, r.key || r.original_key)} style={{ border: 0, background: "transparent", padding: 0, font: "inherit", textDecoration: "underline", cursor: "pointer" }}>{r.article}</button>{identityBadge(r)}</td>
               {days.map((d) => { const v = r.days[d]; return <td key={d} style={v == null ? undefined : v < 0 ? { background: "#fde2e2" } : (r.invoice_date_days || []).includes(d) ? { background: "#fff6bf" } : undefined}>{v != null ? qty(v) : ""}</td>; })}</tr>,
-            <tr key={r.article + "-p"}><td><small>↳ Prezzo unitario (€/ {r.unit})</small></td>{days.map((d) => <td key={d}><small>{r.prices?.[d] != null ? euro(r.prices[d]) : ""}</small></td>)}</tr>,
-          ])}</tbody></table></div></>}
+            <tr key={`${orderRowKey(r)}|price`}><td><small>↳ Prezzo unitario (€/ {r.unit})</small></td>{days.map((d) => <td key={d}><small>{r.prices?.[d] != null ? euro(r.prices[d]) : ""}</small></td>)}</tr>,
+          ])}</tbody></table></div>{renderMore(filteredDeliveries.length)}</>}
 
       {!article && tab === "movements" && <>
         <button className="secondary-btn" onClick={exportMovementsCsv}>Scarica CSV (filtri applicati)</button>
-        <div className="table-wrap"><table><thead><tr><th>Articolo</th><th>Quantità</th><th>UM</th><th>Data ordine</th><th>Cod. articolo</th><th>N. ordine</th><th>N. fattura</th><th>Data fattura</th><th>Tipo documento</th><th>Prezzo unit.</th></tr></thead>
-          <tbody>{filteredMovements.map((m: any, i: number) => <tr key={i}><td>{m.article}{identityBadge(m)}</td><td>{qty(m.quantity)}</td><td>{m.unit}</td><td>{m.order_date ? day(m.order_date) : "—"}</td><td>{m.code || "—"}</td><td>{m.order_number || "—"}</td><td>{m.invoice_number}</td><td>{m.invoice_date ? day(m.invoice_date) : m.date ? day(m.date) : "—"}</td><td>{m.document_type}</td><td>{m.unit_price ? euro(m.unit_price) : "—"}</td></tr>)}</tbody></table></div></>}
+        <div className="table-wrap"><table><thead><tr><th scope="col">Articolo</th><th scope="col">Quantità</th><th scope="col">UM</th><th scope="col">Data ordine</th><th scope="col">Cod. articolo</th><th scope="col">N. ordine</th><th scope="col">N. fattura</th><th scope="col">Data fattura</th><th scope="col">Tipo documento</th><th scope="col">Prezzo unit.</th></tr></thead>
+          <tbody>{visiblePage(filteredMovements, visibleLimit).map((m: any, i: number) => <tr key={`${orderRowKey(m)}|${m.invoice_number || ""}|${m.order_date || m.date || ""}|${i}`}><td>{m.article}{identityBadge(m)}</td><td>{qty(m.quantity)}</td><td>{m.unit}</td><td>{m.order_date ? day(m.order_date) : "—"}</td><td>{m.code || "—"}</td><td>{m.order_number || "—"}</td><td>{m.invoice_number}</td><td>{m.invoice_date ? day(m.invoice_date) : m.date ? day(m.date) : "—"}</td><td>{m.document_type}</td><td>{m.unit_price ? euro(m.unit_price) : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredMovements.length)}</>}
 
       {!article && tab === "summary" && <>
         <button className="secondary-btn" onClick={exportSummaryCsv}>Scarica CSV (filtri applicati)</button>
-        <div className="table-wrap"><table><thead><tr><th>Articolo</th><th>Cod. articolo</th><th>UM</th><th>Quantità totale (netta)</th><th>di cui resi</th><th>N. righe</th><th>Primo ordine</th><th>Ultimo ordine</th></tr></thead>
-          <tbody>{filteredSummary.map((r: any) => <tr key={r.key || r.article + r.code}><td>{r.article}{identityBadge(r)}</td><td>{r.code || "—"}</td><td>{r.unit}</td><td>{qty(r.net_quantity)}</td><td>{r.credited_quantity ? qty(r.credited_quantity) : "—"}</td><td>{r.rows}</td><td>{r.first_date ? day(r.first_date) : "—"}</td><td>{r.last_date ? day(r.last_date) : "—"}</td></tr>)}</tbody></table></div></>}
+        <div className="table-wrap"><table><thead><tr><th scope="col">Articolo</th><th scope="col">Cod. articolo</th><th scope="col">UM</th><th scope="col">Quantità totale (netta)</th><th scope="col">di cui resi</th><th scope="col">N. righe</th><th scope="col">Primo ordine</th><th scope="col">Ultimo ordine</th></tr></thead>
+          <tbody>{visiblePage(filteredSummary, visibleLimit).map((r: any) => <tr key={orderRowKey(r)}><td>{r.article}{identityBadge(r)}</td><td>{r.code || "—"}</td><td>{r.unit}</td><td>{qty(r.net_quantity)}</td><td>{r.credited_quantity ? qty(r.credited_quantity) : "—"}</td><td>{r.rows}</td><td>{r.first_date ? day(r.first_date) : "—"}</td><td>{r.last_date ? day(r.last_date) : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredSummary.length)}</>}
 
       {!article && tab === "checks" && <>
         <div className="kpi-grid">
@@ -224,22 +246,22 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
           <div><span>Date ordine mancanti</span><b>{c.undated_movements}</b></div><div><span>Note di credito</span><b>{c.credit_notes}</b></div>
           {sheet && <><div><span>Fatture XML elaborate</span><b>{c.invoices}</b></div><div><span>Righe prezzo inserite</span><b>{c.price_rows}</b></div></>}
           {identityVisible && c.identity && <><div><span>{isIdentityPreview(aggregateIdentity) ? "Righe che includerebbe se attivata" : "Righe identità affidabile incluse"}</span><b>{c.identity.included_rows ?? "—"}</b></div><div><span>{isIdentityPreview(aggregateIdentity) ? "Righe che escluderebbe se attivata" : "Righe escluse dai confronti affidabili"}</span><b>{c.identity.excluded_rows ?? "—"}</b></div></>}
-          {identityVisible && sheet && c.identity_states && <><div><span>Articoli identità confermata</span><b>{c.identity_confirmed_articles ?? c.identity_states.confirmed ?? 0}</b></div><div><span>Articoli automatici affidabili</span><b>{c.identity_states.auto_high ?? 0}</b></div><div><span>Articoli in conflitto</span><b>{c.identity_conflict_articles ?? c.identity_states.conflict ?? 0}</b></div><div><span>Articoli archiviati</span><b>{(c.identity_states.archived ?? 0) + (c.identity_states.identity_archived ?? 0)}</b></div><div><span>Articoli da verificare</span><b>{(c.identity_suggested_articles || 0) + (c.identity_unknown_articles || 0) + (c.identity_conflict_articles || 0) + (c.identity_states.archived || 0) + (c.identity_states.identity_archived || 0)}</b></div></>}
+          {identityVisible && c.identity_states && <><div><span>Articoli identità confermata</span><b>{c.identity_confirmed_articles ?? c.identity_states.confirmed ?? 0}</b></div><div><span>{identityMode === "on" ? "Articoli automatici applicati" : "Articoli automatici proposti · da verificare"}</span><b>{c.identity_states.auto_high ?? 0}</b></div><div><span>Articoli identità mista/conflitto</span><b>{(c.identity_states.mixed ?? 0) + (c.identity_states.identity_mixed ?? 0) + (c.identity_conflict_articles ?? c.identity_states.conflict ?? 0) + (c.identity_states.identity_multiple_candidates ?? 0)}</b></div><div><span>Articoli rifiutati/sostituiti/scaduti/futuri</span><b>{(c.identity_states.rejected ?? 0) + (c.identity_states.superseded ?? 0) + (c.identity_states.expired ?? 0) + (c.identity_states.future ?? 0) + (c.identity_states.not_yet_valid ?? 0)}</b></div><div><span>Articoli archiviati</span><b>{(c.identity_states.archived ?? 0) + (c.identity_states.identity_archived ?? 0)}</b></div><div><span>Articoli da verificare</span><b>{Object.entries(c.identity_states).reduce((total, [state, count]) => total + (isIdentityReviewState(state) || (state === "auto_high" && identityMode !== "on") ? Number(count) || 0 : 0), 0)}</b></div></>}
         </div>
         <p><small>Criterio: data ordine; in sua assenza, data fattura. I resi (note di credito) sono quantità negative.</small></p>
-        {sheet && <div className="table-wrap"><table><thead><tr><th>Riga origine</th><th>Codice</th><th>Articolo</th><th>Quantità</th><th>UM</th><th>Data utilizzata</th><th>Tipo documento</th><th>Motivo verifica</th></tr></thead>
-          <tbody>{(c.verify_rows || []).map((r: any) => <tr key={r.origin_row}><td>{r.origin_row}</td><td>{r.code}</td><td>{r.article}</td><td>{qty(r.quantity)}</td><td>{r.unit}</td><td>{r.date_used ? day(r.date_used) : "—"}</td><td>{r.document_type}</td><td>{r.reason}</td></tr>)}</tbody></table></div>}</>}
+        {sheet && <div className="table-wrap"><table><thead><tr><th scope="col">Riga origine</th><th scope="col">Codice</th><th scope="col">Articolo</th><th scope="col">Quantità</th><th scope="col">UM</th><th scope="col">Data utilizzata</th><th scope="col">Tipo documento</th><th scope="col">Motivo verifica</th></tr></thead>
+          <tbody>{visiblePage(c.verify_rows || [], visibleLimit).map((r: any) => <tr key={`${r.origin_row}|${orderRowKey(r)}`}><td>{r.origin_row}</td><td>{r.code}</td><td>{r.article}</td><td>{qty(r.quantity)}</td><td>{r.unit}</td><td>{r.date_used ? day(r.date_used) : "—"}</td><td>{r.document_type}</td><td>{r.reason}</td></tr>)}</tbody></table></div>}{sheet && renderMore((c.verify_rows || []).length)}</>}
 
       {!article && tab === "prices" && (sheet ? <>
         <button className="secondary-btn" onClick={exportPricesCsv}>Scarica CSV (filtri applicati)</button>
-        <div className="table-wrap"><table><thead><tr><th>Data fattura</th><th>Numero</th><th>Data DDT</th><th>Tipo</th><th>Codice</th><th>Descrizione</th><th>Quantità</th><th>UM</th><th>Prezzo unit. €</th><th>Totale riga €</th><th>IVA %</th></tr></thead>
-          <tbody>{filteredPrices.map((p: any, i: number) => <tr key={i}><td>{p.invoice_date ? day(p.invoice_date) : "—"}</td><td>{p.invoice_number}</td><td>{p.ddt_date ? day(p.ddt_date) : "—"}</td><td>{p.doc_type}</td><td>{p.code}</td><td>{p.description}{identityBadge(p)}</td><td>{qty(p.quantity)}</td><td>{p.unit}</td><td>{p.unit_price != null ? euro(p.unit_price) : "—"}</td><td>{p.line_total != null ? euro(p.line_total) : "—"}</td><td>{p.vat_rate ?? "—"}</td></tr>)}</tbody></table></div></> : <><button className="secondary-btn" onClick={exportPricesCsv}>Scarica CSV (filtri applicati)</button><div className="table-wrap"><table><thead><tr><th>Articolo</th><th>Ultima data</th><th>Ultimo prezzo</th><th>Minimo</th><th>Massimo</th><th>Normalizzato</th></tr></thead>
-          <tbody>{filteredPrices.map((p: any) => <tr key={p.key || p.article}><td>{p.article}{identityBadge(p)}</td><td>{day(p.last_date)}</td><td>{euro(p.last_price)}</td><td>{euro(p.min_price)}</td><td>{euro(p.max_price)}</td><td>{p.last_normalized_price != null ? `${euro(Number(p.last_normalized_price))} / ${p.normalized_unit}` : "—"}</td></tr>)}</tbody></table></div></>)}
+        <div className="table-wrap"><table><thead><tr><th scope="col">Data fattura</th><th scope="col">Numero</th><th scope="col">Data DDT</th><th scope="col">Tipo</th><th scope="col">Codice</th><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">UM</th><th scope="col">Prezzo unit. €</th><th scope="col">Totale riga €</th><th scope="col">IVA %</th></tr></thead>
+          <tbody>{visiblePage(filteredPrices, visibleLimit).map((p: any, i: number) => <tr key={`${orderRowKey(p)}|${p.invoice_number || ""}|${p.invoice_date || ""}|${i}`}><td>{p.invoice_date ? day(p.invoice_date) : "—"}</td><td>{p.invoice_number}</td><td>{p.ddt_date ? day(p.ddt_date) : "—"}</td><td>{p.doc_type}</td><td>{p.code}</td><td>{p.description}{identityBadge(p)}</td><td>{qty(p.quantity)}</td><td>{p.unit}</td><td>{p.unit_price != null ? euro(p.unit_price) : "—"}</td><td>{p.line_total != null ? euro(p.line_total) : "—"}</td><td>{p.vat_rate ?? "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredPrices.length)}</> : <><button className="secondary-btn" onClick={exportPricesCsv}>Scarica CSV (filtri applicati)</button><div className="table-wrap"><table><thead><tr><th scope="col">Articolo</th><th scope="col">Ultima data</th><th scope="col">Ultimo prezzo</th><th scope="col">Minimo</th><th scope="col">Massimo</th><th scope="col">Normalizzato</th></tr></thead>
+          <tbody>{visiblePage(filteredPrices, visibleLimit).map((p: any) => <tr key={orderRowKey(p)}><td>{p.article}{identityBadge(p)}</td><td>{day(p.last_date)}</td><td>{euro(p.last_price)}</td><td>{euro(p.min_price)}</td><td>{euro(p.max_price)}</td><td>{p.last_normalized_price != null ? `${euro(Number(p.last_normalized_price))} / ${p.normalized_unit}` : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredPrices.length)}</>)}
 
       {!article && tab === "invoices" && <>
         <button className="secondary-btn" onClick={exportInvoicesCsv}>Scarica CSV (filtri applicati)</button>
-        <div className="table-wrap"><table><thead><tr><th>Data fattura</th><th>Numero</th><th>Data DDT</th><th>Tipo</th><th>Righe prodotto</th><th>Imponibile da righe €</th><th>IVA €</th><th>Totale €</th><th>Esito quadratura</th><th>Differenza €</th></tr></thead>
-          <tbody>{filteredInvoices.map((i: any) => <tr key={`${i.invoice_number}-${i.invoice_date}`} style={i.outcome === "VERIFICARE" || i.outcome === "Differenza" ? { background: "#fff6bf" } : undefined}><td>{i.invoice_date ? day(i.invoice_date) : "—"}</td><td>{i.invoice_number}</td><td>{i.ddt_date ? day(i.ddt_date) : "—"}</td><td>{i.doc_type ?? i.type}</td><td>{i.product_rows}</td><td>{euro(i.rows_amount)}</td><td>{i.vat != null ? euro(i.vat) : "—"}</td><td>{euro(i.total)}</td><td>{i.outcome}</td><td>{i.difference != null ? euro(i.difference) : "—"}</td></tr>)}</tbody></table></div></>}
+        <div className="table-wrap"><table><thead><tr><th scope="col">Data fattura</th><th scope="col">Numero</th><th scope="col">Data DDT</th><th scope="col">Tipo</th><th scope="col">Righe prodotto</th><th scope="col">Imponibile da righe €</th><th scope="col">IVA €</th><th scope="col">Totale €</th><th scope="col">Esito quadratura</th><th scope="col">Differenza €</th></tr></thead>
+          <tbody>{visiblePage(filteredInvoices, visibleLimit).map((i: any, index: number) => <tr key={`${i.invoice_number}-${i.invoice_date}-${i.doc_type ?? i.type ?? ""}-${index}`} style={i.outcome === "VERIFICARE" || i.outcome === "Differenza" ? { background: "#fff6bf" } : undefined}><td>{i.invoice_date ? day(i.invoice_date) : "—"}</td><td>{i.invoice_number}{identityVisible && (i.identity || i.identity_states) ? <small className="recognized-tag">{i.identity ? identityStateLabelFor({ ...i.identity, mode: i.identity.mode || identityMode }) : Object.entries(i.identity_states || {}).map(([state, count]) => `${identityStateLabel(state)} ${count}`).join(" · ")}{invoiceIdentityToReview(i, identityMode) ? " · da verificare" : ""}</small> : null}</td><td>{i.ddt_date ? day(i.ddt_date) : "—"}</td><td>{i.doc_type ?? i.type}</td><td>{i.product_rows}</td><td>{euro(i.rows_amount)}</td><td>{i.vat != null ? euro(i.vat) : "—"}</td><td>{euro(i.total)}</td><td>{i.outcome}</td><td>{i.difference != null ? euro(i.difference) : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredInvoices.length)}</>}
 
       {!article && tab === "xml" && <>
         <div className="kpi-grid">
@@ -249,8 +271,8 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
         </div>
         <h4>Fatture presenti nel Dettaglio articoli per cui non è ancora stato fornito il file XML</h4>
         <button className="secondary-btn" onClick={exportXmlCsv}>Scarica CSV (intero controllo XML)</button>
-        <div className="table-wrap"><table><thead><tr><th>N. fattura mancante</th><th>Data fattura</th><th>Movimenti</th><th>Note</th><th>XML ricevuto?</th></tr></thead>
-          <tbody>{data.xml_checks.map((r: any) => <tr key={r.invoice_number}><td>{r.invoice_number}</td><td>{r.invoice_date ? day(r.invoice_date) : "—"}</td><td>{r.movements}</td><td>{r.note}</td><td>NO</td></tr>)}</tbody></table></div></>}
+        <div className="table-wrap"><table><thead><tr><th scope="col">N. fattura mancante</th><th scope="col">Data fattura</th><th scope="col">Movimenti</th><th scope="col">Note</th><th scope="col">XML ricevuto?</th></tr></thead>
+          <tbody>{visiblePage(data.xml_checks || [], visibleLimit).map((r: any, index: number) => <tr key={`${r.invoice_number}-${r.invoice_date || ""}-${index}`}><td>{r.invoice_number}</td><td>{r.invoice_date ? day(r.invoice_date) : "—"}</td><td>{r.movements}</td><td>{r.note}</td><td>NO</td></tr>)}</tbody></table></div>{renderMore((data.xml_checks || []).length)}</>}
       </div>
     </div>
   );

@@ -7,14 +7,73 @@ export type IdentityExcluded = {
   absolute_spend_eur?: number;
 };
 
+export type IdentityAlias = {
+  alias_uuid?: string | null;
+  description?: string;
+  scope?: string;
+  supplier_name?: string | null;
+  supplier_code?: string | null;
+  status?: string | null;
+  state?: string | null;
+  validity_status?: string | null;
+  validity?: string | null;
+  valid_from?: string | null;
+  valid_to?: string | null;
+  valid_until?: string | null;
+  validity_from?: string | null;
+  validity_to?: string | null;
+  from_date?: string | null;
+  to_date?: string | null;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  effective_from?: string | null;
+  effective_to?: string | null;
+  expired?: boolean;
+  future?: boolean;
+  not_yet_valid?: boolean;
+};
+
+export type IdentitySupplierCode = {
+  code?: string | null;
+  supplier_name?: string | null;
+  status?: string | null;
+  state?: string | null;
+  validity_status?: string | null;
+  validity?: string | null;
+  valid_from?: string | null;
+  valid_to?: string | null;
+  valid_until?: string | null;
+  validity_from?: string | null;
+  validity_to?: string | null;
+  from_date?: string | null;
+  to_date?: string | null;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  effective_from?: string | null;
+  effective_to?: string | null;
+  expired?: boolean;
+  future?: boolean;
+  not_yet_valid?: boolean;
+};
+
 export type ProductIdentity = {
   mode?: IdentityMode | string;
   state?: string | null;
   identity_state?: string | null;
+  status?: string | null;
   band?: string | null;
+  match_status?: string | null;
+  match_band?: string | null;
+  proposed?: boolean;
   product_id?: number | null;
   product_uuid?: string | null;
+  candidate_product_uuid?: string | null;
   canonical_name?: string | null;
+  candidate_canonical_name?: string | null;
+  name_key_unique?: boolean;
+  legacy_name_unique?: boolean;
+  canonical_name_unique?: boolean;
+  name_unique?: boolean;
   product_status?: string | null;
   archived?: boolean;
   identity_archived?: boolean;
@@ -31,6 +90,9 @@ export type ProductIdentity = {
   included_absolute_spend_eur?: number;
   confirmed_rows?: number;
   auto_high_rows?: number;
+  suggested_rows?: number;
+  proposed_rows?: number;
+  suggested_auto_high_rows?: number;
   reliable_percent_rows?: number | null;
   reliable_percent_spend?: number | null;
   excluded_rows?: number;
@@ -41,14 +103,8 @@ export type ProductIdentity = {
   suggested_alias_count?: number;
   open_review_cases?: number;
   states?: Record<string, number>;
-  supplier_codes?: Array<{ code?: string | null; supplier_name?: string | null; status?: string }>;
-  aliases?: Array<{
-    description?: string;
-    scope?: string;
-    supplier_name?: string | null;
-    supplier_code?: string | null;
-    status?: string;
-  }>;
+  supplier_codes?: IdentitySupplierCode[];
+  aliases?: IdentityAlias[];
   reliability?: ProductIdentity;
   source?: string;
   fallback?: string | boolean | null;
@@ -58,39 +114,94 @@ export type ProductIdentity = {
 
 const STATE_LABELS: Record<string, string> = {
   confirmed: "Confermato",
-  auto_high: "Automatico affidabile",
+  // Senza contesto applicato (mode=on + reliable=true) auto_high è solo una
+  // proposta automatica: identityStateLabelFor promuove a "affidabile" solo
+  // quando l'identità è davvero applicata.
+  auto_high: "Automatico proposto · da verificare",
+  proposed_auto_high: "Automatico proposto · da verificare",
+  auto_high_proposed: "Automatico proposto · da verificare",
+  suggested_auto_high: "Automatico suggerito · da verificare",
+  identity_suggested_auto_high: "Automatico suggerito · da verificare",
   suggested: "Suggerito · da verificare",
   suggested_high: "Suggerito · da verificare",
   suggested_medium: "Suggerito · da verificare",
   suggested_low: "Suggerito · da verificare",
+  identity_proposed: "Proposta identità · da verificare",
+  proposed: "Proposta identità · da verificare",
   variant_candidate: "Possibile variante · da verificare",
   conflict: "Conflitto identità · da verificare",
   identity_conflict: "Conflitto identità · da verificare",
-  rejected: "Collegamento rifiutato",
-  legacy_unknown: "Legacy non verificato",
-  unknown: "Senza identità verificata",
-  unmatched: "Senza identità verificata",
+  mixed: "Identità mista · da verificare",
+  identity_mixed: "Identità mista · da verificare",
+  multiple_candidates: "Più candidati identità · da verificare",
+  identity_multiple_candidates: "Più candidati identità · da verificare",
+  rejected: "Collegamento rifiutato · da verificare",
+  identity_rejected: "Collegamento rifiutato · da verificare",
+  superseded: "Collegamento sostituito · da verificare",
+  identity_superseded: "Collegamento sostituito · da verificare",
+  alias_superseded: "Alias sostituito · da verificare",
+  expired: "Alias scaduto · da verificare",
+  identity_expired: "Identità scaduta · da verificare",
+  alias_expired: "Alias scaduto · da verificare",
+  future: "Alias non ancora valido · da verificare",
+  identity_future: "Identità non ancora valida · da verificare",
+  alias_future: "Alias non ancora valido · da verificare",
+  not_yet_valid: "Non ancora valido · da verificare",
+  identity_not_yet_valid: "Identità non ancora valida · da verificare",
+  legacy_unknown: "Legacy non verificato · da verificare",
+  unknown: "Senza identità verificata · da verificare",
+  unmatched: "Senza identità verificata · da verificare",
   provisional: "Provvisorio · da verificare",
   legacy: "Legacy",
   active: "Attivo",
-  merged: "Fuso in altro prodotto",
+  valid: "Valido",
+  current: "Validità corrente",
+  merged: "Fuso in altro prodotto · da verificare",
+  identity_merged: "Fuso in altro prodotto · da verificare",
   archived: "Archiviato · identità non utilizzabile",
   identity_archived: "Archiviato · identità non utilizzabile",
   identity_suggested: "Suggerito · da verificare",
-  identity_unknown: "Senza identità verificata",
-  identity_legacy_unknown: "Legacy non verificato",
-  identity_rejected: "Collegamento rifiutato",
-  central_identity_unverified: "Fallback centrale non verificato",
+  identity_unknown: "Senza identità verificata · da verificare",
+  identity_legacy_unknown: "Legacy non verificato · da verificare",
+  central_identity_unverified: "Fallback centrale non verificato · da verificare",
+  identity_other_product: "Altro prodotto/variante · da verificare",
+  unit_incompatible: "Unità incompatibile · da verificare",
 };
 
 const REASON_LABELS: Record<string, string> = {
-  identity_suggested: "identità suggerita",
+  identity_suggested: "identità suggerita (proposta esclusa)",
+  suggested: "identità suggerita (proposta esclusa)",
+  suggested_auto_high: "automatico suggerito (proposta esclusa)",
+  identity_suggested_auto_high: "automatico suggerito (proposta esclusa)",
+  identity_proposed: "proposta identità esclusa",
+  proposed_auto_high: "automatico proposto escluso",
   identity_unknown: "identità ignota",
+  unknown: "identità ignota",
+  unmatched: "identità ignota",
   identity_legacy_unknown: "legacy non verificato",
+  legacy_unknown: "legacy non verificato",
   identity_conflict: "conflitto identità",
+  conflict: "conflitto identità",
+  identity_mixed: "identità mista",
+  mixed: "identità mista",
+  identity_multiple_candidates: "più candidati identità",
+  multiple_candidates: "più candidati identità",
   identity_rejected: "collegamento rifiutato",
+  rejected: "collegamento rifiutato",
+  identity_superseded: "collegamento sostituito",
+  superseded: "collegamento sostituito",
+  identity_expired: "identità/alias scaduto",
+  expired: "alias scaduto",
+  alias_expired: "alias scaduto",
+  identity_future: "identità/alias non ancora valido",
+  future: "alias non ancora valido",
+  alias_future: "alias non ancora valido",
+  not_yet_valid: "alias non ancora valido",
+  identity_not_yet_valid: "identità non ancora valida",
   identity_archived: "prodotto archiviato",
   archived: "prodotto archiviato",
+  identity_merged: "prodotto fuso in altro prodotto",
+  merged: "prodotto fuso in altro prodotto",
   identity_other_product: "altro prodotto/variante",
   unit_incompatible: "unità incompatibile",
   central_identity_unverified: "fallback centrale per nome non verificato",
@@ -102,25 +213,119 @@ export function identityStateLabel(state?: string | null): string {
   return STATE_LABELS[state] || state;
 }
 
+function identityRawStates(identity?: ProductIdentity | null): string[] {
+  if (!identity) return [];
+  const own = [
+    identity.identity_state,
+    identity.state,
+    identity.status,
+    identity.match_status,
+    identity.match_band,
+    identity.band,
+    identity.exclusion_reason,
+  ].filter((value): value is string => Boolean(value));
+  if (own.length) return own;
+  const reliability = identity.reliability;
+  return [
+    reliability?.identity_state,
+    reliability?.state,
+    reliability?.status,
+    reliability?.match_status,
+    reliability?.match_band,
+    reliability?.band,
+    reliability?.exclusion_reason,
+  ].filter((value): value is string => Boolean(value));
+}
+
+function hasRawState(identity: ProductIdentity | null | undefined, states: string[]): boolean {
+  const raw = identityRawStates(identity);
+  return states.some((state) => raw.includes(state));
+}
+
+function hasSuggestedState(identity?: ProductIdentity | null): boolean {
+  return identityRawStates(identity).some(
+    (state) =>
+      state === "suggested" ||
+      state.startsWith("suggested_") ||
+      state === "identity_suggested" ||
+      state === "identity_suggested_auto_high" ||
+      state === "variant_candidate" ||
+      state === "provisional" ||
+      state === "identity_proposed" ||
+      state === "proposed",
+  );
+}
+
+export function isAppliedReliableIdentity(identity?: ProductIdentity | null): boolean {
+  if (!identity || identity.mode !== "on" || identity.reliable !== true) return false;
+  if (hasSuggestedState(identity)) return false;
+  const raw = identityRawStates(identity);
+  return raw.includes("confirmed") || raw.includes("auto_high");
+}
+
+/**
+ * Una proposta (suggested, anche con banda auto_high, oppure auto_high non
+ * applicato in `on`) non è mai affidabile: resta esclusa dai confronti finché
+ * non diventa un match applicato confirmed/auto_high in modalità `on`.
+ */
+export function isProposedIdentity(identity?: ProductIdentity | null): boolean {
+  if (!identity || identity.mode === "off") return false;
+  if (identity.proposed) return true;
+  if (hasSuggestedState(identity)) return true;
+  if (hasRawState(identity, ["auto_high"]) && !isAppliedReliableIdentity(identity)) return true;
+  const candidate = identity.candidate_product_uuid;
+  if (candidate && candidate !== identity.product_uuid && identity.reliable !== true) return true;
+  return false;
+}
+
 export function identityDisplayState(identity?: ProductIdentity | null): string | null {
   if (!identity) return null;
+  const raw = identityRawStates(identity);
   if (
     identity.archived ||
     identity.identity_archived ||
     identity.product_status === "archived" ||
-    identity.state === "archived" ||
-    identity.state === "identity_archived" ||
-    identity.identity_state === "archived" ||
-    identity.identity_state === "identity_archived" ||
-    identity.exclusion_reason === "identity_archived"
+    raw.includes("archived") ||
+    raw.includes("identity_archived")
   ) {
     return "archived";
   }
-  return identity.identity_state || identity.state || identity.band || null;
+  if (raw.includes("mixed") || raw.includes("identity_mixed")) return "mixed";
+  if (raw.includes("identity_multiple_candidates") || raw.includes("multiple_candidates")) {
+    return "identity_multiple_candidates";
+  }
+  if (raw.includes("conflict") || raw.includes("identity_conflict")) return "conflict";
+  if (raw.includes("rejected") || raw.includes("identity_rejected")) return "rejected";
+  if (raw.includes("superseded") || raw.includes("identity_superseded") || raw.includes("alias_superseded")) {
+    return "superseded";
+  }
+  if (raw.includes("expired") || raw.includes("identity_expired") || raw.includes("alias_expired")) return "expired";
+  if (
+    raw.includes("future") ||
+    raw.includes("identity_future") ||
+    raw.includes("alias_future") ||
+    raw.includes("not_yet_valid") ||
+    raw.includes("identity_not_yet_valid")
+  ) {
+    return "future";
+  }
+  if (hasSuggestedState(identity)) {
+    return raw.includes("auto_high") || raw.includes("suggested_auto_high") || raw.includes("identity_suggested_auto_high")
+      ? "suggested_auto_high"
+      : "suggested";
+  }
+  if (raw.includes("auto_high") && !isAppliedReliableIdentity(identity)) return "proposed_auto_high";
+  if (raw.includes("central_identity_unverified")) return "central_identity_unverified";
+  if (raw.includes("unknown") || raw.includes("unmatched") || raw.includes("identity_unknown")) return "unknown";
+  if (raw.includes("legacy_unknown") || raw.includes("identity_legacy_unknown")) return "legacy_unknown";
+  if (raw.includes("merged") || raw.includes("identity_merged") || identity.product_status === "merged") return "merged";
+  return identity.identity_state || identity.state || identity.status || identity.match_status || identity.band || identity.match_band || null;
 }
 
 export function identityStateLabelFor(identity?: ProductIdentity | null): string {
-  return identityStateLabel(identityDisplayState(identity));
+  const state = identityDisplayState(identity);
+  if (state === "auto_high" && isAppliedReliableIdentity(identity)) return "Automatico affidabile";
+  return identityStateLabel(state);
 }
 
 export function identityModeLabel(mode?: string | null): string {
@@ -159,24 +364,68 @@ export function hasUnverifiedFallback(identity?: ProductIdentity | null): boolea
   return fallback === "canonical_name" && identity.reliable !== true && identity.would_be_reliable !== true;
 }
 
+const REVIEW_STATES = new Set([
+  "suggested",
+  "suggested_high",
+  "suggested_medium",
+  "suggested_low",
+  "suggested_auto_high",
+  "identity_suggested_auto_high",
+  "proposed_auto_high",
+  "auto_high_proposed",
+  "identity_proposed",
+  "proposed",
+  "variant_candidate",
+  "unknown",
+  "unmatched",
+  "identity_unknown",
+  "conflict",
+  "identity_conflict",
+  "mixed",
+  "identity_mixed",
+  "multiple_candidates",
+  "identity_multiple_candidates",
+  "rejected",
+  "identity_rejected",
+  "superseded",
+  "identity_superseded",
+  "alias_superseded",
+  "expired",
+  "identity_expired",
+  "alias_expired",
+  "future",
+  "identity_future",
+  "alias_future",
+  "not_yet_valid",
+  "identity_not_yet_valid",
+  "legacy_unknown",
+  "identity_legacy_unknown",
+  "provisional",
+  "merged",
+  "identity_merged",
+  "archived",
+  "identity_archived",
+  "central_identity_unverified",
+  "identity_other_product",
+  "unit_incompatible",
+]);
+
+export function isIdentityReviewState(state?: string | null): boolean {
+  return Boolean(state && REVIEW_STATES.has(state));
+}
+
 export function identityTone(identity?: ProductIdentity | null): "ok" | "warn" | "bad" | "neutral" {
   if (!identity || identity.mode === "off") return "neutral";
   const reliability = identity.reliability || identity;
   const state = identityDisplayState(identity);
-  if (state === "conflict" || state === "identity_conflict" || state === "rejected" || state === "archived") return "bad";
+  if (state === "conflict" || state === "rejected" || state === "archived") return "bad";
+  // suggested/auto_high proposto non è mai "ok": è una proposta da verificare
+  // ed esclusa dai confronti finché non è applicata in `on`.
+  if (isProposedIdentity(identity) || isIdentityReviewState(state)) return "warn";
   if ((reliability.excluded_rows || 0) > 0 || hasUnverifiedFallback(identity)) return "warn";
-  if (
-    state === "suggested" ||
-    state?.startsWith("suggested") ||
-    state === "unknown" ||
-    state === "unmatched" ||
-    state === "legacy_unknown" ||
-    state === "provisional" ||
-    state === "variant_candidate"
-  ) {
-    return "warn";
+  if (state === "confirmed" || state === "auto_high") {
+    return identity.mode === "on" && identity.reliable !== false ? "ok" : "warn";
   }
-  if (state === "confirmed" || state === "auto_high") return identity.mode === "on" ? "ok" : "warn";
   return identity.mode === "shadow" ? "warn" : "neutral";
 }
 
@@ -188,10 +437,15 @@ export function formatEuro(value?: number | null): string {
 export function identityReliabilityLabel(identity?: ProductIdentity | null): string {
   if (!isIdentityVisible(identity)) return "";
   const wouldInclude = identity?.would_include_in_on ?? identity?.would_be_reliable;
+  const suggested = hasSuggestedState(identity);
   if (identity?.mode === "shadow") {
-    if (wouldInclude === true) return "sarebbe inclusa se l’identità fosse attiva";
-    if (wouldInclude === false) return "non sarebbe inclusa se l’identità fosse attiva";
+    if (suggested) return "proposta non applicata · esclusa dai confronti affidabili";
+    if (wouldInclude === true) return "sarebbe inclusa se l’identità fosse attiva · ora non applicata";
+    if (wouldInclude === false) return "proposta non applicata · non sarebbe inclusa se l’identità fosse attiva";
     return "inclusione solo dichiarata in anteprima";
+  }
+  if (suggested || (hasRawState(identity, ["auto_high"]) && identity?.reliable !== true)) {
+    return "proposta esclusa dai confronti affidabili";
   }
   if (identity?.reliable === true) return "affidabile e inclusa";
   if (identity?.reliable === false) return "non inclusa nei confronti affidabili";
@@ -210,6 +464,13 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
   const reliability = identity.reliability || identity;
   const preview = isIdentityPreview(identity);
   const parts: string[] = [identityModeLabel(identity.mode || reliability.mode)];
+  if (isProposedIdentity(identity) && identityDisplayState(identity)) {
+    parts.push(`${identityStateLabelFor(identity)} · proposta esclusa dai confronti affidabili`);
+  }
+  const proposedRows = reliability.suggested_rows ?? reliability.proposed_rows ?? reliability.suggested_auto_high_rows;
+  if (proposedRows) {
+    parts.push(`${proposedRows} righe suggerite/proposte escluse`);
+  }
   if (reliability.included_rows != null) {
     parts.push(
       preview
@@ -248,25 +509,25 @@ export function excludedSummaryText(identity?: ProductIdentity | null): string {
   return `${isIdentityPreview(identity) ? "escluderebbe" : "escluse"} — ${details}`;
 }
 
+export function identityStatesToReview(states?: Record<string, number> | null): boolean {
+  if (!states) return false;
+  return Object.entries(states).some(([state, count]) => Number(count) > 0 && isIdentityReviewState(state));
+}
+
 export function isIdentityToReview(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode === "off") return false;
-  const state = identityDisplayState(identity);
-  return [
-    "suggested",
-    "suggested_high",
-    "suggested_medium",
-    "suggested_low",
-    "variant_candidate",
-    "unknown",
-    "unmatched",
-    "conflict",
-    "identity_conflict",
-    "legacy_unknown",
-    "provisional",
-    "archived",
-    "identity_archived",
-    "central_identity_unverified",
-  ].includes(String(state || "")) || hasUnverifiedFallback(identity);
+  const reliability = identity.reliability || identity;
+  return (
+    isIdentityReviewState(identityDisplayState(identity)) ||
+    isProposedIdentity(identity) ||
+    identityStatesToReview(identity.states) ||
+    identityStatesToReview(reliability.states) ||
+    Boolean(identity.open_review_cases) ||
+    Boolean(reliability.open_review_cases) ||
+    (identity.mode === "on" && identity.reliable === false && Boolean(identityDisplayState(identity))) ||
+    (reliability.excluded_rows || 0) > 0 ||
+    hasUnverifiedFallback(identity)
+  );
 }
 
 export function exportScopeText(scope: string, filters: Array<string | null | undefined>): string {
@@ -276,34 +537,61 @@ export function exportScopeText(scope: string, filters: Array<string | null | un
 
 export function identityCsvHeaders(visible: boolean): string[] {
   return visible
-    ? ["Prodotto canonico identità", "Stato identità", "Affidabilità identità", "UUID prodotto", "Modalità identità", "Esclusioni identità"]
+    ? [
+        "Prodotto canonico identità",
+        "Stato identità",
+        "Affidabilità identità",
+        "UUID prodotto/candidato dichiarato",
+        "Modalità identità",
+        "Esclusioni identità (ambito aggregato dichiarato)",
+      ]
     : [];
 }
 
 export function identityCsvValues(
-  item: { canonical_name?: string | null; product_uuid?: string | null; identity?: ProductIdentity | null },
+  item: {
+    canonical_name?: string | null;
+    candidate_canonical_name?: string | null;
+    product_uuid?: string | null;
+    candidate_product_uuid?: string | null;
+    identity?: ProductIdentity | null;
+  },
   aggregate?: ProductIdentity | null,
+  options: { aggregateScope?: string } = {},
 ): string[] {
   const identity = item.identity;
   if (!isIdentityVisible(identity) && !isIdentityVisible(aggregate)) return [];
+  // Header e valori devono restare allineati anche se una riga non porta
+  // identità o la porta in `off` mentre l'aggregato è shadow/on.
+  if (identity?.mode === "off") return ["", "", "", "", identityModeLabel("off"), ""];
   const mode = identity?.mode || aggregate?.mode || "";
+  const effectiveIdentity = identity ? { ...identity, mode: identity.mode || mode } : null;
+  const aggregateExcluded = aggregate ? excludedSummaryText(aggregate) : "";
+  const itemExcluded = effectiveIdentity ? excludedSummaryText(effectiveIdentity) : "";
+  const excluded = aggregateExcluded
+    ? `${options.aggregateScope || "ambito aggregato dichiarato"} — ${aggregateExcluded}`
+    : itemExcluded
+      ? `ambito riga/articolo — ${itemExcluded}`
+      : "";
   return [
-    item.canonical_name || identity?.canonical_name || "",
-    identity ? identityStateLabelFor(identity) : "",
-    identity ? identityReliabilityLabel({ ...identity, mode: identity.mode || mode }) : "",
-    item.product_uuid || identity?.product_uuid || "",
+    item.canonical_name || identity?.canonical_name || item.candidate_canonical_name || identity?.candidate_canonical_name || "",
+    effectiveIdentity ? identityStateLabelFor(effectiveIdentity) : "",
+    effectiveIdentity ? identityReliabilityLabel(effectiveIdentity) : "",
+    item.product_uuid || identity?.product_uuid || item.candidate_product_uuid || identity?.candidate_product_uuid || "",
     identityModeLabel(mode),
-    excludedSummaryText(aggregate || identity),
+    excluded,
   ];
 }
 
 export function supplierIdentityCheckboxVisible(options: {
-  sheet: boolean;
+  sheet?: boolean;
   tab: string;
   mode?: string | null;
 }): boolean {
-  return options.sheet && (options.mode === "shadow" || options.mode === "on") &&
-    ["deliveries", "movements", "summary", "prices"].includes(options.tab);
+  // Il filtro vale sia per il foglio caricato sia per gli ordini da fatture,
+  // inclusa la tab Fatture ricevute.
+  return (options.mode === "shadow" || options.mode === "on") &&
+    ["deliveries", "movements", "summary", "prices", "invoices"].includes(options.tab);
 }
 
 export function nextListIndex(current: number, length: number, key: string): number {
@@ -315,29 +603,458 @@ export function nextListIndex(current: number, length: number, key: string): num
   return current;
 }
 
+export type StableIdentityItem = {
+  product_id?: number | null;
+  product_uuid?: string | null;
+  uuid?: string | null;
+  nome_canonico?: string;
+  canonical_name?: string;
+  name_key_unique?: boolean;
+  legacy_name_unique?: boolean;
+  canonical_name_unique?: boolean;
+  name_unique?: boolean;
+  config_name_unique?: boolean;
+  tracking_name_unique?: boolean;
+  identity?: ProductIdentity | null;
+};
+
+function declaredNameUnique(item: StableIdentityItem, value: any): boolean {
+  if (
+    item.name_key_unique ||
+    item.legacy_name_unique ||
+    item.canonical_name_unique ||
+    item.name_unique ||
+    item.config_name_unique ||
+    item.tracking_name_unique ||
+    item.identity?.name_key_unique ||
+    item.identity?.legacy_name_unique ||
+    item.identity?.canonical_name_unique ||
+    item.identity?.name_unique
+  ) {
+    return true;
+  }
+  if (!value || typeof value !== "object") return false;
+  if (
+    value.name_key_unique ||
+    value.legacy_name_unique ||
+    value.canonical_name_unique ||
+    value.name_unique ||
+    value.config_name_unique ||
+    value.tracking_name_unique
+  ) {
+    return true;
+  }
+  const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
+  if (uuid && (value.product_uuid === uuid || value.stable_key === `product:${uuid}`)) return true;
+  const productId = item.product_id ?? item.identity?.product_id;
+  return productId != null && value.product_id === productId;
+}
+
+function conflictingNameValue(item: StableIdentityItem, value: any): boolean {
+  if (!value || typeof value !== "object") return false;
+  const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
+  if (value.product_uuid && uuid && value.product_uuid !== uuid) return true;
+  if (value.stable_key && uuid && value.stable_key !== `product:${uuid}`) return true;
+  const productId = item.product_id ?? item.identity?.product_id;
+  return value.product_id != null && productId != null && value.product_id !== productId;
+}
+
+/**
+ * Configurazione stabile solo in `on`. In `off`/`shadow` (e senza modalità
+ * dichiarata) vale solo il nome legacy. In `on`, se manca la chiave stabile,
+ * il fallback per nome è usato solo se backend/chiave lo dichiara univoco o
+ * lo lega allo stesso UUID/id: mai per omonimi.
+ */
 export function stableConfigFor(
   configs: Record<string, any>,
-  item: { product_uuid?: string | null; uuid?: string | null; nome_canonico?: string; canonical_name?: string },
+  item: StableIdentityItem,
   mode?: string | null,
 ): any {
-  const uuid = item.product_uuid || item.uuid;
-  if (mode !== "off" && uuid && configs[`product:${uuid}`]) return configs[`product:${uuid}`];
+  const effectiveMode = mode || item.identity?.mode;
   const name = item.nome_canonico || item.canonical_name;
-  return name ? configs[name] : undefined;
+  if (effectiveMode !== "on") return name ? configs[name] : undefined;
+  const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
+  if (uuid && configs[`product:${uuid}`]) return configs[`product:${uuid}`];
+  const legacy = name ? configs[name] : undefined;
+  if (!legacy || conflictingNameValue(item, legacy)) return undefined;
+  return declaredNameUnique(item, legacy) ? legacy : undefined;
 }
 
 export function stableTrackingFor(
   tracking: Record<string, any>,
-  item: { product_uuid?: string | null; uuid?: string | null; nome_canonico?: string; canonical_name?: string },
+  item: StableIdentityItem,
   mode?: string | null,
 ): boolean {
-  const uuid = item.product_uuid || item.uuid;
-  if (mode !== "off" && uuid) {
+  const effectiveMode = mode || item.identity?.mode;
+  const name = item.nome_canonico || item.canonical_name;
+  const legacy = name ? tracking[name] : undefined;
+  if (effectiveMode !== "on") {
+    return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
+  }
+  const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
+  if (uuid) {
     const stable = tracking[`product:${uuid}`];
     if (typeof stable === "boolean") return stable;
     if (stable && typeof stable === "object") return Boolean(stable.enabled);
   }
-  const name = item.nome_canonico || item.canonical_name;
-  const legacy = name ? tracking[name] : undefined;
+  if (legacy === undefined || conflictingNameValue(item, legacy)) return false;
+  if (!declaredNameUnique(item, legacy)) return false;
   return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
+}
+
+export function productIdentityPayload(
+  detail: { productId?: number | null; productUuid?: string | null; identity?: ProductIdentity | null },
+  mode?: string | null,
+): { product_id: number | null; product_uuid: string | null } {
+  const effectiveMode = mode || detail.identity?.mode;
+  if (effectiveMode !== "on" || isProposedIdentity(detail.identity)) return { product_id: null, product_uuid: null };
+  return {
+    product_id: detail.productId ?? detail.identity?.product_id ?? null,
+    product_uuid: detail.productUuid || detail.identity?.product_uuid || null,
+  };
+}
+
+function savedStableKey(saved: any): string | null {
+  if (!saved || typeof saved !== "object") return null;
+  if (typeof saved.stable_key === "string" && saved.stable_key) return saved.stable_key;
+  return null;
+}
+
+function savedNameUnique(saved: any): boolean {
+  return Boolean(
+    saved &&
+      typeof saved === "object" &&
+      (saved.name_key_unique ||
+        saved.legacy_name_unique ||
+        saved.canonical_name_unique ||
+        saved.name_unique ||
+        saved.config_name_unique ||
+        saved.tracking_name_unique),
+  );
+}
+
+/**
+ * Dopo un salvataggio non aggiungere allo stato locale una chiave nome
+ * ambigua: con chiave stabile si conserva solo quella (salvo unicità nome
+ * dichiarata dal backend), così la config di un omonimo non trapela in
+ * sessione sugli altri.
+ */
+export function mergeSavedProductConfig(
+  configs: Record<string, any>,
+  sourceName: string,
+  saved: any,
+  options: { nameAmbiguous?: boolean } = {},
+): Record<string, any> {
+  const next = { ...configs };
+  const stableKey = savedStableKey(saved);
+  if (stableKey) next[stableKey] = saved;
+  if (savedNameUnique(saved) || (!stableKey && !options.nameAmbiguous)) {
+    next[sourceName] = saved;
+  } else {
+    delete next[sourceName];
+  }
+  return next;
+}
+
+export function mergeSavedProductTracking(
+  tracking: Record<string, any>,
+  sourceName: string,
+  saved: any,
+  enabled: boolean,
+  options: { nameAmbiguous?: boolean } = {},
+): Record<string, any> {
+  const next = { ...tracking };
+  const stableKey = savedStableKey(saved);
+  if (stableKey) next[stableKey] = saved && typeof saved === "object" ? saved : { enabled };
+  if (savedNameUnique(saved) || (!stableKey && !options.nameAmbiguous)) {
+    next[sourceName] = enabled;
+  } else {
+    delete next[sourceName];
+  }
+  return next;
+}
+
+export function canonicalNameAmbiguous(items: any[] | undefined, name: string): boolean {
+  if (!items?.length || !name) return false;
+  const identities = new Set<string>();
+  let matches = 0;
+  for (const item of items) {
+    const itemName = item?.nome_canonico || item?.canonical_name;
+    if (itemName !== name) continue;
+    matches += 1;
+    identities.add(String(item?.product_uuid || item?.uuid || item?.identity?.product_uuid || item?.product_id || item?.id || matches));
+  }
+  return matches > 1 && identities.size > 1;
+}
+
+function validityRangeText(value: IdentityAlias | IdentitySupplierCode): string {
+  const from = value.valid_from || value.validity_from || value.from_date || value.starts_at || value.effective_from;
+  const to = value.valid_to || value.valid_until || value.validity_to || value.to_date || value.ends_at || value.effective_to;
+  if (from && to) return `valido dal ${from} al ${to}`;
+  if (from) return `valido dal ${from}`;
+  if (to) return `valido fino al ${to}`;
+  return "";
+}
+
+export function aliasValidityLabel(alias: IdentityAlias | IdentitySupplierCode): string {
+  const validity = alias.validity_status || alias.validity;
+  const range = validityRangeText(alias);
+  let state = "";
+  if (alias.expired || validity === "expired" || alias.status === "expired" || alias.state === "expired") {
+    state = "scaduto · da verificare";
+  } else if (
+    alias.future ||
+    alias.not_yet_valid ||
+    validity === "future" ||
+    validity === "not_yet_valid" ||
+    alias.status === "future" ||
+    alias.state === "future"
+  ) {
+    state = "non ancora valido · da verificare";
+  } else if (validity === "superseded" || alias.status === "superseded" || alias.state === "superseded") {
+    state = "sostituito · da verificare";
+  } else if (validity === "valid" || validity === "current") {
+    state = "validità corrente";
+  }
+  if (state && range) return `${state} · ${range}`;
+  return state || range || "validità non dichiarata";
+}
+
+export function aliasStatusLabel(alias: IdentityAlias): string {
+  const status = alias.status || alias.state;
+  const validity = aliasValidityLabel(alias);
+  const statusText = status ? identityStateLabel(status) : "Stato non dichiarato";
+  // Se lo stato è già expired/future/superseded, la validità lo ripete:
+  // mantieni una sola qualifica, più l'intervallo se presente.
+  if (status && ["expired", "future", "not_yet_valid", "superseded"].includes(status)) {
+    const range = validityRangeText(alias);
+    return range ? `${statusText} · ${range}` : statusText;
+  }
+  return `${statusText} · ${validity}`;
+}
+
+export function supplierCodeLabel(entry: IdentitySupplierCode | string): string {
+  if (typeof entry === "string") return entry;
+  if (!entry?.code) return "";
+  const parts = [`codice ${entry.code}`];
+  if (entry.supplier_name) parts.push(`fornitore ${entry.supplier_name}`);
+  const status = entry.status || entry.state;
+  if (status) parts.push(identityStateLabel(status));
+  const validity = aliasValidityLabel(entry);
+  if (validity && !(status && ["expired", "future", "not_yet_valid", "superseded"].includes(status))) {
+    parts.push(validity);
+  } else if (status && ["expired", "future", "not_yet_valid", "superseded"].includes(status)) {
+    const range = validityRangeText(entry);
+    if (range) parts.push(range);
+  }
+  return parts.join(" · ");
+}
+
+export function identitySupplierCodesText(identity?: ProductIdentity | null): string {
+  return (identity?.supplier_codes || []).map(supplierCodeLabel).filter(Boolean).join("; ");
+}
+
+export function aliasDetailText(alias: IdentityAlias): string {
+  const parts = [alias.description || "Alias senza descrizione"];
+  parts.push(alias.scope === "supplier" ? `fornitore ${alias.supplier_name || "non dichiarato"}` : "globale");
+  parts.push(aliasStatusLabel(alias));
+  if (alias.supplier_code) {
+    parts.push(
+      supplierCodeLabel({
+        code: alias.supplier_code,
+        supplier_name: alias.scope === "supplier" ? alias.supplier_name : null,
+        status: alias.status,
+        state: alias.state,
+        validity_status: alias.validity_status,
+        validity: alias.validity,
+        valid_from: alias.valid_from,
+        valid_to: alias.valid_to,
+        valid_until: alias.valid_until,
+        validity_from: alias.validity_from,
+        validity_to: alias.validity_to,
+        from_date: alias.from_date,
+        to_date: alias.to_date,
+        starts_at: alias.starts_at,
+        ends_at: alias.ends_at,
+        effective_from: alias.effective_from,
+        effective_to: alias.effective_to,
+        expired: alias.expired,
+        future: alias.future,
+        not_yet_valid: alias.not_yet_valid,
+      }),
+    );
+  }
+  return parts.join(" · ");
+}
+
+export function productUnitOf(item: any): string {
+  return String(
+    item?.price_unit || item?.unit || item?.unita_base || item?.normalized_unit || item?.base_unit || item?.identity?.unit || "",
+  );
+}
+
+export function normalizeUnitLabel(unit?: string | null): string {
+  return String(unit || "").trim().toLowerCase().replace(/^€\s*\/\s*/, "").replace(/\s+/g, "");
+}
+
+export function historyUnitOf(row: any): string {
+  return String(row?.normalized_unit || row?.price_unit || row?.unit || row?.original_unit || "");
+}
+
+export function groupProductHistoryByUnit<T = any>(history: T[] | undefined): Array<{ unit: string; rows: T[] }> {
+  const groups = new Map<string, T[]>();
+  for (const row of history || []) {
+    const unit = historyUnitOf(row) || "unità non dichiarata";
+    const rows = groups.get(unit) || [];
+    rows.push(row);
+    groups.set(unit, rows);
+  }
+  return [...groups.entries()].map(([unit, rows]) => ({ unit, rows }));
+}
+
+export function productDetailUrl(name: string, productUuid?: string | null): string {
+  return `/central/products/${encodeURIComponent(name)}${productUuid ? `?product_uuid=${encodeURIComponent(productUuid)}` : ""}`;
+}
+
+function detailProductUuid(detail: any): string {
+  return String(
+    detail?.product_uuid ||
+      detail?.uuid ||
+      detail?.identity?.product_uuid ||
+      detail?.product?.product_uuid ||
+      detail?.product?.uuid ||
+      "",
+  );
+}
+
+function detailUnit(detail: any): string {
+  return productUnitOf(detail?.product || detail) || productUnitOf(detail);
+}
+
+/**
+ * Seleziona un solo dettaglio: UUID esatto se disponibile, altrimenti unità
+ * esatta solo se univoca. Non somma mai alias, omonimi o unità diverse.
+ */
+export function selectProductDetail<T = any>(
+  details: T[] | undefined,
+  options: { productUuid?: string | null; unit?: string | null } = {},
+): T | undefined {
+  const candidates = (details || []).filter(Boolean);
+  if (!candidates.length) return undefined;
+  if (options.productUuid) {
+    const exact = candidates.filter((detail: any) => detailProductUuid(detail) === options.productUuid);
+    if (!exact.length) return undefined;
+    if (options.unit) {
+      const byUnit = exact.filter((detail: any) => normalizeUnitLabel(detailUnit(detail)) === normalizeUnitLabel(options.unit));
+      if (byUnit.length === 1) return byUnit[0];
+      if (byUnit.length > 1) return undefined;
+    }
+    return exact.length === 1 ? exact[0] : undefined;
+  }
+  if (options.unit) {
+    const byUnit = candidates.filter((detail: any) => normalizeUnitLabel(detailUnit(detail)) === normalizeUnitLabel(options.unit));
+    if (byUnit.length === 1) return byUnit[0];
+    if (byUnit.length > 1) return undefined;
+  }
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+export function invoiceIdentityToReview(invoice: any, mode?: string | null): boolean {
+  if (!invoice || mode === "off") return false;
+  const effectiveMode = mode || invoice.identity?.mode;
+  if (effectiveMode !== "shadow" && effectiveMode !== "on") return false;
+  if (invoice.identity && isIdentityToReview({ ...invoice.identity, mode: invoice.identity.mode || effectiveMode })) {
+    return true;
+  }
+  if (identityStatesToReview(invoice.identity_states) || identityStatesToReview(invoice.identity_state_counts)) {
+    return true;
+  }
+  const counts = [
+    invoice.identity_review_rows,
+    invoice.identity_to_review_rows,
+    invoice.review_identity_rows,
+    invoice.identity_review_count,
+    invoice.identity_excluded_rows,
+    invoice.excluded_identity_rows,
+  ];
+  if (counts.some((count) => Number(count) > 0)) return true;
+  if (invoice.has_identity_to_review || invoice.identity_to_review || invoice.identity_review) return true;
+  const nested = invoice.rows || invoice.items || invoice.products || invoice.movements || invoice.lines || [];
+  return Array.isArray(nested) && nested.some((row: any) =>
+    row?.identity ? isIdentityToReview({ ...row.identity, mode: row.identity.mode || effectiveMode }) : false,
+  );
+}
+
+export function orderRowKey(item: any, fallback = ""): string {
+  const base =
+    item?.key ||
+    item?.original_key ||
+    item?.product_uuid ||
+    item?.identity?.product_uuid ||
+    item?.code ||
+    item?.article ||
+    item?.description ||
+    item?.canonical_name ||
+    fallback;
+  const unit = item?.unit || item?.um || item?.normalized_unit || item?.price_unit || "";
+  const code = item?.code || "";
+  return [base, code, unit].filter(Boolean).join("|");
+}
+
+export function visiblePage<T>(rows: T[], limit: number): T[] {
+  return rows.slice(0, Math.max(0, limit));
+}
+
+export function nextVisibleLimit(current: number, total: number, step = 200): number {
+  return Math.min(total, current + step);
+}
+
+export function exportLimitText(source: any): string {
+  const truncated =
+    source?.truncated ||
+    source?.is_truncated ||
+    source?.rows_truncated ||
+    source?.suppliers_truncated ||
+    source?.checks?.truncated ||
+    source?.checks?.rows_truncated;
+  const limit = source?.limit || source?.row_limit || source?.max_rows || source?.checks?.limit || source?.checks?.row_limit;
+  if (truncated) return `dati sorgente troncati dal backend${limit ? ` (limite ${limit})` : ""}: export limitato alle righe caricate`;
+  if (limit) return `limite sorgente backend ${limit} righe`;
+  return "nessun limite frontend: export di tutte le righe filtrate caricate";
+}
+
+export function supplierMatrixKey(supplier: { supplier_id?: number | string; supplier?: string; unit?: string }): string {
+  return `${supplier.supplier_id ?? supplier.supplier ?? ""}|${supplier.unit || ""}`;
+}
+
+export function buildSupplierDateMatrix<T extends { date: string }>(
+  suppliers: Array<{ supplier_id?: number | string; supplier?: string; unit?: string; points: T[] }>,
+): Map<string, Map<string, T[]>> {
+  const matrix = new Map<string, Map<string, T[]>>();
+  for (const supplier of suppliers) {
+    const byDate = new Map<string, T[]>();
+    for (const point of supplier.points) {
+      const points = byDate.get(point.date) || [];
+      points.push(point);
+      byDate.set(point.date, points);
+    }
+    matrix.set(supplierMatrixKey(supplier), byDate);
+  }
+  return matrix;
+}
+
+export function autocompleteKeyAction(options: {
+  key: string;
+  visible: boolean;
+  length: number;
+  activeIndex: number;
+}): { handled: boolean; nextIndex: number; open?: boolean } {
+  const { key, visible, length, activeIndex } = options;
+  // Home/End muovono il cursore nel campo se la lista è chiusa: intercettarle
+  // solo quando la listbox è aperta.
+  if ((key === "Home" || key === "End") && !visible) return { handled: false, nextIndex: activeIndex };
+  if (["ArrowDown", "ArrowUp", "Home", "End"].includes(key) && length > 0) {
+    return { handled: true, nextIndex: nextListIndex(activeIndex, length, key), open: true };
+  }
+  return { handled: false, nextIndex: activeIndex };
 }

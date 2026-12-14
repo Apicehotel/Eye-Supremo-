@@ -14,7 +14,7 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 import { HistoricalReportPage } from "../HistoricalReport";
 
-import {excludedSummaryText, identityModeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, isIdentityVisible, stableConfigFor, stableTrackingFor} from "../../lib/productIdentity";
+import {aliasDetailText, canonicalNameAmbiguous, excludedSummaryText, groupProductHistoryByUnit, historyUnitOf, normalizeUnitLabel, identityModeLabel, identityReliabilityLabel, identityStateLabelFor, identitySummaryText, identitySupplierCodesText, identityTone, isIdentityVisible, mergeSavedProductConfig, mergeSavedProductTracking, productDetailUrl, productIdentityPayload, productUnitOf, selectProductDetail, stableConfigFor, stableTrackingFor} from "../../lib/productIdentity";
 import {SortHeader, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
 export function Products({go}:{go?:(page:Page)=>void}={}) {
   const [items, setItems] = useState<any[]>(),
@@ -78,24 +78,59 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
   const toggleSort = (key: SortKey) => setSort((current) => current.key === key ? {key, direction: current.direction === "asc" ? "desc" : "asc"} : {key, direction: "asc"});
   const sortedItems = useMemo(() => [...(items || [])].sort((a, b) => compareValues(a[sort.key], b[sort.key], sort.direction)), [items, sort]);
   const visibleItems = sortedItems.slice(page * pageSize, (page + 1) * pageSize);
-  async function openDetail(name: string, aliases: string[] = [name], item?: any) {
+  async function openDetail(name: string, _aliases: string[] = [name], item?: any) {
     try {
-      const details = (await Promise.all(aliases.map((alias) => eyeApi<any>(`/central/products/${encodeURIComponent(alias)}`).catch(() => null)))).filter(Boolean);
-      if (!details.length) throw new Error("Dettaglio prodotto non disponibile");
-      const products = details.map((item) => item.product).filter(Boolean);
-      const history = details.flatMap((item) => item.history || []);
-      const purchases = products.reduce((sum, item) => sum + Number(item.purchases || 0), 0);
-      const weighted = products.reduce((sum, item) => sum + Number(item.avg_price || 0) * Number(item.purchases || 0), 0);
-      const product = { ...products[0], canonical_name: name, purchases, avg_price: purchases ? weighted / purchases : products[0].avg_price, min_price: Math.min(...products.map((item) => Number(item.min_price ?? Infinity))), max_price: Math.max(...products.map((item) => Number(item.max_price ?? -Infinity))) };
-      const identity = item?.identity || details.find((entry) => entry.identity)?.identity;
-      const productId = item?.product_id || item?.identity?.product_id || product.product_id;
-      const productUuid = item?.product_uuid || item?.uuid || item?.identity?.product_uuid || product.product_uuid;
-      setDetail({ ...details[0], product, history, sourceName: name, sourceNames: aliases, identity, aliases: item?.aliases || details.find((entry) => entry.aliases)?.aliases || identity?.aliases || [], productId, productUuid });
-      const config = stableConfigFor(configs, { product_uuid: productUuid, nome_canonico: name }, identity?.mode);
+      const requestedUuid = item?.product_uuid || item?.uuid || item?.identity?.product_uuid || item?.identity?.candidate_product_uuid;
+      const selectedUnit = productUnitOf(item);
+      // Un solo dettaglio per UUID/unità: mai sommare alias, omonimi o unità.
+      const response = await eyeApi<any>(productDetailUrl(name, requestedUuid));
+      const candidates = Array.isArray(response)
+        ? response
+        : Array.isArray(response?.details)
+          ? response.details
+          : Array.isArray(response?.products) && response.products.some((entry: any) => entry?.product || entry?.history)
+            ? response.products
+            : Array.isArray(response?.variants)
+              ? response.variants
+              : [response];
+      let selected = selectProductDetail(candidates, { productUuid: requestedUuid, unit: selectedUnit });
+      if (!selected && candidates.length === 1) {
+        const only = candidates[0];
+        const onlyUuid = only?.product_uuid || only?.uuid || only?.identity?.product_uuid || only?.product?.product_uuid || only?.product?.uuid;
+        // Il backend ha già filtrato per product_uuid: accetta il singolo
+        // dettaglio solo se non dichiara un UUID diverso.
+        if (!requestedUuid || !onlyUuid || onlyUuid === requestedUuid) selected = only;
+      }
+      if (!selected) throw new Error("Dettaglio prodotto ambiguo o non disponibile per UUID/unità");
+      const product = selected.product || selected;
+      if (!product) throw new Error("Dettaglio prodotto non disponibile");
+      const identity = selected.identity || item?.identity;
+      const productId = item?.product_id || item?.identity?.product_id || selected.product_id || product.product_id;
+      const productUuid = requestedUuid || selected.product_uuid || selected.uuid || identity?.product_uuid || product.product_uuid || product.uuid;
+      const allHistory = selected.history || [];
+      const history = selectedUnit ? allHistory.filter((row: any) => normalizeUnitLabel(historyUnitOf(row)) === normalizeUnitLabel(selectedUnit)) : allHistory;
+      const historyGroups = groupProductHistoryByUnit(history);
+      const aliases = selected.aliases || identity?.aliases || item?.aliases || [];
+      setDetail({
+        ...selected,
+        product: { ...product, canonical_name: product.canonical_name || name },
+        history,
+        historyGroups,
+        excludedHistoryRows: allHistory.length - history.length,
+        selectedUnit,
+        sourceName: name,
+        identity,
+        aliases,
+        productId,
+        productUuid,
+      });
+      const configUuid = item?.product_uuid || item?.uuid || item?.identity?.product_uuid || product.product_uuid || product.uuid;
+      const configItem = { ...item, product_id: productId, product_uuid: configUuid, nome_canonico: name, identity };
+      const config = stableConfigFor(configs, configItem, identity?.mode);
       setConfiguredName(config?.configured_name || name);
       setManufacturer(config?.manufacturer || product.brand || product.marca || "");
       setPiecesPerPack(config?.pieces_per_pack ? String(config.pieces_per_pack) : "");
-      setTracked(stableTrackingFor(tracking, { product_uuid: productUuid, nome_canonico: name }, identity?.mode));
+      setTracked(stableTrackingFor(tracking, configItem, identity?.mode));
       setConfigSaved(false);
     } catch {
       setDetail({ error: "Dettaglio prodotto non disponibile" });
@@ -105,9 +140,9 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
     if (!detail?.sourceName || !configuredName.trim()) return;
     if (supabaseOnline) { setActionMessage("Configurazione prodotto non modificabile nella versione online: usa l’app locale."); return; }
     try {
-      const identityOff = detail.identity?.mode === "off";
-      const saved = await api<any>("/product-config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, product_id: identityOff ? null : detail.productId, product_uuid: identityOff ? null : detail.productUuid, configured_name: configuredName.trim(), manufacturer: manufacturer.trim(), pieces_per_pack: Number(piecesPerPack.replace(",", ".")) || null }) });
-      setConfigs(current => ({ ...current, [detail.sourceName]: saved, ...(saved.stable_key ? { [saved.stable_key]: saved } : {}) }));
+      const identityPayload = productIdentityPayload(detail);
+      const saved = await api<any>("/product-config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, ...identityPayload, configured_name: configuredName.trim(), manufacturer: manufacturer.trim(), pieces_per_pack: Number(piecesPerPack.replace(",", ".")) || null }) });
+      setConfigs(current => mergeSavedProductConfig(current, detail.sourceName, saved, { nameAmbiguous: canonicalNameAmbiguous(items, detail.sourceName) }));
       setConfigSaved(true);
       setActionMessage("");
     } catch (e: any) { setConfigSaved(false); setActionMessage(e?.message || "Configurazione prodotto non salvata"); }
@@ -116,10 +151,10 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
     if (!detail?.sourceName) return;
     if (supabaseOnline) { setActionMessage("Monitoraggio prodotto non modificabile nella versione online: usa l’app locale."); return; }
     try {
-      const identityOff = detail.identity?.mode === "off";
-      const saved: any = await api("/product-tracking", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, product_id: identityOff ? null : detail.productId, product_uuid: identityOff ? null : detail.productUuid, enabled }) });
+      const identityPayload = productIdentityPayload(detail);
+      const saved: any = await api("/product-tracking", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_name: detail.sourceName, ...identityPayload, enabled }) });
       setTracked(enabled);
-      setTracking(current => ({ ...current, [detail.sourceName]: enabled, ...(saved?.stable_key ? { [saved.stable_key]: saved } : {}) }));
+      setTracking(current => mergeSavedProductTracking(current, detail.sourceName, saved, enabled, { nameAmbiguous: canonicalNameAmbiguous(items, detail.sourceName) }));
       setActionMessage("");
     } catch (e: any) { setActionMessage(e?.message || "Monitoraggio prodotto non salvato"); }
   }
@@ -150,26 +185,26 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
             <table>
               <thead>
                     <tr>
-                      <th title="Seleziona più voci per unirle"></th>
-                      <th><SortHeader label="Nome canonico" sort={sort} sortKey="nome_canonico" onSort={toggleSort} /></th>
-                  <th>Categoria</th>
-                  <th>Marca</th>
-                      <th><SortHeader label="Acquisti" sort={sort} sortKey="purchases" onSort={toggleSort} /></th>
-                      <th><SortHeader label="Minimo" sort={sort} sortKey="min_price" onSort={toggleSort} /></th>
-                      <th><SortHeader label="Media" sort={sort} sortKey="avg_price" onSort={toggleSort} /></th>
-                      <th><SortHeader label="Massimo" sort={sort} sortKey="max_price" onSort={toggleSort} /></th>
+                      <th scope="col" title="Seleziona più voci per unirle"></th>
+                      <th scope="col"><SortHeader label="Nome canonico" sort={sort} sortKey="nome_canonico" onSort={toggleSort} /></th>
+                  <th scope="col">Categoria</th>
+                  <th scope="col">Marca</th>
+                      <th scope="col"><SortHeader label="Acquisti" sort={sort} sortKey="purchases" onSort={toggleSort} /></th>
+                      <th scope="col"><SortHeader label="Minimo" sort={sort} sortKey="min_price" onSort={toggleSort} /></th>
+                      <th scope="col"><SortHeader label="Media" sort={sort} sortKey="avg_price" onSort={toggleSort} /></th>
+                      <th scope="col"><SortHeader label="Massimo" sort={sort} sortKey="max_price" onSort={toggleSort} /></th>
                 </tr>
               </thead>
               <tbody>
-                {visibleItems.map((p) => { const config = stableConfigFor(configs, p, p.identity?.mode); const identity = p.identity; const configured = config?.configured_name; return (
-                  <tr key={p.product_uuid || p.uuid || p.id || p.nome_canonico} tabIndex={0} aria-label={`Apri dettaglio ${configured || p.nome_canonico}`} onClick={() => openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p)} onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); void openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p); } }} style={{ cursor: "pointer" }}>
+                {visibleItems.map((p) => { const config = stableConfigFor(configs, p, p.identity?.mode); const identity = p.identity; const configured = config?.configured_name; const rowKey = `${p.product_uuid || p.uuid || p.id || p.nome_canonico}|${productUnitOf(p)}`; return (
+                  <tr key={rowKey} role="button" tabIndex={0} aria-label={`Apri dettaglio ${configured || p.nome_canonico}${productUnitOf(p) ? `, unità ${productUnitOf(p)}` : ""}`} onClick={() => openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p)} onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); void openDetail(p.nome_canonico, p.canonical_names || [p.nome_canonico], p); } }} style={{ cursor: "pointer" }}>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <input type="checkbox" disabled={supabaseOnline} title={supabaseOnline ? "Unione disponibile solo nell’app locale" : undefined} aria-label={`Seleziona ${p.nome_canonico} per unire`} checked={p.nome_canonico in selected} onChange={(e) => setSelected((cur) => { const next = { ...cur }; if (e.target.checked) next[p.nome_canonico] = p.canonical_names || [p.nome_canonico]; else delete next[p.nome_canonico]; return next; })} />
+                      <input type="checkbox" disabled={supabaseOnline} title={supabaseOnline ? "Unione disponibile solo nell’app locale" : undefined} aria-label={`Seleziona ${p.nome_canonico} per unire`} checked={rowKey in selected} onChange={(e) => setSelected((cur) => { const next = { ...cur }; if (e.target.checked) next[rowKey] = p.canonical_names || [p.nome_canonico]; else delete next[rowKey]; return next; })} />
                     </td>
                     <td>
                       <b>{configured || p.nome_canonico}</b>
                       {configured && configured !== p.nome_canonico && <small className="recognized-tag">canonico: {p.nome_canonico}</small>}
-                      {isIdentityVisible(identity) && <small className="recognized-tag">{identityStateLabelFor(identity)} · {identityModeLabel(identity.mode)}{identityReliabilityLabel(identity) ? ` · ${identityReliabilityLabel(identity)}` : ""}{identity.alias_count != null ? ` · ${identity.alias_count} alias (${identity.confirmed_alias_count || 0} confermati)` : ""}{identity.supplier_codes?.length ? ` · codici ${identity.supplier_codes.map((entry: any) => entry.code).filter(Boolean).join(", ")}` : ""}</small>}
+                      {isIdentityVisible(identity) && <small className="recognized-tag">{identityStateLabelFor(identity)} · {identityModeLabel(identity.mode)}{identityReliabilityLabel(identity) ? ` · ${identityReliabilityLabel(identity)}` : ""}{identity.alias_count != null ? ` · ${identity.alias_count} alias (${identity.confirmed_alias_count || 0} confermati)` : ""}{identitySupplierCodesText(identity) ? ` · ${identitySupplierCodesText(identity)}` : ""}</small>}
                       {isIdentityVisible(identity) && identity?.reliability && <small className="recognized-tag">{identitySummaryText(identity)}</small>}
                       {p.user_group && <small className="recognized-tag" onClick={(e) => e.stopPropagation()}> {(p.canonical_names || []).length} nomi uniti <button type="button" disabled={supabaseOnline} title={supabaseOnline ? "Disponibile solo nell’app locale" : undefined} onClick={() => splitItem(p)}>separa</button></small>}
                     </td>
@@ -193,12 +228,21 @@ export function Products({go}:{go?:(page:Page)=>void}={}) {
       </section>
       {detail && (
         <article className="panel detail-panel detail-preview-panel">
-          {detail.error ? <Empty title="Dettaglio prodotto non disponibile" text={detail.error} /> : <>
-            <div className="panel-title"><h2>Anteprima · {detail.product?.canonical_name || "Dettaglio prodotto"}</h2><button className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={() => setDetail(undefined)}>×</button></div>
-            {isIdentityVisible(detail.identity) && <div className="product-config" role="status" aria-live="polite"><h3>Identità prodotto</h3><p><Status tone={identityTone(detail.identity)}>{identityStateLabelFor(detail.identity)}</Status> {identitySummaryText(detail.identity)}{identityReliabilityLabel(detail.identity) ? ` · ${identityReliabilityLabel(detail.identity)}` : ""}</p>{excludedSummaryText(detail.identity) && <p><small>{excludedSummaryText(detail.identity)}</small></p>}{detail.aliases?.length ? <ul>{detail.aliases.map((alias: any, index: number) => <li key={alias.alias_uuid || index}>{alias.description} · {alias.scope === "supplier" ? `fornitore ${alias.supplier_name || ""}` : "globale"} · {identityStateLabel(alias.status)}{alias.supplier_code ? ` · codice ${alias.supplier_code}` : ""}</li>)}</ul> : <p><small>Nessun alias locale dichiarato; fallback per nome canonico non verificato.</small></p>}</div>}
+          {detail.error ? <div role="alert"><Empty title="Dettaglio prodotto non disponibile" text={detail.error} /></div> : <>
+            <div className="panel-title"><h2>Anteprima · {detail.product?.canonical_name || "Dettaglio prodotto"}{detail.selectedUnit ? ` · ${detail.selectedUnit}` : ""}</h2><button className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={() => setDetail(undefined)}>×</button></div>
+            {isIdentityVisible(detail.identity) && <div className="product-config" role="status" aria-live="polite"><h3>Identità prodotto</h3><p><Status tone={identityTone(detail.identity)}>{identityStateLabelFor(detail.identity)}</Status> {identitySummaryText(detail.identity)}{identityReliabilityLabel(detail.identity) ? ` · ${identityReliabilityLabel(detail.identity)}` : ""}{detail.productUuid ? ` · UUID ${detail.productUuid}` : ""}</p>{excludedSummaryText(detail.identity) && <p><small>{excludedSummaryText(detail.identity)}</small></p>}{identitySupplierCodesText(detail.identity) && <p><small>{identitySupplierCodesText(detail.identity)}</small></p>}{detail.aliases?.length ? <ul>{detail.aliases.map((alias: any, index: number) => <li key={alias.alias_uuid || `${alias.description}-${alias.scope}-${alias.supplier_name || ""}-${index}`}>{aliasDetailText(alias)}</li>)}</ul> : <p><small>Nessun alias locale dichiarato; fallback per nome canonico non verificato.</small></p>}</div>}
             <div className="product-config"><h3>Configurazione prodotto</h3>{supabaseOnline && <p role="status"><small>Versione online in sola lettura: configurazione e monitoraggio si modificano nell’app locale.</small></p>}<div className="product-config-grid"><label>Nome visualizzato<input disabled={supabaseOnline} value={configuredName} onChange={e => setConfiguredName(e.target.value)} /></label><label>Produttore<input disabled={supabaseOnline} value={manufacturer} onChange={e => setManufacturer(e.target.value)} placeholder="Produttore / marca" /></label><label>Pezzi per confezione<input disabled={supabaseOnline} inputMode="decimal" value={piecesPerPack} onChange={e => setPiecesPerPack(e.target.value)} placeholder="es. 6 (per cartone)" title="Quanti pezzi contiene ogni unità acquistata: il report calcola il prezzo al pezzo" /></label></div><button className="primary-btn" onClick={saveProductConfig} disabled={supabaseOnline || !configuredName.trim()}>Salva configurazione</button>{configSaved && <span className="success" role="status">Configurazione salvata</span>}<label className="product-track-toggle"><input type="checkbox" disabled={supabaseOnline} checked={tracked} onChange={e => saveTracking(e.target.checked)} /> Monitora questo prodotto e segnala variazioni di prezzo</label></div>
-            <p><b>Acquisti:</b> {detail.product?.purchases ?? 0} · <b>Prezzo medio:</b> {detail.product?.avg_price != null ? euro(Number(detail.product.avg_price)) : "—"}</p>
-            {detail.history?.length ? (() => { const showIdentity = isIdentityVisible(detail.identity) || detail.history.some((h: any) => isIdentityVisible(h.identity)); return <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Fornitore</th><th>Quantità</th><th>Prezzo unit.</th><th>Prezzo normalizzato</th><th>Totale</th><th>Codice</th>{showIdentity && <th>Identità</th>}<th>Fattura</th></tr></thead><tbody>{detail.history.map((h: any, i: number) => { const rowIdentity = h.identity ? { ...h.identity, mode: h.identity.mode || detail.identity?.mode } : null; return <tr key={`${h.source_hash}-${i}`}><td>{shortDate(h.invoice_date)}</td><td>{h.invoice_number}</td><td>{h.supplier_name}</td><td>{h.quantity ?? "—"} {h.original_unit || h.normalized_unit || ""}</td><td>{h.unit_price != null ? euro(Number(h.unit_price)) : "—"}</td><td>{h.normalized_price != null ? `${euro(Number(h.normalized_price))} / ${h.normalized_unit || h.original_unit || "unità"}` : "—"}</td><td>{h.line_total != null ? euro(Number(h.line_total)) : "—"}</td><td>{h.supplier_code || "—"}</td>{showIdentity && <td>{isIdentityVisible(rowIdentity) ? `${identityStateLabelFor(rowIdentity)}${identityReliabilityLabel(rowIdentity) ? ` · ${identityReliabilityLabel(rowIdentity)}` : ""}` : "—"}</td>}<td><OpenInvoiceButton id={h.source_hash} highlight={detail.product?.canonical_name} onOpen={setInvoiceRef} /></td></tr>; })}</tbody></table></div>; })() : <p>Nessun acquisto collegato.</p>}
+            {(detail.historyGroups?.length || 0) <= 1 ? <p><b>Acquisti:</b> {detail.product?.purchases ?? detail.history?.length ?? 0} · <b>Prezzo medio:</b> {detail.product?.avg_price != null ? euro(Number(detail.product.avg_price)) : "—"}{detail.selectedUnit ? ` / ${detail.selectedUnit}` : ""}</p> : <p role="status"><small>Storico con più unità: acquisti e prezzi sono mostrati separati per unità, senza somme o medie fuse.</small></p>}
+            {detail.excludedHistoryRows ? <p role="status"><small>{detail.excludedHistoryRows} righe con unità diversa o non dichiarata escluse da questo dettaglio {detail.selectedUnit}.</small></p> : null}
+            {detail.historyGroups?.length ? detail.historyGroups.map((group: any) => {
+              const showIdentity = isIdentityVisible(detail.identity) || group.rows.some((h: any) => isIdentityVisible(h.identity));
+              const normalized = group.rows.map((h: any) => Number(h.normalized_price)).filter((value: number) => Number.isFinite(value) && value > 0);
+              const average = normalized.length ? normalized.reduce((sum: number, value: number) => sum + value, 0) / normalized.length : null;
+              return <section key={group.unit} aria-label={`Storico unità ${group.unit}`}>
+                <h3>Unità {group.unit} · {group.rows.length} acquisti{average != null ? ` · media normalizzata ${euro(average)} / ${group.unit}` : ""}</h3>
+                <div className="table-wrap"><table><thead><tr><th scope="col">Data</th><th scope="col">Fattura</th><th scope="col">Fornitore</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale</th><th scope="col">Codice</th>{showIdentity && <th scope="col">Identità</th>}<th scope="col">Fattura</th></tr></thead><tbody>{group.rows.map((h: any, i: number) => { const rowIdentity = h.identity ? { ...h.identity, mode: h.identity.mode || detail.identity?.mode } : null; return <tr key={`${h.source_hash || h.invoice_number || i}-${group.unit}-${i}`}><td>{shortDate(h.invoice_date)}</td><td>{h.invoice_number}</td><td>{h.supplier_name}</td><td>{h.quantity ?? "—"} {h.original_unit || h.normalized_unit || ""}</td><td>{h.unit_price != null ? euro(Number(h.unit_price)) : "—"}</td><td>{h.normalized_price != null ? `${euro(Number(h.normalized_price))} / ${h.normalized_unit || h.original_unit || "unità"}` : "—"}</td><td>{h.line_total != null ? euro(Number(h.line_total)) : "—"}</td><td>{h.supplier_code || "—"}</td>{showIdentity && <td>{isIdentityVisible(rowIdentity) ? `${identityStateLabelFor(rowIdentity)}${identityReliabilityLabel(rowIdentity) ? ` · ${identityReliabilityLabel(rowIdentity)}` : ""}` : "—"}</td>}<td><OpenInvoiceButton id={h.source_hash} highlight={detail.product?.canonical_name} onOpen={setInvoiceRef} /></td></tr>; })}</tbody></table></div>
+              </section>;
+            }) : <p>Nessun acquisto collegato{detail.selectedUnit ? ` per l’unità ${detail.selectedUnit}` : ""}.</p>}
           </>}
         </article>
       )}

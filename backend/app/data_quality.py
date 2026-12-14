@@ -969,12 +969,18 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             add("product_identity_coverage", "excluded_rows", item.get("reason"), item.get("rows"))
             add("product_identity_coverage", "excluded_absolute_spend", item.get("reason"), item.get("absolute_spend_eur"), "EUR")
         aliases_identity = coverage_identity.get("aliases", {})
-        for metric in ("total", "with_supplier_code", "conflicts", "supplier_code_conflicts"):
+        for metric in (
+            "total", "with_supplier_code", "conflicts", "supplier_code_conflicts",
+            "valid", "valid_confirmed", "valid_suggested", "invalid",
+            "invalid_status", "expired", "future", "future_and_expired",
+        ):
             add("product_identity_coverage", f"aliases_{metric}", "", aliases_identity.get(metric))
         for dimension, value in aliases_identity.get("by_status", {}).items():
             add("product_identity_coverage", "aliases_by_status", dimension, value)
         for dimension, value in aliases_identity.get("by_scope", {}).items():
             add("product_identity_coverage", "aliases_by_scope", dimension, value)
+        for dimension, value in aliases_identity.get("by_validity_state", {}).items():
+            add("product_identity_coverage", "aliases_by_validity_state", dimension, value)
         for dimension, value in coverage_identity.get("products", {}).get("by_status", {}).items():
             add("product_identity_coverage", "products_by_status", dimension, value)
         for dimension, value in coverage_identity.get("products", {}).get("by_identity_state", {}).items():

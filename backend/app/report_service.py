@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
+from types import SimpleNamespace
 from decimal import Decimal
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
@@ -11,6 +12,8 @@ from .models import AppSetting, Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRow
 from .normalization import normalize_row_price, normalize_text
 from .product_identity import get_product_identity_mode, resolve_active_product
 from .product_identity_integration import (
+    EXCLUDED_POINTS_LIMIT,
+    cap_excluded_points,
     config_for_product_or_row,
     identity_mode_semantics,
     is_reliable_match,
@@ -20,6 +23,7 @@ from .product_identity_integration import (
     resolve_identity_products_for_query,
     resolve_product_reference,
     row_identity_payload,
+    selector_totals,
     stable_product_configs,
     validate_central_identity_contract,
 )
@@ -28,6 +32,9 @@ from .product_taxonomy import extract_product_query, is_product_search_match, pr
 
 
 log = logging.getLogger(__name__)
+
+REPORT_RECORD_LIMIT = 25000
+REPORT_CACHE_LIMIT = 5000
 
 
 def _money(value) -> float:
@@ -51,21 +58,10 @@ def _point_order(point: dict) -> tuple:
 
 
 def _config_for_row(configs: dict, row: InvoiceRow, product: Product | None, db: Session | None = None, *, allow_stable: bool = True) -> dict | None:
-    if db is not None:
-        return config_for_product_or_row(
-            db, configs, product=product, description=row.descrizione_originale,
-            allow_stable=allow_stable,
-        )
-    if product and product.nome_canonico and isinstance(configs.get(product.nome_canonico), dict):
-        return configs[product.nome_canonico]
-    description = normalize_text(row.descrizione_originale or row.descrizione_normalizzata or "")
-    for source_name, config in configs.items():
-        if str(source_name).startswith("product:"):
-            continue
-        if isinstance(config, dict) and normalize_text(str(source_name)) == description:
-            return config
-    return None
-
+    return config_for_product_or_row(
+        db, configs, product=product, description=row.descrizione_originale,
+        allow_stable=allow_stable,
+    )
 
 def _row_matches_search(row: InvoiceRow, product: Product | None, product_query: str) -> bool:
     """La riga è il prodotto cercato se lo dice la descrizione in fattura oppure il prodotto collegato.
@@ -92,19 +88,25 @@ def _cache_complete(db: Session) -> bool | None:
     return True if value == "yes" else False if value == "no" else None
 
 
-def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], str | None]:
-    """Righe prodotto della cache PC (fatture centrali scaricate) per lo storico, senza tetto.
+def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], str | None, dict]:
+    """Righe prodotto della cache PC per lo storico, con tetto dichiarato.
 
-    Restituisce anche l'eventuale errore: la cache non deve rompere il report, ma l'utente deve
-    sapere che i fornitori dalla cache mancano per un guasto e non perché non esistono.
+    Restituisce anche errore e metadati di troncamento: la cache non deve
+    rompere il report, ma un cap non deve sembrare completezza.
     """
+    meta = {"cache_limit": REPORT_CACHE_LIMIT, "cache_total": None, "cache_truncated": False}
     try:
         from .central_cache import cached_row_search
 
-        items = cached_row_search(db, product_query, limit=None).get("items", [])
+        page = cached_row_search(db, product_query, limit=REPORT_CACHE_LIMIT)
+        items = page.get("items", [])
+        meta["cache_total"] = page.get("total")
+        meta["cache_truncated"] = bool(
+            isinstance(page.get("total"), int) and page["total"] > len(items)
+        )
     except Exception as exc:  # noqa: BLE001
         log.warning("Cache fatture non leggibile per «%s»: il report usa solo le righe locali", product_query, exc_info=True)
-        return [], f"{type(exc).__name__}: {exc}"
+        return [], f"{type(exc).__name__}: {exc}", meta
     out: list[dict] = []
     for item in items:
         if item.get("analysis_status") not in (None, "product"):
@@ -134,7 +136,7 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
             "supplier_code": item.get("supplier_code") or item.get("codice_articolo_fornitore"),
             "central_identity": item.get("product_identity") if isinstance(item.get("product_identity"), dict) else None,
         })
-    return out, None
+    return out, None, meta
 
 
 def _identity_candidate_matches(db: Session, candidates: list[dict], mode: str) -> list[dict]:
@@ -152,6 +154,9 @@ def _identity_candidate_matches(db: Session, candidates: list[dict], mode: str) 
             "content_label": f"{product.contenuto_quantita} {product.contenuto_unita}" if product.contenuto_quantita is not None and product.contenuto_unita else None,
             "content_value": float(product.contenuto_quantita) if product.contenuto_quantita is not None else None,
             "purchases": reliability.get("included_rows", 0),
+            "observations": reliability.get("included_rows", 0),
+            "total_spend_eur": reliability.get("included_absolute_spend_eur", 0.0),
+            "absolute_spend_eur": reliability.get("included_absolute_spend_eur", 0.0),
             "avg_price": None,
             "product_id": product.id,
             "product_uuid": product.uuid,
@@ -222,6 +227,7 @@ def historical_product_report(
                 "identity": {**identity_mode_semantics(mode), "source": "explicit_product_not_found"},
                 "identity_matches": [],
                 "excluded_identity_points": [],
+                **cap_excluded_points([])[1],
             }
     candidate_product_ids = {candidate["product_id"] for candidate in identity_candidates}
     selected_product = identity_candidates[0]["product"] if mode == "on" and len(identity_candidates) == 1 else None
@@ -247,8 +253,26 @@ def historical_product_report(
                     ))
                 elif alias.scope == "global":
                     identity_clauses.append(InvoiceRow.descrizione_normalizzata == alias.normalized)
+    # Colonne leggere: su token comuni (20k righe) niente ORM completi.
     stmt = (
-        select(InvoiceRow, Invoice, Supplier, Product, InvoiceRowPolicy, InvoiceRowMatch)
+        select(
+            InvoiceRow.id, InvoiceRow.invoice_id, InvoiceRow.product_id,
+            InvoiceRow.descrizione_originale, InvoiceRow.descrizione_normalizzata,
+            InvoiceRow.codice_articolo_fornitore, InvoiceRow.codice_articolo_normalizzato,
+            InvoiceRow.quantita, InvoiceRow.unita_originale, InvoiceRow.unita_normalizzata,
+            InvoiceRow.prezzo_unitario, InvoiceRow.prezzo_normalizzato, InvoiceRow.totale_riga,
+            Invoice.id, Invoice.supplier_id, Invoice.numero, Invoice.data, Invoice.hash_file,
+            Supplier.id, Supplier.ragione_sociale,
+            Product.id, Product.uuid, Product.nome_canonico, Product.nome_normalizzato,
+            Product.marca, Product.gusto, Product.contenuto_quantita, Product.contenuto_unita,
+            Product.pezzi_confezione, Product.unita_vendita, Product.unita_base,
+            Product.status, Product.identity_state, Product.source, Product.merged_into_id,
+            InvoiceRowPolicy.analysis_status,
+            InvoiceRowMatch.invoice_row_id, InvoiceRowMatch.product_id,
+            InvoiceRowMatch.status, InvoiceRowMatch.method, InvoiceRowMatch.score,
+            InvoiceRowMatch.evidence_json,
+        )
+        .select_from(InvoiceRow)
         .join(Invoice, Invoice.id == InvoiceRow.invoice_id)
         .join(Supplier, Supplier.id == Invoice.supplier_id)
         .outerjoin(Product, Product.id == InvoiceRow.product_id)
@@ -256,18 +280,91 @@ def historical_product_report(
         .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
         .where(or_(*semantic_clauses, *identity_clauses))
         .where(or_(InvoiceRowPolicy.analysis_status.is_(None), InvoiceRowPolicy.analysis_status == "product"))
-        .order_by(Invoice.data.asc(), InvoiceRow.id.asc())
     )
-    # Nessun tetto: storico su tutte le osservazioni dell'archivio.
+    # Tetto di materializzazione dichiarato: oltre il cap si tengono le
+    # osservazioni più recenti e ``sources.local_truncated`` lo dichiara.
+    local_truncated = False
     if limit is not None and limit > 0:
-        stmt = stmt.limit(limit)
-    records = db.execute(stmt).all()
+        stmt = stmt.order_by(Invoice.data.asc(), InvoiceRow.id.asc()).limit(limit)
+        records = db.execute(stmt).all()
+    else:
+        stmt = stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc()).limit(REPORT_RECORD_LIMIT + 1)
+        records = db.execute(stmt).all()
+        local_truncated = len(records) > REPORT_RECORD_LIMIT
+        records = list(reversed(records[:REPORT_RECORD_LIMIT]))
+
+    def _record_tuple(values):
+        (
+            row_id, invoice_id, row_product_id, description, normalized_description,
+            supplier_code, supplier_code_normalized, quantity, original_unit,
+            normalized_unit, unit_price, normalized_price, row_total,
+            inv_id, inv_supplier_id, invoice_number, invoice_date, hash_file,
+            supplier_id, supplier_name,
+            product_id, product_uuid, canonical_name, product_normalized,
+            brand, flavor, content_quantity, content_unit, pack_count,
+            sale_unit, base_unit, product_status, identity_state, product_source,
+            merged_into_id, analysis_status,
+            match_row_id, match_product_id, match_status, match_method,
+            match_score, evidence_json,
+        ) = values
+        row = SimpleNamespace(
+            id=row_id, invoice_id=invoice_id, product_id=row_product_id,
+            descrizione_originale=description, descrizione_normalizzata=normalized_description,
+            codice_articolo_fornitore=supplier_code,
+            codice_articolo_normalizzato=supplier_code_normalized,
+            quantita=quantity, unita_originale=original_unit,
+            unita_normalizzata=normalized_unit, prezzo_unitario=unit_price,
+            prezzo_normalizzato=normalized_price, totale_riga=row_total,
+        )
+        invoice = SimpleNamespace(
+            id=inv_id, supplier_id=inv_supplier_id, numero=invoice_number,
+            data=invoice_date, hash_file=hash_file,
+        )
+        supplier = SimpleNamespace(id=supplier_id, ragione_sociale=supplier_name)
+        product = SimpleNamespace(
+            id=product_id, uuid=product_uuid, nome_canonico=canonical_name,
+            nome_normalizzato=product_normalized, marca=brand, gusto=flavor,
+            contenuto_quantita=content_quantity, contenuto_unita=content_unit,
+            pezzi_confezione=pack_count, unita_vendita=sale_unit,
+            unita_base=base_unit, status=product_status,
+            identity_state=identity_state, source=product_source,
+            merged_into_id=merged_into_id,
+        ) if product_id is not None else None
+        policy = SimpleNamespace(analysis_status=analysis_status) if analysis_status is not None else None
+        match = SimpleNamespace(
+            invoice_row_id=match_row_id, product_id=match_product_id,
+            status=match_status, method=match_method, score=match_score,
+            evidence_json=evidence_json,
+        ) if match_row_id is not None else None
+        return row, invoice, supplier, product, policy, match
+
+    records = [_record_tuple(values) for values in records]
 
     product_configs = stable_product_configs(db, include_stable=(mode == "on"))
 
     row_identities = load_row_identities(db, [row.id for row, *_rest in records]) if mode != "off" else {}
     identity_entries: list[dict] = []
     excluded_identity_points: list[dict] = []
+    excluded_point_ids: set[Any] = set()
+    excluded_points_total = 0
+
+    def add_excluded_point(point: dict) -> None:
+        nonlocal excluded_points_total
+        key = (point.get("source") or "local", point.get("row_id"))
+        if key in excluded_point_ids:
+            return
+        excluded_point_ids.add(key)
+        excluded_points_total += 1
+        if len(excluded_identity_points) < EXCLUDED_POINTS_LIMIT:
+            excluded_identity_points.append(point)
+
+    def excluded_meta() -> dict:
+        return {
+            "excluded_points_total": excluded_points_total,
+            "excluded_points_returned": len(excluded_identity_points),
+            "excluded_points_truncated": excluded_points_total > len(excluded_identity_points),
+            "excluded_points_limit": EXCLUDED_POINTS_LIMIT,
+        }
     grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     supplier_names: dict[str, str] = {}
     supplier_ids: dict[str, object] = {}
@@ -277,7 +374,12 @@ def historical_product_report(
     local_invoice_keys: set[tuple[str, str, str]] = set()
     local_points = 0
     reliable_products: dict[str, Product] = {}
-    point_candidates: dict[Any, dict] = {}
+    search_match_cache: dict[tuple, bool] = {}
+    identity_cache: dict[tuple, dict] = {}
+    config_cache: dict[tuple, dict | None] = {}
+    quantity_cache: dict[tuple, float] = {}
+    supplier_key_cache: dict[int, str] = {}
+    product_names_seen: set[str] = set()
     for row, invoice, supplier, product, _policy, match in records:
         legacy_product = product
         matched_product = row_identities.get(row.id, (match, None))[1] if mode != "off" else None
@@ -285,7 +387,23 @@ def historical_product_report(
         # prodotto identità è solo annotazione. In on decide l'identità.
         effective_product = matched_product if mode == "on" else legacy_product
         identity_product = matched_product
-        identity = row_identity_payload(mode=mode, row=row, match=match, product=identity_product, supplier=supplier) if mode != "off" else None
+        identity = None
+        if mode != "off":
+            identity_key = (
+                match.status if match else None, match.method if match else None,
+                str(match.score) if match else None, match.evidence_json if match else None,
+                match.product_id if match else None,
+                identity_product.id if identity_product else None,
+                supplier.id, row.codice_articolo_fornitore,
+                row.codice_articolo_normalizzato, row.product_id,
+            )
+            template = identity_cache.get(identity_key)
+            if template is None:
+                template = row_identity_payload(
+                    mode=mode, row=row, match=match, product=identity_product, supplier=supplier
+                )
+                identity_cache[identity_key] = template
+            identity = dict(template)
         target_product = selected_product or preview_product
         identity_relevant = bool(
             target_product is not None
@@ -295,26 +413,39 @@ def historical_product_report(
             )
         )
         search_product = effective_product if mode == "on" else legacy_product
-        if not _row_matches_search(row, search_product, product_query) and not (mode == "on" and identity_relevant):
+        search_key = (
+            row.descrizione_originale, row.descrizione_normalizzata,
+            search_product.id if search_product else None,
+            search_product.nome_canonico if search_product else None,
+            search_product.marca if search_product else None,
+        )
+        matches_search = search_match_cache.get(search_key)
+        if matches_search is None:
+            matches_search = _row_matches_search(row, search_product, product_query)
+            search_match_cache[search_key] = matches_search
+        if not matches_search and not (mode == "on" and identity_relevant):
             continue
         if mode != "off":
             entry_identity = dict(identity or {})
             if target_product is not None and identity_product is not None and identity_product.id != target_product.id:
                 entry_identity["would_include_in_on"] = False
-                entry_identity["would_be_reliable"] = False
                 entry_identity["exclusion_reason"] = "identity_other_product"
             elif mode == "shadow" and len(identity_candidates) > 1:
                 entry_identity["would_include_in_on"] = False
                 entry_identity["exclusion_reason"] = "identity_multiple_candidates"
-            identity_entries.append({"spend_eur": row.totale_riga, "identity": entry_identity, "row_id": row.id})
-            point_candidates[row.id] = {
+            entry = {"spend_eur": row.totale_riga, "identity": entry_identity, "row_id": row.id}
+            identity_entries.append(entry)
+            candidate = {
                 "row_id": row.id, "invoice_id": invoice.id, "invoice": invoice.numero,
                 "date": invoice.data.isoformat(), "supplier": supplier.ragione_sociale,
-                "description": row.descrizione_originale,
+                "description": row.descrizione_originale, "source": "local",
                 "spend_eur": float(row.totale_riga or 0), "identity": entry_identity,
             }
+            entry["candidate"] = candidate if len(excluded_identity_points) < EXCLUDED_POINTS_LIMIT else {
+                "row_id": row.id, "source": "local", "identity": entry_identity,
+            }
             if mode == "shadow" and not entry_identity.get("would_include_in_on"):
-                excluded_identity_points.append(point_candidates[row.id])
+                add_excluded_point(candidate)
             if mode == "on" and not (
                 is_reliable_match(match)
                 and identity_product is not None
@@ -322,7 +453,7 @@ def historical_product_report(
                 and bool(identity_product.uuid)
                 and (selected_product is None or identity_relevant)
             ):
-                excluded_identity_points.append(point_candidates[row.id])
+                add_excluded_point(candidate)
                 continue
             if mode == "on" and identity_product is not None and identity_product.uuid:
                 reliable_products[identity_product.uuid] = identity_product
@@ -330,19 +461,36 @@ def historical_product_report(
         unit = (row.unita_normalizzata or row.unita_originale or (product.unita_base if product else None) or "pz").lower()
         raw_price = row.prezzo_normalizzato if row.prezzo_normalizzato not in (None, Decimal("0")) else row.prezzo_unitario
         price = _money(raw_price)
-        product_config = _config_for_row(product_configs, row, product, db, allow_stable=(mode == "on"))
+        config_key = (product.id if product else None, row.descrizione_originale, mode == "on")
+        if config_key in config_cache:
+            product_config = config_cache[config_key]
+        else:
+            product_config = _config_for_row(product_configs, row, product, db, allow_stable=(mode == "on"))
+            config_cache[config_key] = product_config
         pieces = float(product_config.get("pieces_per_pack") or 0) if isinstance(product_config, dict) else 0
         if pieces > 0 and row.prezzo_unitario:
             price = _money(Decimal(str(row.prezzo_unitario)) / Decimal(str(pieces)))
             unit = str(product_config.get("normalization_unit") or "pz")
         if price <= 0:
+            if mode != "off":
+                entry = identity_entries[-1] if identity_entries and identity_entries[-1].get("row_id") == row.id else None
+                if entry is not None and entry["identity"].get("would_include_in_on"):
+                    # Solo una riga altrimenti inclusa diventa invalid_price:
+                    # suggested/conflict/unknown conservano la loro ragione.
+                    entry["identity"]["would_include_in_on"] = False
+                    entry["identity"]["exclusion_reason"] = "invalid_price"
+                    add_excluded_point(entry["candidate"])
             continue
         manufacturer = (product.marca if product and product.marca else "").strip()
         if manufacturer:
             manufacturers.add(manufacturer)
-        if product and product.nome_canonico:
+        if product and product.nome_canonico and product.nome_canonico not in product_names_seen:
+            product_names_seen.add(product.nome_canonico)
             product_names.append(product.nome_canonico)
-        skey = normalize_text(supplier.ragione_sociale)
+        skey = supplier_key_cache.get(supplier.id)
+        if skey is None:
+            skey = normalize_text(supplier.ragione_sociale)
+            supplier_key_cache[supplier.id] = skey
         supplier_names.setdefault(skey, supplier.ragione_sociale)
         supplier_ids.setdefault(skey, supplier.id)
         if invoice.hash_file:
@@ -355,20 +503,23 @@ def historical_product_report(
             "invoice": invoice.numero,
             "date": invoice.data.isoformat(),
             "price": price,
-            "quantity": _comparable_quantity(row, unit),
+            "quantity": quantity_cache.setdefault(
+                (str(row.quantita), str(row.prezzo_unitario), row.unita_originale, row.descrizione_originale, unit),
+                _comparable_quantity(row, unit),
+            ),
             "unit": unit,
             "description": row.descrizione_originale,
             "manufacturer": manufacturer or None,
             "source": "local",
             "supplier_code": row.codice_articolo_fornitore,
             "spend_eur": float(row.totale_riga or 0),
-            "identity": identity,
+            "identity": entry_identity if mode != "off" else identity,
         })
 
     # Fatture scaricate nella cache del PC (archivio centrale): senza questo il report
     # vedeva solo le fatture importate in locale e mostrava un solo fornitore.
     cache_points = 0
-    cache_rows, cache_error = _cache_observations(db, product_query)
+    cache_rows, cache_error, cache_meta = _cache_observations(db, product_query)
     for item in cache_rows:
         skey = normalize_text(item["supplier"])
         if item["hash"] in local_hashes or (skey, normalize_text(item["invoice"]), item["date"]) in local_invoice_keys:
@@ -385,7 +536,8 @@ def historical_product_report(
                 **identity_mode_semantics(mode),
                 **validated,
                 "reliable": verified if mode == "on" else False,
-                "would_be_reliable": verified,
+                # Preview shadow: would_be conservato, reliable economico False.
+                "would_be_reliable": bool(verified or validated.get("would_be_reliable")),
                 "would_include_in_on": verified,
                 "exclusion_reason": None if verified else "central_identity_unverified",
                 "source": "cache",
@@ -393,17 +545,20 @@ def historical_product_report(
             if mode == "shadow" and len(identity_candidates) > 1:
                 cache_identity["would_include_in_on"] = False
                 cache_identity["exclusion_reason"] = "identity_multiple_candidates"
-            identity_entries.append({"spend_eur": item.get("spend_eur") or 0, "identity": cache_identity, "row_id": item.get("row_id")})
+            entry = {"spend_eur": item.get("spend_eur") or 0, "identity": cache_identity, "row_id": item.get("row_id")}
+            identity_entries.append(entry)
             cache_candidate = {
                 "row_id": item.get("row_id"), "invoice_id": item["hash"], "invoice": item["invoice"],
                 "date": item["date"], "supplier": item["supplier"], "description": item["description"],
                 "spend_eur": float(item.get("spend_eur") or 0), "identity": cache_identity, "source": "cache",
             }
-            point_candidates[item.get("row_id")] = cache_candidate
+            entry["candidate"] = cache_candidate if len(excluded_identity_points) < EXCLUDED_POINTS_LIMIT else {
+                "row_id": item.get("row_id"), "source": "cache", "identity": cache_identity,
+            }
             if mode == "shadow" and not cache_identity.get("would_include_in_on"):
-                excluded_identity_points.append(cache_candidate)
+                add_excluded_point(cache_candidate)
             if mode == "on" and not verified:
-                excluded_identity_points.append(cache_candidate)
+                add_excluded_point(cache_candidate)
                 continue
             if mode == "on" and verified and cache_identity.get("product_uuid"):
                 reliable_products.setdefault(cache_identity["product_uuid"], selected_product)  # type: ignore[arg-type]
@@ -441,12 +596,13 @@ def historical_product_report(
             if identity.get("would_include_in_on"):
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "identity_multiple_candidates"
-        excluded_ids = {point.get("row_id") for point in excluded_identity_points}
-        for points in grouped.values():
-            for point in points:
-                if point.get("row_id") not in excluded_ids and point.get("row_id") in point_candidates:
-                    excluded_identity_points.append(point_candidates[point["row_id"]])
+        for entry in identity_entries:
+            if entry.get("candidate"):
+                add_excluded_point(entry["candidate"])
         matches = _identity_candidate_matches(db, identity_candidates, mode)
+        for match_item in matches:
+            match_item["exclusion_reason"] = "identity_multiple_candidates"
+            match_item["label"] = "identity_multiple_candidates"
         if len(matches) < 2:
             matches = []
             for uuid_value in sorted(reliable_uuids):
@@ -461,11 +617,13 @@ def historical_product_report(
                     "canonical_names": [(product.nome_canonico if product else identity.get("canonical_name")) or query],
                     "brand": product.marca if product else None,
                     "flavor": product.gusto if product else None,
-                    "purchases": len(points),
-                    "avg_price": round(sum(point["price"] for point in points) / len(points), 4) if points else None,
+                    **selector_totals(points),
+                    "units": sorted({point.get("unit") for point in points if point.get("unit")}),
+                    "exclusion_reason": "identity_multiple_candidates",
+                    "label": "identity_multiple_candidates",
                     "product_id": product.id if product else identity.get("product_id"),
                     "product_uuid": uuid_value,
-                    "identity": identity,
+                    "identity": {**identity, "exclusion_reason": "identity_multiple_candidates", "label": "identity_multiple_candidates"},
                     "recognition": None,
                 })
         return {
@@ -473,12 +631,15 @@ def historical_product_report(
             "identity": {
                 **reliability_summary(identity_entries, mode=mode),
                 "source": "identity_selector", "product_uuid": None,
+                "exclusion_reason": "identity_multiple_candidates",
+                "label": "identity_multiple_candidates",
             },
             "identity_matches": matches,
             "matches": matches,
             "excluded_identity_points": excluded_identity_points,
+            **excluded_meta(),
             "comparison_note": "Più prodotti affidabili corrispondono alla ricerca: scegli la variante prima del confronto economico.",
-            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error},
+            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
         }
     if mode == "on" and selected_product is None and len(reliable_uuids) == 1:
         selected_product = reliable_products.get(next(iter(reliable_uuids)))
@@ -511,6 +672,8 @@ def historical_product_report(
             "latest_price": latest["price"],
             "latest_date": latest["date"],
             "observations": len(points),
+            "total_spend_eur": round(sum(float(p.get("spend_eur") or 0) for p in points), 2),
+            "absolute_spend_eur": round(sum(abs(float(p.get("spend_eur") or 0)) for p in points), 2),
             "points": points,
         }
         supplier_blocks.append(block)
@@ -534,7 +697,8 @@ def historical_product_report(
             "identity": identity,
             "identity_matches": _identity_candidate_matches(db, identity_candidates, mode) if mode != "off" else [],
             "excluded_identity_points": excluded_identity_points,
-            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error},
+            **excluded_meta(),
+            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
         }
 
     # Do not compare unlike units. The dominant unit is the one with the most observations.
@@ -548,11 +712,18 @@ def historical_product_report(
     last_point = max(comparable_points, key=_point_order)
     best_point = min(comparable_points, key=lambda p: p["price"])
     best_supplier = min(comparable, key=lambda b: b["average_price"])
-    summary = {
-        "product": selected_product.nome_canonico if selected_product else (
-            next((p["identity"].get("canonical_name") for _b, p in all_points if isinstance(p.get("identity"), dict) and p["identity"].get("canonical_name")), None)
+    if selected_product:
+        summary_product = selected_product.nome_canonico
+    elif mode == "on":
+        summary_product = (
+            next((p["identity"].get("canonical_name") for _b, p in all_points if isinstance(p.get("identity"), dict) and p["identity"].get("reliable") and p["identity"].get("canonical_name")), None)
             or (product_names[0] if product_names else query.strip())
-        ),
+        )
+    else:
+        # Off/shadow: etichetta legacy, mai il canonico identità in preview.
+        summary_product = product_names[0] if product_names else query.strip()
+    summary = {
+        "product": summary_product,
         "manufacturers": sorted(manufacturers),
         "unit": dominant_unit,
         "initial_price": first_point["price"],
@@ -571,22 +742,16 @@ def historical_product_report(
     for block in supplier_blocks:
         block["comparable"] = block["unit"] == dominant_unit
     if mode != "off":
-        comparable_row_ids = {p.get("row_id") for p in comparable_points}
-        point_row_ids = {p.get("row_id") for _block, p in all_points}
-        excluded_ids = {point.get("row_id") for point in excluded_identity_points}
+        comparable_keys = {(p.get("source") or "local", p.get("row_id")) for p in comparable_points}
+        point_keys = {(p.get("source") or "local", p.get("row_id")) for _block, p in all_points}
         for entry in identity_entries:
             identity = entry.get("identity") or {}
-            changed = False
-            if identity.get("would_include_in_on") and entry.get("row_id") in point_row_ids and entry.get("row_id") not in comparable_row_ids:
+            candidate = entry.get("candidate") or {}
+            key = (candidate.get("source") or "local", entry.get("row_id"))
+            if identity.get("would_include_in_on") and key in point_keys and key not in comparable_keys:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "unit_incompatible"
-                changed = True
-            elif identity.get("would_include_in_on") and entry.get("row_id") not in point_row_ids:
-                identity["would_include_in_on"] = False
-                identity["exclusion_reason"] = "invalid_price"
-                changed = True
-            if changed and entry.get("row_id") not in excluded_ids and entry.get("row_id") in point_candidates:
-                excluded_identity_points.append(point_candidates[entry["row_id"]])
+                add_excluded_point(candidate)
         selected_payload = product_identity_payloads(db, [selected_product.id], mode=mode, include_aliases=True).get(selected_product.id) if selected_product else {}
         identity = {
             **reliability_summary(identity_entries, mode=mode),
@@ -611,6 +776,7 @@ def historical_product_report(
         "identity": identity,
         "identity_matches": _identity_candidate_matches(db, identity_candidates, mode) if mode != "off" else [],
         "excluded_identity_points": excluded_identity_points,
+        **excluded_meta(),
         "comparison_note": (
             "Modalità identità attiva: confronto solo su abbinamenti confermati/automatici affidabili e stessa unità; suggeriti, ignoti e unità incompatibili sono esclusi e dichiarati."
             if mode == "on" else
@@ -618,7 +784,7 @@ def historical_product_report(
             if mode == "shadow" else
             "I confronti tra fornitori usano solo prezzi con la stessa unità normalizzata."
         ),
-        "sources": {"local": local_points, "cache": cache_points, "suppliers": len(supplier_blocks), "cache_complete": _cache_complete(db), "cache_error": cache_error},
+        "sources": {"local": local_points, "cache": cache_points, "suppliers": len(supplier_blocks), "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
     }
 
 
@@ -652,8 +818,7 @@ def local_variant_matches(report: dict) -> list[dict]:
             "canonical_name": identity.get("canonical_name") or ordered[0],
             "canonical_names": ordered,
             "brand": None,
-            "purchases": len(points),
-            "avg_price": round(sum(p["price"] for p in points) / len(points), 4),
+            **selector_totals(points),
             "recognition": None,
             "product_id": identity.get("product_id"),
             "product_uuid": identity.get("product_uuid"),
@@ -669,6 +834,7 @@ def _point(entry: dict, previous: float | None) -> dict:
     price = float(entry["price"])
     delta = None if previous is None else round(price - previous, 4)
     return {
+        "row_id": entry.get("row_id"),
         "date": str(entry.get("date") or "")[:10],
         "price": round(price, 4),
         "quantity": entry.get("quantity"),
@@ -692,7 +858,13 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
     È l'unico punto che costruisce punti, blocchi fornitore e riepilogo per i percorsi che partono
     dall'archivio centrale (famiglie A4/acqua, righe fattura, dettaglio prodotto). Restituisce None se non ci sono righe valide.
     """
-    ordered = sorted((e for e in entries if e.get("price") is not None and float(e["price"]) > 0), key=lambda e: (str(e.get("date") or ""), str(e.get("supplier") or "")))
+    def valid_price(entry: dict) -> bool:
+        try:
+            return entry.get("price") is not None and float(entry["price"]) > 0
+        except (TypeError, ValueError):
+            return False
+
+    ordered = sorted((e for e in entries if valid_price(e)), key=lambda e: (str(e.get("date") or ""), str(e.get("supplier") or "")))
     grouped: dict[tuple[str, str], list[dict]] = {}
     for entry in ordered:
         points = grouped.setdefault((str(entry.get("supplier") or "Fornitore"), entry["unit"]), [])
@@ -709,7 +881,10 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
             "average_price": round(sum(prices) / len(prices), 4),
             "best_price": best["price"], "best_date": best["date"],
             "latest_price": prices[-1], "latest_date": points[-1]["date"],
-            "observations": len(points), "points": points,
+            "observations": len(points),
+            "total_spend_eur": round(sum(float(p.get("spend_eur") or 0) for p in points), 2),
+            "absolute_spend_eur": round(sum(abs(float(p.get("spend_eur") or 0)) for p in points), 2),
+            "points": points,
         })
     unit_counts: dict[str, int] = defaultdict(int)
     for block in blocks:

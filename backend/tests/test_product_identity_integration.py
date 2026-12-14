@@ -260,8 +260,8 @@ def test_orders_keys_shadow_on_and_supplier_code_scope(db):
     ]
     built = build_supplier_orders(invoices, identity_mode="on")
     assert {item["key"] for item in built["summary"]} == {
-        "supplier-code:uno:X1:suggested:articolo uno",
-        "supplier-code:due:X1:suggested:articolo due",
+        "supplier-code:id:1:X1:suggested:articolo uno",
+        "supplier-code:id:2:X1:suggested:articolo due",
     }
 
 

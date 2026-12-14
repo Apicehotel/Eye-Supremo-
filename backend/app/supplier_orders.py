@@ -20,9 +20,10 @@ from sqlalchemy.orm import Session, selectinload
 from datetime import datetime
 
 from .db_migrations import normalize_supplier_code
-from .models import CentralInvoiceCache, Invoice, Product, ProductAlias, Supplier, SupplierOrderSheet
-from .normalization import fill_normalized_price, normalize_text
-from .product_identity import get_product_identity_mode, resolve_active_product
+from .models import CentralInvoiceCache, Invoice, InvoiceRow, Product, ProductAlias, Supplier, SupplierOrderSheet
+from .normalization import fill_normalized_price, normalize_text, normalize_unit
+from .product_identity import get_product_identity_mode
+from .supplier_order_sheet import sheet_identity_key, sheet_internal_key, sheet_key_type, sheet_original_key
 from .product_identity_integration import (
     identity_mode_semantics,
     load_row_identities,
@@ -94,7 +95,7 @@ def load_local_invoices(db: Session, supplier_name: str) -> list[dict]:
     ids = [sid for sid, name in db.execute(select(Supplier.id, Supplier.ragione_sociale)).all() if supplier_match_key(name or "") == wanted]
     if not ids:
         return out
-    query = select(Invoice).options(selectinload(Invoice.supplier), selectinload(Invoice.rows)).where(Invoice.supplier_id.in_(ids)).order_by(Invoice.data)
+    query = select(Invoice).options(selectinload(Invoice.supplier), selectinload(Invoice.rows).selectinload(InvoiceRow.policy)).where(Invoice.supplier_id.in_(ids)).order_by(Invoice.data)
     invoices = db.scalars(query).all()
     mode = get_product_identity_mode(db)
     identities = load_row_identities(db, [r.id for inv in invoices for r in inv.rows]) if mode != "off" else {}
@@ -202,9 +203,14 @@ def _order_identity(row: dict, invoice: dict, mode: str) -> dict | None:
     identity = row.get("identity") if isinstance(row.get("identity"), dict) else None
     contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else {}
     code = row.get("supplier_code") or row.get("codice_articolo_fornitore") or contract.get("supplier_code")
-    supplier_id = (
-        invoice.get("supplier_id") or row.get("supplier_id")
-        or (identity or {}).get("supplier_id") or contract.get("supplier_id_local")
+    # Chiave fornitore stabile: l'id locale (locale o supplier_id_local del
+    # contratto cache) vince sul nome, che può cambiare forma/denominazione.
+    local_supplier_id = invoice.get("supplier_id") or row.get("supplier_id")
+    identity_supplier_id = (identity or {}).get("supplier_id") or contract.get("supplier_id_local")
+    supplier_id = local_supplier_id if local_supplier_id is not None else identity_supplier_id
+    supplier_id_conflict = bool(
+        local_supplier_id is not None and identity_supplier_id is not None
+        and str(local_supplier_id) != str(identity_supplier_id)
     )
     if identity and identity.get("mode") in {"shadow", "on"}:
         # Identità locale già calcolata: in shadow reliable resta falso e
@@ -215,55 +221,109 @@ def _order_identity(row: dict, invoice: dict, mode: str) -> dict | None:
             and identity.get("product_status", "active") == "active"
             and identity.get("product_uuid")
         )
-        return {
+        result = {
             **identity,
             "reliable": reliable,
             "would_be_reliable": bool(identity.get("would_be_reliable") or reliable),
             "would_include_in_on": bool(identity.get("would_include_in_on") and (reliable or mode == "shadow")),
             "supplier_id": supplier_id,
+            "supplier_name": invoice.get("supplier_name") or identity.get("supplier_name"),
             "supplier_code": identity.get("supplier_code") or code,
             "supplier_code_normalized": identity.get("supplier_code_normalized") or row.get("supplier_code_normalized") or normalize_supplier_code(code),
         }
-    validated = validate_central_identity_contract(contract)
-    return {
-        **identity_mode_semantics(mode),
-        **validated,
-        "reliable": validated["reliable"] if mode == "on" else False,
-        "would_be_reliable": validated["reliable"],
-        "would_include_in_on": validated["reliable"],
-        "product_id": row.get("product_id") if validated["reliable"] else None,
-        "supplier_id": supplier_id,
-        "supplier_code": code,
-        "supplier_code_normalized": row.get("supplier_code_normalized") or validated.get("supplier_code_normalized") or normalize_supplier_code(code),
-        "source": invoice.get("source") or "central",
-    }
+    else:
+        validated = validate_central_identity_contract(contract)
+        result = {
+            **identity_mode_semantics(mode),
+            **validated,
+            "reliable": validated["reliable"] if mode == "on" else False,
+            "would_be_reliable": validated["reliable"],
+            "would_include_in_on": validated["reliable"],
+            "product_id": row.get("product_id") if validated["reliable"] else None,
+            "candidate_product_id": contract.get("candidate_product_id"),
+            "supplier_id": supplier_id,
+            "supplier_name": invoice.get("supplier_name"),
+            "supplier_code": code,
+            "supplier_code_normalized": row.get("supplier_code_normalized") or validated.get("supplier_code_normalized") or normalize_supplier_code(code),
+            "source": invoice.get("source") or "central",
+        }
+    if supplier_id_conflict:
+        result["supplier_id_conflict"] = True
+    # Candidato e prodotto affidabile sono campi distinti: un suggerito non
+    # deve esporre product_uuid/product_id come se fosse già applicato.
+    state = str(result.get("state") or "unknown")
+    raw_uuid = result.get("product_uuid")
+    candidate_uuid = result.get("candidate_product_uuid") or (raw_uuid if state == "suggested" else None)
+    would_be = bool(result.get("would_be_reliable"))
+    result["candidate_product_uuid"] = candidate_uuid
+    result["proposed_product_uuid"] = raw_uuid if (result.get("reliable") or would_be) else candidate_uuid
+    if not (result.get("reliable") or would_be):
+        if state == "suggested":
+            result["candidate_product_id"] = result.get("candidate_product_id") or result.get("product_id")
+            result["candidate_canonical_name"] = result.get("candidate_canonical_name") or result.get("canonical_name")
+        result["product_uuid"] = None
+        result["product_id"] = None
+        result["canonical_name"] = None
+    return result
+
+
+def _supplier_key(identity: dict | None, invoice: dict) -> str:
+    supplier_id = (identity or {}).get("supplier_id")
+    if supplier_id is None:
+        supplier_id = invoice.get("supplier_id")
+    if supplier_id is not None and str(supplier_id) != "":
+        return f"id:{supplier_id}"
+    supplier_name = invoice.get("supplier_name") or (identity or {}).get("supplier_name")
+    return supplier_match_key(str(supplier_name)) if supplier_name else "fornitore"
 
 
 def _order_key(description: str, identity: dict | None, invoice: dict, mode: str) -> tuple[str, str]:
     """Chiave articolo ordini e chiave proposta.
 
-    ``on``: prodotto affidabile; codice fornitore solo per ignoti/suggeriti
-    separati per stato/candidato; rifiutati/conflitti/archiviati restano
-    separati per descrizione/stato e non vengono fusi dal codice.
-    ``shadow/off``: chiave legacy descrizione; proposta solo dichiarata.
+    ``on``: solo il prodotto affidabile fonde descrizioni diverse. Un
+    suggerito raggruppa solo a parità di candidato + fornitore/codice;
+    ignoti, legacy_unknown, superseded, rifiutati, conflitti e archiviati
+    non vengono mai fusi dal codice fornitore (restano per descrizione,
+    separati per stato/candidato). ``shadow/off``: chiave legacy
+    descrizione; la proposta è solo dichiarata.
     """
     legacy = _article_key(description)
     proposed = legacy
     if identity:
         state = str(identity.get("state") or "unknown")
-        if identity.get("reliable") and identity.get("product_uuid"):
-            proposed = f"product:{identity['product_uuid']}"
-        elif mode == "shadow" and identity.get("would_be_reliable") and identity.get("product_uuid"):
-            proposed = f"product:{identity['product_uuid']}"
-        elif identity.get("supplier_code_normalized") and state not in {"rejected", "conflict", "archived"}:
-            supplier_name = invoice.get("supplier_name") or identity.get("supplier_name")
-            supplier_key = supplier_match_key(str(supplier_name)) if supplier_name else str(identity.get("supplier_id") or "fornitore")
-            proposed = f"supplier-code:{supplier_key}:{identity['supplier_code_normalized']}"
-            if state == "suggested":
-                candidate = identity.get("product_uuid") or legacy
-                proposed = f"{proposed}:suggested:{candidate}"
-        elif state in {"rejected", "conflict", "archived"}:
-            proposed = f"{legacy}:{state}:{identity.get('product_uuid') or ''}"
+        reliable_uuid = identity.get("product_uuid") if identity.get("reliable") else None
+        proposed_uuid = identity.get("proposed_product_uuid") or identity.get("product_uuid")
+        if reliable_uuid:
+            proposed = f"product:{reliable_uuid}"
+        elif mode == "shadow" and identity.get("would_be_reliable") and proposed_uuid:
+            proposed = f"product:{proposed_uuid}"
+        elif state == "suggested":
+            candidate = identity.get("candidate_product_uuid") or proposed_uuid
+            if candidate and identity.get("supplier_code_normalized"):
+                proposed = (
+                    f"supplier-code:{_supplier_key(identity, invoice)}:"
+                    f"{identity['supplier_code_normalized']}:suggested:{candidate}"
+                )
+            elif candidate:
+                proposed = f"{legacy}:suggested:{candidate}"
+            elif identity.get("supplier_code_normalized"):
+                # Senza candidato il codice non fonde descrizioni diverse:
+                # ambito fornitore/codice + descrizione legacy.
+                proposed = (
+                    f"supplier-code:{_supplier_key(identity, invoice)}:"
+                    f"{identity['supplier_code_normalized']}:suggested:{legacy}"
+                )
+            else:
+                proposed = f"{legacy}:suggested"
+        elif state in {"confirmed", "auto_high"} and mode == "shadow" and proposed_uuid:
+            proposed = f"product:{proposed_uuid}"
+        elif state != "unknown" or identity.get("candidate_product_uuid"):
+            # unknown/legacy_unknown/superseded/rejected/conflict/archived e
+            # confermati non applicabili (archiviato/senza UUID): niente
+            # fusione per codice, separazione per stato/candidato.
+            proposed = f"{legacy}:{state}:{identity.get('candidate_product_uuid') or proposed_uuid or ''}"
+        else:
+            proposed = f"{legacy}:unknown"
     return (proposed if mode == "on" else legacy), proposed
 
 
@@ -275,30 +335,73 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
     uuids = set()
     canonical_names = set()
     product_ids = set()
+    candidate_uuids = set()
+    all_reliable = bool(items)
     for item in items:
         identity = item.get("identity") or {}
         state = identity.get("state") or "unknown"
         states[state] = states.get(state, 0) + 1
-        if identity.get("reliable") and identity.get("product_uuid"):
+        if identity.get("candidate_product_uuid"):
+            candidate_uuids.add(identity["candidate_product_uuid"])
+        if identity.get("reliable") and identity.get("product_uuid") and state in {"confirmed", "auto_high"}:
             uuids.add(identity["product_uuid"])
             if identity.get("canonical_name"):
                 canonical_names.add(identity["canonical_name"])
             if identity.get("product_id"):
                 product_ids.add(identity["product_id"])
-    mixed = len(states) > 1 or len(uuids) > 1
+        else:
+            all_reliable = False
+    # confirmed + auto_high sullo stesso UUID è affidabile coerente, non
+    # "mixed" con UUID azzerato.
+    reliable_coherent = bool(all_reliable and len(uuids) == 1)
+    if reliable_coherent:
+        state = "mixed_reliable" if len(states) > 1 else next(iter(states))
+        mixed = False
+    else:
+        mixed = len(states) > 1 or len(uuids) > 1
+        state = "mixed" if mixed else (next(iter(states), "unknown"))
+    proposed_keys = sorted({str(item.get("proposed_key")) for item in items if item.get("proposed_key")})
     return {
         **reliability_summary(entries, mode=mode),
-        "state": "mixed" if mixed else (next(iter(states), "unknown")),
+        "state": state,
         "states": states,
         "mixed": mixed,
-        "needs_review_rows": sum(count for state, count in states.items() if state not in {"confirmed", "auto_high"}),
-        "product_id": next(iter(product_ids)) if len(product_ids) == 1 and not mixed else None,
-        "product_uuid": next(iter(uuids)) if len(uuids) == 1 and not mixed else None,
-        "canonical_name": next(iter(canonical_names)) if len(canonical_names) == 1 and not mixed else None,
+        "mixed_reliable": bool(reliable_coherent and len(states) > 1),
+        "reliable": reliable_coherent,
+        "needs_review_rows": sum(count for state_name, count in states.items() if state_name not in {"confirmed", "auto_high"}),
+        "product_id": next(iter(product_ids)) if len(product_ids) == 1 and reliable_coherent else None,
+        "product_uuid": next(iter(uuids)) if reliable_coherent else None,
+        "candidate_product_uuid": next(iter(candidate_uuids)) if len(candidate_uuids) == 1 else None,
+        "candidate_product_uuids": sorted(candidate_uuids),
+        "canonical_name": next(iter(canonical_names)) if len(canonical_names) == 1 and reliable_coherent else None,
         "identity_state": None,
         "supplier_codes": sorted({item.get("code") for item in items if item.get("code")}),
         "source_descriptions": sorted({item.get("article") for item in items if item.get("article")}),
+        "proposed_key": proposed_keys[0] if len(proposed_keys) == 1 else None,
+        "proposed_keys": proposed_keys,
+        "proposed_key_mixed": len(proposed_keys) > 1,
     }
+
+
+def _proposed_aggregate(items: list[dict]) -> dict:
+    proposed_keys = sorted({str(item.get("proposed_key")) for item in items if item.get("proposed_key")})
+    return {
+        "proposed_key": proposed_keys[0] if len(proposed_keys) == 1 else None,
+        "proposed_keys": proposed_keys,
+        "proposed_key_mixed": len(proposed_keys) > 1,
+    }
+
+
+def _unit_group_key(movement: dict) -> str:
+    """Unità originale + dimensione normalizzata: CT e PZ non si sommano
+    mai in ``on``; locale/cache con stessa unità originale coincidono anche
+    se una copia non ha ``normalized_unit``."""
+    original = normalize_text(str(movement.get("unit") or "")) or str(movement.get("unit") or "").strip().lower()
+    if original:
+        dimension, _factor = normalize_unit(str(movement.get("unit") or ""))
+        return f"{original}|{dimension or original}"
+    normalized = str(movement.get("normalized_unit") or "").strip().lower()
+    return f"|{normalized}"
 
 
 def build_supplier_orders(invoices: list[dict], year: int | None = None, identity_mode: str | None = None) -> dict:
@@ -321,7 +424,9 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
         product_rows = 0
         rows_amount = 0.0
         for row in rows:
-            if mode == "on" and (row.get("analysis_status") or "product") != "product":
+            # analysis_status è una policy di analisi, non identità: escluso
+            # sempre, anche off/shadow (comportamento legacy).
+            if (row.get("analysis_status") or "product") != "product":
                 continue
             product_rows += 1
             line_total = _num(row.get("line_total"))
@@ -345,13 +450,14 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
                 "canonical_name": (identity or {}).get("canonical_name"),
                 "code": code,
                 "supplier_code": code,
-                "supplier_id": invoice.get("supplier_id") or row.get("supplier_id"),
+                "supplier_id": (identity or {}).get("supplier_id") if identity else (invoice.get("supplier_id") or row.get("supplier_id")),
                 "key": key,
                 "stable_key": key,
                 "proposed_key": proposed_key,
                 "legacy_key": _article_key(description),
-                "product_id": (identity or {}).get("product_id") or row.get("product_id"),
-                "product_uuid": (identity or {}).get("product_uuid") or row.get("product_uuid"),
+                "product_id": (identity or {}).get("product_id") if mode != "off" else row.get("product_id"),
+                "product_uuid": (identity or {}).get("product_uuid") if mode != "off" else row.get("product_uuid"),
+                "candidate_product_uuid": (identity or {}).get("candidate_product_uuid"),
                 "identity": identity,
                 "quantity": quantity,
                 "unit": row.get("original_unit") or "",
@@ -384,11 +490,15 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
             "source_filename": invoice.get("source_filename"),
         })
 
-    # Riepilogo per articolo.
+    # Riepilogo per articolo. Off/shadow: raggruppamento legacy per sola
+    # descrizione (unità anche diverse sommate come prima, solo annotazioni).
+    # On: chiave identità + unità originale/normalizzata, così CT e PZ (o
+    # kg/g) non sommano quantità e prezzi incompatibili.
     groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for m in movements:
-        unit_key = str(m.get("normalized_unit") or m.get("unit") or "").strip().lower()
+        unit_key = _unit_group_key(m) if mode == "on" else ""
         m["group_unit"] = unit_key
+        m["group_key"] = f"{m['key']}|unit:{unit_key}" if mode == "on" else m["key"]
         groups[(m["key"], unit_key)].append(m)
     group_identities = {group_key: _group_identity(items, mode) for group_key, items in groups.items()}
     summary = []
@@ -396,7 +506,7 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
     for (key, unit_key), items in groups.items():
         dates = sorted(m["date"] for m in items if m["date"])
         credits = sum(-m["quantity"] for m in items if m["quantity"] < 0)
-        units = [unit_key] if unit_key else []
+        units = sorted({m["unit"] for m in items if m["unit"]})
         group_identity = group_identities[(key, unit_key)]
         name = (group_identity or {}).get("canonical_name") if mode == "on" and key.startswith("product:") else items[0]["article"]
         name = name or items[0]["article"]
@@ -408,11 +518,17 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
             "supplier_codes": sorted({m.get("code") for m in items if m.get("code")}),
             "key": key,
             "stable_key": key,
-            "proposed_key": items[0].get("proposed_key"),
+            "group_key": items[0].get("group_key"),
+            **_proposed_aggregate(items),
             "product_id": (group_identity or {}).get("product_id"),
             "product_uuid": (group_identity or {}).get("product_uuid"),
+            "candidate_product_uuid": (group_identity or {}).get("candidate_product_uuid"),
             "identity": group_identity,
             "unit": ", ".join(units),
+            "original_unit": units[0] if len(units) == 1 else None,
+            "original_units": units,
+            "normalized_unit": items[0].get("normalized_unit") if len({m.get("normalized_unit") for m in items}) == 1 else None,
+            "group_unit": unit_key,
             "net_quantity": round(sum(m["quantity"] for m in items), 4),
             "credited_quantity": round(credits, 4),
             "rows": len(items), "first_date": dates[0] if dates else None, "last_date": dates[-1] if dates else None,
@@ -426,18 +542,21 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
                 "canonical_name": (group_identity or {}).get("canonical_name"),
                 "source_descriptions": sorted({m["article"] for m in items}),
                 "code": next((m.get("code") for m in items if m.get("code")), None),
-                "key": key, "stable_key": key, "proposed_key": items[0].get("proposed_key"),
+                "key": key, "stable_key": key, "group_key": items[0].get("group_key"),
+                **_proposed_aggregate(items),
                 "product_id": (group_identity or {}).get("product_id"),
                 "product_uuid": (group_identity or {}).get("product_uuid"),
+                "candidate_product_uuid": (group_identity or {}).get("candidate_product_uuid"),
                 "identity": group_identity,
-                "unit": ", ".join(units), "rows": len(dated),
+                "unit": ", ".join(units), "original_units": units, "group_unit": unit_key,
+                "rows": len(dated),
                 "last_date": last["date"], "last_price": last["unit_price"],
                 "min_price": min(unit_prices), "max_price": max(unit_prices),
                 "last_normalized_price": last["normalized_price"], "normalized_unit": last["normalized_unit"],
                 "history": [{"date": m["date"], "price": m["unit_price"], "invoice_number": m["invoice_number"]} for m in dated],
             })
-    summary.sort(key=lambda r: r["article"].lower())
-    prices.sort(key=lambda r: r["article"].lower())
+    summary.sort(key=lambda r: (r["article"].lower(), r["key"], r.get("group_unit") or ""))
+    prices.sort(key=lambda r: (r["article"].lower(), r["key"], r.get("group_unit") or ""))
 
     # Consegne giornaliere: articolo × giorno, per anno.
     years = sorted({int(m["date"][:4]) for m in movements if m["date"]})
@@ -455,14 +574,17 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
             "canonical_name": (group_identity or {}).get("canonical_name"),
             "source_descriptions": sorted({item["article"] for item in group_items}),
             "code": next((item.get("code") for item in group_items if item.get("code")), None),
-            "key": m["key"], "stable_key": m["key"], "proposed_key": m.get("proposed_key"),
+            "key": m["key"], "stable_key": m["key"], "group_key": m.get("group_key"),
+            **_proposed_aggregate(group_items),
             "product_id": (group_identity or {}).get("product_id"),
             "product_uuid": (group_identity or {}).get("product_uuid"),
+            "candidate_product_uuid": (group_identity or {}).get("candidate_product_uuid"),
             "identity": group_identity,
-            "unit": m["unit"], "days": {},
+            # On: unità originale del gruppo; off/shadow: prima unità legacy.
+            "unit": m["unit"], "group_unit": m.get("group_unit") or "", "days": {},
         })
         entry["days"][m["date"]] = round(entry["days"].get(m["date"], 0) + m["quantity"], 4)
-    delivery_rows = sorted(deliveries.values(), key=lambda r: r["article"].lower())
+    delivery_rows = sorted(deliveries.values(), key=lambda r: (r["article"].lower(), r["key"], r.get("group_unit") or ""))
 
     movements.sort(key=lambda m: (m["date"] or "", m["article"].lower()))
     undated = sum(1 for m in movements if not m["date"])
@@ -500,9 +622,13 @@ async def supplier_orders(db: Session, supplier_name: str, year: int | None = No
 def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str, dict]:
     """Collega codice/descrizione del foglio all'identità locale.
 
-    Alias scaduti/futuri non sono confermati; codice e descrizione confermati
-    verso prodotti diversi sono un conflitto; rifiutati/superseded/archiviati
-    sono distinti. La chiave originale del foglio resta sempre la chiave.
+    Evidenze codice e descrizione devono concordare: prodotti diversi, o
+    evidenze negative/scadute/future/archiviate accanto a una confermata,
+    sono un conflitto dichiarato e mai affidabili in silenzio. Un alias con
+    codice e ``supplier_id`` nullo è trattato come globale e dichiarato;
+    alias di altro fornitore sono esclusi. Le chiavi della mappa sono
+    interne (codice/descrizione + descrizione); la chiave originale resta
+    come alias di compatibilità solo se non ambigua.
     """
     mode = get_product_identity_mode(db)
     if mode == "off":
@@ -512,32 +638,60 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
         sid for sid, name in db.execute(select(Supplier.id, Supplier.ragione_sociale)).all()
         if supplier_match_key(name or "") == wanted
     }
-    movements = data.get("movements") or []
-    prices = data.get("prices") or []
-    items = [*movements, *prices]
-    codes = {normalize_supplier_code(item.get("code")) for item in items}
+    items = [
+        item for item in [*(data.get("movements") or []), *(data.get("prices") or [])]
+        if (item.get("analysis_status") or "product") == "product"
+    ]
+    # Articoli distinti per chiave identità, in ordine deterministico.
+    distinct: dict[str, dict] = {}
+    for item in items:
+        if sheet_original_key(item):
+            distinct.setdefault(sheet_identity_key(item), item)
+    if not distinct:
+        return {}
+    codes = {normalize_supplier_code(item.get("code")) for item in distinct.values()}
     codes.discard(None)
     descriptions = {
         normalize_text(str(item.get("article") or item.get("description") or ""))
-        for item in items
+        for item in distinct.values()
     }
     descriptions.discard("")
-    if not codes and not descriptions:
-        return {}
     aliases = db.scalars(
         select(ProductAlias).where(
             ProductAlias.status.in_(("confirmed", "suggested", "rejected", "superseded")),
             ProductAlias.supplier_code_normalized.in_(codes or {""})
             | ProductAlias.normalized.in_(descriptions or {""}),
-        )
+        ).order_by(ProductAlias.id)
     ).all()
+    # Prodotti + catene merged in batch (niente resolve N+1 per alias).
+    product_ids = {alias.product_id for alias in aliases}
     products = {
         product.id: product
-        for product in db.scalars(
-            select(Product).where(Product.id.in_({alias.product_id for alias in aliases} or {0}))
-        ).all()
+        for product in db.scalars(select(Product).where(Product.id.in_(product_ids or {0}))).all()
     }
-    # Indici per codice/descrizione: niente scan alias × righe foglio.
+    merged_edges = {
+        int(pid): int(target)
+        for pid, target in db.execute(
+            select(Product.id, Product.merged_into_id).where(
+                Product.status == "merged", Product.merged_into_id.is_not(None)
+            )
+        ).all() if target
+    }
+    missing_ids = {target for target in merged_edges.values()} - set(products)
+    if missing_ids:
+        for product in db.scalars(select(Product).where(Product.id.in_(missing_ids))).all():
+            products[product.id] = product
+
+    def resolved_product(product_id: int | None) -> Product | None:
+        seen: set[int] = set()
+        current = products.get(product_id) if product_id else None
+        while current is not None and current.status == "merged" and current.merged_into_id:
+            if current.id in seen:
+                return None
+            seen.add(current.id)
+            current = products.get(current.merged_into_id)
+        return current
+
     by_code: dict[str, list[ProductAlias]] = defaultdict(list)
     by_description: dict[str, list[ProductAlias]] = defaultdict(list)
     for alias in aliases:
@@ -555,104 +709,154 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
             return "future"
         return "valid"
 
-    def active_product(alias: ProductAlias) -> Product | None:
-        product = products.get(alias.product_id)
-        return resolve_active_product(db, product) if product else None
+    def effective_scope(alias: ProductAlias) -> str | None:
+        """Ambito coerente: supplier_id nullo = globale dichiarato; altro
+        fornitore = escluso; fornitore del foglio = supplier."""
+        if alias.supplier_id is None:
+            return "global"
+        if alias.supplier_id in supplier_ids:
+            return "supplier"
+        return None
 
     out: dict[str, dict] = {}
-    for item in items:
-        original_key = str(item.get("code") or item.get("article") or item.get("description") or "")
-        if not original_key or original_key in out:
-            continue
+    legacy_candidates: dict[str, list[str]] = defaultdict(list)
+    for identity_key in sorted(distinct):
+        item = distinct[identity_key]
+        original_key = sheet_original_key(item)
+        internal_key = sheet_internal_key(item)
+        legacy_candidates[original_key].append(identity_key)
         code = normalize_supplier_code(item.get("code"))
         description = normalize_text(str(item.get("article") or item.get("description") or ""))
-        code_aliases = [
-            alias for alias in by_code.get(code or "", [])
-            if alias.supplier_id in supplier_ids
-        ]
-        description_aliases = [
-            alias for alias in by_description.get(description, [])
-            if alias.scope == "global" or alias.supplier_id in supplier_ids
-        ]
-
-        def confirmed_products(alias_list: list[ProductAlias]) -> set[int]:
-            result = set()
+        # Evidenze deduplicate per alias, con lato codice/descrizione.
+        evidence: dict[int, dict] = {}
+        for side, alias_list in (
+            ("code", by_code.get(code or "", []) if code else []),
+            ("description", by_description.get(description, []) if description else []),
+        ):
             for alias in alias_list:
-                if alias.status != "confirmed" or validity(alias) != "valid":
+                scope = effective_scope(alias)
+                if scope is None:
                     continue
-                product = active_product(alias)
-                if product is not None and product.status == "active":
-                    result.add(product.id)
-            return result
+                entry = evidence.setdefault(alias.id, {
+                    "alias": alias, "sides": set(), "scope": scope,
+                    "scope_declared": alias.scope,
+                    "scope_mismatch": bool(alias.scope and alias.scope != scope),
+                    "product": resolved_product(alias.product_id),
+                    "validity": validity(alias),
+                })
+                entry["sides"].add(side)
+        entries = sorted(evidence.values(), key=lambda entry: entry["alias"].id or 0)
 
-        code_confirmed = confirmed_products(code_aliases)
-        description_confirmed = confirmed_products(description_aliases)
-        conflict = bool(
-            len(code_confirmed) > 1
-            or len(description_confirmed) > 1
-            or (code_confirmed and description_confirmed and code_confirmed != description_confirmed)
+        def entry_state(entry: dict) -> str:
+            alias = entry["alias"]
+            product = entry["product"]
+            if product is not None and product.status == "archived":
+                return "archived"
+            if entry["validity"] != "valid":
+                return entry["validity"]
+            if alias.status in {"rejected", "superseded"}:
+                return alias.status
+            if alias.status == "confirmed" and product is not None and product.status == "active":
+                return "confirmed"
+            if alias.status == "suggested" and product is not None and product.status == "active":
+                return "suggested"
+            return "unknown"
+
+        for entry in entries:
+            entry["state"] = entry_state(entry)
+            entry["product_id"] = entry["product"].id if entry["product"] else entry["alias"].product_id
+
+        product_ids_seen = {entry["product_id"] for entry in entries if entry["product_id"]}
+        reliable_entries = [entry for entry in entries if entry["state"] == "confirmed"]
+        negative_entries = [
+            entry for entry in entries
+            if entry["state"] in {"rejected", "superseded", "expired", "future", "archived"}
+        ]
+        conflict_reasons: list[str] = []
+        if len(product_ids_seen) > 1:
+            conflict_reasons.append("code_description_product_mismatch")
+        if reliable_entries and negative_entries:
+            conflict_reasons.append("negative_evidence_alongside_confirmed")
+        if len({entry["product_id"] for entry in reliable_entries}) > 1:
+            conflict_reasons.append("multiple_confirmed_products")
+        conflict = bool(conflict_reasons)
+
+        # Alias rappresentativo deterministico: confermato, suggerito, poi
+        # stati negativi; codice prima della descrizione a parità.
+        rank = {"confirmed": 0, "suggested": 1, "archived": 2, "expired": 3, "future": 4, "rejected": 5, "superseded": 6, "unknown": 7}
+        entries_sorted = sorted(
+            entries,
+            key=lambda entry: (
+                rank.get(entry["state"], 7),
+                0 if "code" in entry["sides"] else 1,
+                entry["alias"].id or 0,
+            ),
         )
-
-        # Priorità: confermato valido codice, confermato valido descrizione,
-        # suggerito valido, poi stati negativi/validità/archiviato distinti.
-        ranked: list[tuple[int, ProductAlias]] = []
-        for alias in code_aliases:
-            rank = 0 if alias.status == "confirmed" and validity(alias) == "valid" else 2 if alias.status == "suggested" and validity(alias) == "valid" else 4
-            ranked.append((rank, alias))
-        for alias in description_aliases:
-            rank = 1 if alias.status == "confirmed" and validity(alias) == "valid" else 3 if alias.status == "suggested" and validity(alias) == "valid" else 5
-            ranked.append((rank, alias))
-        if not ranked:
-            out[original_key] = {
-                **identity_mode_semantics(mode),
-                "state": "unknown", "reliable": False, "would_be_reliable": False,
-                "would_include_in_on": False, "exclusion_reason": "identity_unknown",
-                "product_id": None, "product_uuid": None, "canonical_name": None,
-                "supplier_code": item.get("code") or None, "original_key": original_key,
-                "proposed_key": original_key,
-            }
-            continue
-        ranked.sort(key=lambda pair: pair[0])
-        alias = ranked[0][1]
-        product = active_product(alias)
-        alias_validity = validity(alias)
+        chosen = entries_sorted[0] if entries_sorted else None
         if conflict:
             state = "conflict"
-        elif product is not None and product.status == "archived":
-            state = "archived"
-        elif alias_validity != "valid" and alias.status == "confirmed":
-            state = alias_validity
-        elif alias.status in {"rejected", "superseded"}:
-            state = alias.status
-        elif alias.status == "confirmed" and product is not None and product.status == "active":
-            state = "confirmed"
-        elif alias.status == "suggested" and alias_validity == "valid":
-            state = "suggested"
+        elif chosen is not None:
+            state = chosen["state"]
         else:
             state = "unknown"
-        confirmed = state == "confirmed"
-        out[original_key] = {
+        confirmed = state == "confirmed" and not conflict
+        product = chosen["product"] if chosen else None
+        alias = chosen["alias"] if chosen else None
+        candidate = product if state == "suggested" and not conflict else None
+        evidence_summary = [
+            {
+                "side": sorted(entry["sides"]),
+                "state": entry["state"],
+                "alias_status": entry["alias"].status,
+                "alias_validity": entry["validity"],
+                "alias_scope": entry["scope"],
+                "alias_scope_declared": entry["scope_declared"],
+                "scope_mismatch": entry["scope_mismatch"],
+                "supplier_id": entry["alias"].supplier_id,
+                "product_id": entry["product_id"],
+                "product_uuid": entry["product"].uuid if entry["product"] else None,
+                "product_status": entry["product"].status if entry["product"] else None,
+            }
+            for entry in entries
+        ]
+        out[identity_key] = {
             **identity_mode_semantics(mode),
             "state": state,
             "reliable": confirmed if mode == "on" else False,
             "would_be_reliable": confirmed,
             "would_include_in_on": confirmed,
             "exclusion_reason": None if confirmed else f"identity_{state}",
-            "product_id": product.id if product and not conflict else None,
-            "product_uuid": product.uuid if product and not conflict else None,
-            "canonical_name": product.nome_canonico if product and not conflict else None,
-            "identity_state": product.identity_state if product and not conflict else None,
-            "product_status": product.status if product else None,
-            "alias_status": alias.status,
-            "alias_validity": alias_validity,
-            "alias_uuid": alias.uuid,
-            "supplier_id": alias.supplier_id,
-            "supplier_code": item.get("code") or alias.supplier_code,
+            "conflict": conflict,
+            "conflict_reasons": conflict_reasons,
+            "evidence": evidence_summary,
+            "product_id": product.id if confirmed and product else None,
+            "product_uuid": product.uuid if confirmed and product else None,
+            "candidate_product_id": candidate.id if candidate else None,
+            "candidate_product_uuid": candidate.uuid if candidate else None,
+            "canonical_name": product.nome_canonico if confirmed and product else None,
+            "candidate_canonical_name": candidate.nome_canonico if candidate else None,
+            "identity_state": product.identity_state if confirmed and product else None,
+            "product_status": product.status if product and not conflict else None,
+            "alias_status": alias.status if alias else None,
+            "alias_validity": chosen["validity"] if chosen else None,
+            "alias_uuid": alias.uuid if alias else None,
+            "alias_scope": chosen["scope"] if chosen else None,
+            "alias_scope_declared": chosen["scope_declared"] if chosen else None,
+            "scope_mismatch": chosen["scope_mismatch"] if chosen else False,
+            "matched_by": sorted(chosen["sides"]) if chosen else [],
+            "supplier_id": alias.supplier_id if alias else None,
+            "supplier_code": item.get("code") or (alias.supplier_code if alias else None),
             "original_key": original_key,
+            "original_key_type": sheet_key_type(item),
+            "internal_key": internal_key,
+            "identity_key": identity_key,
             "proposed_key": f"product:{product.uuid}" if confirmed and product and product.uuid else original_key,
         }
+    # Compatibilità: chiave originale solo se univoca (mai in collisione).
+    for original_key, keys in legacy_candidates.items():
+        if len(keys) == 1 and original_key not in out:
+            out[original_key] = out[keys[0]]
     return out
-
 
 
 def _key(supplier_name: str) -> str:
