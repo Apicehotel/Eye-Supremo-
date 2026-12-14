@@ -835,7 +835,7 @@ async def central_product_detail_route(canonical_name: str, role: str = Depends(
         visible_candidates = [
             candidate
             for candidate in candidates
-            if candidate.source != "legacy_group" or get_product_identity_mode(db) == "on"
+            if candidate.source not in {"legacy_group", "review_queue"} or get_product_identity_mode(db) == "on"
         ]
         product = visible_candidates[0] if visible_candidates else None
         if not product:

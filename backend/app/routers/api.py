@@ -15,7 +15,7 @@ from ..services import answer_with_ollama, audit, create_backup, create_invoice,
 from ..central_service import central_product_page, central_product_summary
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product
 from ..product_variants import annotate_variants, sort_variants
-from ..product_identity import visible_products_clause
+from ..product_identity import identity_write_lock, visible_products_clause
 from ..product_identity_import import import_legacy_product_identity
 from ..product_taxonomy import is_catalog_product, is_product_search_match, merge_product_catalog, search_terms
 
@@ -158,7 +158,15 @@ async def products(q: str = "", skip: int = 0, limit: int = Query(50, le=200), d
 
 @router.post("/products", response_model=ProductOut)
 def add_product(payload: ProductIn, db: Session = Depends(get_db)):
-    item = Product(**payload.model_dump()); db.add(item); audit(db, "product.created", f"Prodotto {item.nome_canonico} creato"); db.commit(); db.refresh(item); return item
+    # Anche la creazione legacy è una scrittura identità: non deve entrare
+    # nello snapshot di un rebuild matcher già in corso.
+    with identity_write_lock(db, expire=True):
+        item = Product(**payload.model_dump())
+        db.add(item)
+        audit(db, "product.created", f"Prodotto {item.nome_canonico} creato")
+        db.commit()
+        db.refresh(item)
+        return item
 
 
 @router.get("/product-config")
@@ -180,35 +188,39 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
     subcategory = str(payload.get("subcategory") or "").strip()
     if len(source_name) < 2 or len(configured_name) < 2:
         raise HTTPException(400, "Nome prodotto e nome configurato sono obbligatori")
-    setting = db.get(AppSetting, "product_configs")
-    try:
-        configs = json.loads(setting.value) if setting and setting.value else {}
-    except (TypeError, ValueError):
-        configs = {}
-    if not isinstance(configs, dict): configs = {}
-    config = {"configured_name": configured_name, "manufacturer": manufacturer or None}
-    if "category" in payload:
-        config["category"] = category or None
-    if "subcategory" in payload:
-        config["subcategory"] = subcategory or None
-    if "pieces_per_pack" in payload:
+    # Read-modify-write JSON + dual-write identità sono un'unica sezione
+    # critica: un rebuild o un altro salvataggio non possono interleave.
+    with identity_write_lock(db, expire=True):
+        setting = db.get(AppSetting, "product_configs")
         try:
-            pieces = float(payload.get("pieces_per_pack") or 0)
+            configs = json.loads(setting.value) if setting and setting.value else {}
         except (TypeError, ValueError):
-            raise HTTPException(400, "Pezzi per confezione non valido")
-        config["pieces_per_pack"] = pieces if pieces > 0 else None
-    elif isinstance(configs.get(source_name), dict) and configs[source_name].get("pieces_per_pack"):
-        config["pieces_per_pack"] = configs[source_name]["pieces_per_pack"]
-    configs[source_name] = config
-    db.merge(AppSetting(key="product_configs", value=json.dumps(configs, ensure_ascii=False)))
-    audit(db, "product.configured", f"Configurato prodotto {source_name} come {configured_name}")
-    db.commit()
-    try:
-        import_legacy_product_identity(db)
-    except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
-        db.rollback()
-        log.exception("Dual-write identità prodotto per product_configs non riuscito")
-    return configs[source_name]
+            configs = {}
+        if not isinstance(configs, dict):
+            configs = {}
+        config = {"configured_name": configured_name, "manufacturer": manufacturer or None}
+        if "category" in payload:
+            config["category"] = category or None
+        if "subcategory" in payload:
+            config["subcategory"] = subcategory or None
+        if "pieces_per_pack" in payload:
+            try:
+                pieces = float(payload.get("pieces_per_pack") or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "Pezzi per confezione non valido")
+            config["pieces_per_pack"] = pieces if pieces > 0 else None
+        elif isinstance(configs.get(source_name), dict) and configs[source_name].get("pieces_per_pack"):
+            config["pieces_per_pack"] = configs[source_name]["pieces_per_pack"]
+        configs[source_name] = config
+        db.merge(AppSetting(key="product_configs", value=json.dumps(configs, ensure_ascii=False)))
+        audit(db, "product.configured", f"Configurato prodotto {source_name} come {configured_name}")
+        db.commit()
+        try:
+            import_legacy_product_identity(db)
+        except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
+            db.rollback()
+            log.exception("Dual-write identità prodotto per product_configs non riuscito")
+        return configs[source_name]
 
 
 @router.get("/product-tracking")
@@ -226,24 +238,28 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
     source_name = str(payload.get("source_name") or "").strip()
     if len(source_name) < 2:
         raise HTTPException(400, "Nome prodotto obbligatorio")
-    setting = db.get(AppSetting, "product_tracking")
-    try:
-        tracking = json.loads(setting.value) if setting and setting.value else {}
-    except (TypeError, ValueError):
-        tracking = {}
-    if not isinstance(tracking, dict): tracking = {}
-    enabled = bool(payload.get("enabled"))
-    if enabled: tracking[source_name] = True
-    else: tracking.pop(source_name, None)
-    db.merge(AppSetting(key="product_tracking", value=json.dumps(tracking, ensure_ascii=False)))
-    audit(db, "product.tracking_updated", f"Monitoraggio prezzo {'attivato' if enabled else 'disattivato'} per {source_name}")
-    db.commit()
-    try:
-        import_legacy_product_identity(db)
-    except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
-        db.rollback()
-        log.exception("Dual-write identità prodotto per product_tracking non riuscito")
-    return {"source_name": source_name, "enabled": enabled}
+    with identity_write_lock(db, expire=True):
+        setting = db.get(AppSetting, "product_tracking")
+        try:
+            tracking = json.loads(setting.value) if setting and setting.value else {}
+        except (TypeError, ValueError):
+            tracking = {}
+        if not isinstance(tracking, dict):
+            tracking = {}
+        enabled = bool(payload.get("enabled"))
+        if enabled:
+            tracking[source_name] = True
+        else:
+            tracking.pop(source_name, None)
+        db.merge(AppSetting(key="product_tracking", value=json.dumps(tracking, ensure_ascii=False)))
+        audit(db, "product.tracking_updated", f"Monitoraggio prezzo {'attivato' if enabled else 'disattivato'} per {source_name}")
+        db.commit()
+        try:
+            import_legacy_product_identity(db)
+        except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
+            db.rollback()
+            log.exception("Dual-write identità prodotto per product_tracking non riuscito")
+        return {"source_name": source_name, "enabled": enabled}
 
 
 @router.get("/products/{product_id}")

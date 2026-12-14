@@ -7,8 +7,10 @@ fusi e una diagnostica aggregata delle nuove strutture locali.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -34,6 +36,47 @@ MODE_KEY = "product_identity_v1_mode"
 IMPORT_REPORT_KEY = "product_identity_import_report"
 VALID_MODES = ("off", "shadow", "on")
 ALGORITHM_VERSION = "foundation-v1"
+_IDENTITY_WRITE_LOCK = threading.RLock()
+_IDENTITY_WRITE_STATE = threading.local()
+
+
+@contextmanager
+def identity_write_lock(db: Session | None = None, *, expire: bool = False):
+    """Serializza tutte le scritture identità nel processo locale.
+
+    Matcher, decisioni umane, undo, cambio modalità, import legacy e
+    salvataggi gruppi/configurazioni/monitoraggio condividono lo stesso lock:
+    un rebuild non può quindi caricare uno snapshot, lasciare passare una
+    scrittura umana e poi sovrascriverla con bulk update vecchi.
+
+    ``expire`` scarta solo gli oggetti puliti caricati prima dell'attesa,
+    così chi entra dopo il lock rilegge modalità/versioni/stati committati
+    senza perdere eventuali modifiche locali non ancora committate. Le
+    acquisizioni annidate nello stesso thread (per esempio import legacy
+    dentro il cambio modalità) non scadono nulla: devono vedere la modalità
+    e la sincronizzazione già preparate nella stessa transazione.
+    """
+
+    depth = int(getattr(_IDENTITY_WRITE_STATE, "depth", 0) or 0)
+    if depth:
+        _IDENTITY_WRITE_STATE.depth = depth + 1
+        try:
+            yield
+        finally:
+            _IDENTITY_WRITE_STATE.depth = depth
+        return
+
+    with _IDENTITY_WRITE_LOCK:
+        _IDENTITY_WRITE_STATE.depth = 1
+        try:
+            if expire and db is not None:
+                dirty_or_deleted = set(db.dirty) | set(db.deleted)
+                for instance in list(db.identity_map.values()):
+                    if instance not in dirty_or_deleted:
+                        db.expire(instance)
+            yield
+        finally:
+            _IDENTITY_WRITE_STATE.depth = 0
 
 __all__ = [
     "ALGORITHM_VERSION",
@@ -44,6 +87,7 @@ __all__ = [
     "ensure_product_identity_fields",
     "get_product_identity_mode",
     "identity_diagnostics",
+    "identity_write_lock",
     "normalize_supplier_code",
     "record_decision",
     "resolve_active_product",
@@ -127,15 +171,19 @@ def set_alias_status(alias: ProductAlias, status: str) -> ProductAlias:
 
 
 def visible_products_clause(db: Session):
-    """Prodotti creati dall'import legacy: visibili solo con identità attiva.
+    """Prodotti identità non ancora attivi: visibili solo con flag ``on``.
 
     I prodotti preesistenti (``legacy_product``/manuali) restano sempre
-    visibili; solo i provvisori ``legacy_group`` sono nascosti in ``off`` e
-    ``shadow``, così ricerca, fallback centrale e conteggi non cambiano.
+    visibili; i provvisori ``legacy_group`` e i prodotti creati dalla coda
+    ``review_queue`` sono nascosti in ``off`` e ``shadow``, così ricerca,
+    fallback centrale e conteggi non cambiano prima dell'attivazione.
     """
     if get_product_identity_mode(db) == "on":
         return None
-    return or_(Product.source.is_(None), Product.source != "legacy_group")
+    return or_(
+        Product.source.is_(None),
+        Product.source.notin_(("legacy_group", "review_queue")),
+    )
 
 
 def resolve_active_product(db: Session, product: Product | None) -> Product | None:

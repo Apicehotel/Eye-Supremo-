@@ -15,6 +15,7 @@ from ..normalization import fill_normalized_price, normalize_text
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product, set_user_groups
 from ..product_variants import annotate_variants, sort_variants, variant_info
 from ..product_taxonomy import is_catalog_product, is_family_match, is_product_search_match, merge_product_catalog, search_terms
+from ..product_identity import identity_write_lock
 from ..product_identity_import import import_legacy_product_identity
 from ..report_service import historical_product_report, local_variant_matches, report_from_entries
 
@@ -199,27 +200,33 @@ def _load_groups(db: Session) -> list[list[str]]:
 
 
 def _save_groups(db: Session, groups: list[list[str]]) -> list[list[str]]:
-    groups = [g for g in groups if len(g) >= 2]
-    row = db.get(AppSetting, "product_groups")
-    if row:
-        row.value = json.dumps(groups, ensure_ascii=False)
-    else:
-        db.add(AppSetting(key="product_groups", value=json.dumps(groups, ensure_ascii=False)))
-    db.commit()
-    set_user_groups(groups)
-    try:
-        import_legacy_product_identity(db)
-    except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
-        db.rollback()
-        log.exception("Dual-write identità prodotto per product_groups non riuscito")
-    return groups
+    # JSON, cache in memoria e dual-write identità restano nella stessa
+    # sezione critica del rebuild matcher/decisioni/modalità.
+    with identity_write_lock(db, expire=True):
+        groups = [g for g in groups if len(g) >= 2]
+        row = db.get(AppSetting, "product_groups")
+        if row:
+            row.value = json.dumps(groups, ensure_ascii=False)
+        else:
+            db.add(AppSetting(key="product_groups", value=json.dumps(groups, ensure_ascii=False)))
+        db.commit()
+        set_user_groups(groups)
+        try:
+            import_legacy_product_identity(db)
+        except Exception:  # noqa: BLE001 - il JSON resta la fonte compatibile
+            db.rollback()
+            log.exception("Dual-write identità prodotto per product_groups non riuscito")
+        return groups
 
 
 @router.get("/product-groups")
 def product_groups(db: Session = Depends(get_db)):
-    groups = _load_groups(db)
-    set_user_groups(groups)
-    return groups
+    # Anche il refresh cache da GET è serializzato: una lettura stale non
+    # deve rimettere in cache gruppi precedenti a un salvataggio concorrente.
+    with identity_write_lock(db, expire=True):
+        groups = _load_groups(db)
+        set_user_groups(groups)
+        return groups
 
 
 @router.post("/product-groups")
@@ -229,23 +236,25 @@ def merge_product_names(payload: dict, db: Session = Depends(get_db)):
     names = list(dict.fromkeys(names))
     if len(names) < 2:
         raise HTTPException(400, "Servono almeno due nomi")
-    groups = _load_groups(db)
-    joined = set(names)
-    rest = []
-    for g in groups:
-        if joined & set(g):
-            joined |= set(g)
-        else:
-            rest.append(g)
-    return _save_groups(db, [*rest, sorted(joined)])
+    with identity_write_lock(db, expire=True):
+        groups = _load_groups(db)
+        joined = set(names)
+        rest = []
+        for g in groups:
+            if joined & set(g):
+                joined |= set(g)
+            else:
+                rest.append(g)
+        return _save_groups(db, [*rest, sorted(joined)])
 
 
 @router.delete("/product-groups")
 def split_product_name(name: str = Query(min_length=1), db: Session = Depends(get_db)):
     """Toglie un nome dal suo gruppo (separa di nuovo)."""
     key = normalize_text(name)
-    groups = [[n for n in g if n != key] for g in _load_groups(db)]
-    return _save_groups(db, groups)
+    with identity_write_lock(db, expire=True):
+        groups = [[n for n in g if n != key] for g in _load_groups(db)]
+        return _save_groups(db, groups)
 
 
 @router.get("/invoice-destinations")

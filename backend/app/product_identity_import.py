@@ -50,6 +50,7 @@ from .product_identity import (
     ensure_alias_identity_fields,
     ensure_product_identity_fields,
     get_product_identity_mode,
+    identity_write_lock,
     record_decision,
     resolve_active_product,
     set_alias_status,
@@ -932,10 +933,23 @@ def _import_tracking(
 def import_legacy_product_identity(db: Session, *, commit: bool = True) -> dict[str, Any]:
     """Importa gruppi/config/monitoraggio legacy in modo idempotente.
 
+    L'intero import è serializzato col lock identità condiviso: se un
+    rebuild matcher è in corso, aspetta e poi applica gruppi/config/
+    monitoraggio sullo stato finale, invece di essere sovrascritto dai bulk
+    update dello snapshot matcher. Nel cambio modalità l'acquisizione è
+    annidata e non scarta modalità/sync non ancora committate.
+
     Il JSON originale non viene riscritto. Il report locale conserva nomi non
     risolti per diagnosi sul PC; la diagnostica Fase 0 ne espone solo conteggi.
     Sezioni JSON malformate vengono saltate senza applicare rimozioni.
     """
+    with identity_write_lock(db, expire=True):
+        return _import_legacy_product_identity_locked(db, commit=commit)
+
+
+def _import_legacy_product_identity_locked(
+    db: Session, *, commit: bool = True
+) -> dict[str, Any]:
     errors: list[str] = []
     unresolved: dict[str, list[Any]] = {
         "product_groups": [],

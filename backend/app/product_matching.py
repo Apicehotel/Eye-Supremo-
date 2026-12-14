@@ -59,6 +59,7 @@ from .product_identity import (
     ensure_alias_identity_fields,
     ensure_product_identity_fields,
     get_product_identity_mode,
+    identity_write_lock,
     record_decision,
     set_alias_status,
 )
@@ -1722,6 +1723,7 @@ def _upsert_review_item(
     mode: str,
     existing_by_identity: dict[tuple[str, int], ProductReviewItem],
     existing_by_fingerprint: dict[str, ProductReviewItem],
+    existing_snoozed_by_source: dict[str, ProductReviewItem] | None = None,
 ) -> tuple[ProductReviewItem, bool]:
     case_type = _case_type(candidate)
     fingerprint = _review_fingerprint(cluster, candidate)
@@ -1740,6 +1742,23 @@ def _upsert_review_item(
     item = existing_by_identity.get((cluster.source_key, candidate.product.id))
     if item is None:
         item = existing_by_fingerprint.get(fingerprint)
+    if item is not None and item.status in {"resolved", "dismissed"}:
+        # Una decisione umana sopravvive a rigenerazione e a cambi di
+        # case_type/versione algoritmo.
+        return item, False
+    snoozed_keeper = (
+        existing_snoozed_by_source.get(cluster.source_key)
+        if existing_snoozed_by_source is not None
+        else None
+    )
+    duplicate_to_stale: ProductReviewItem | None = None
+    if snoozed_keeper is not None and snoozed_keeper is not item:
+        # Lo snooze è del cluster, non del singolo candidato: se il matcher
+        # cambia candidato, il keeper rimandato viene trasferito invece di
+        # creare un caso aperto immediato che aggira il rimando.
+        if item is not None and item.status in {"open", "applied", "stale"}:
+            duplicate_to_stale = item
+        item = snoozed_keeper
     is_new = item is None
     if is_new:
         item = ProductReviewItem(
@@ -1753,12 +1772,21 @@ def _upsert_review_item(
             algorithm_version=ALGORITHM_VERSION,
         )
         db.add(item)
-    elif item.status in {"resolved", "dismissed", "snoozed"}:
-        # Una decisione/rimando umano sopravvive a rigenerazione e a
-        # cambi di case_type/versione algoritmo.
-        return item, False
+    # Rimuovi identità vecchie del keeper trasferito dalle mappe.
+    for identity, mapped in list(existing_by_identity.items()):
+        if mapped is item and identity != (cluster.source_key, candidate.product.id):
+            del existing_by_identity[identity]
+    for mapped_fingerprint, mapped in list(existing_by_fingerprint.items()):
+        if mapped is item and mapped_fingerprint != fingerprint:
+            del existing_by_fingerprint[mapped_fingerprint]
     existing_by_identity[(cluster.source_key, candidate.product.id)] = item
     existing_by_fingerprint[fingerprint] = item
+    now = datetime.now()
+    snooze_active = bool(
+        item.status == "snoozed"
+        and (item.snoozed_until is None or item.snoozed_until > now)
+    )
+    snooze_expired = bool(item.status == "snoozed" and not snooze_active)
 
     values = {
         "fingerprint": fingerprint,
@@ -1768,8 +1796,10 @@ def _upsert_review_item(
         "candidate_product_id": candidate.product.id,
         "related_product_id": candidate.second_product_id,
         # Applicato in on non è un caso aperto da verificare; tornando in
-        # shadow lo stesso caso sistema si riapre come proposta.
-        "status": "applied" if applied else "open",
+        # shadow lo stesso caso sistema si riapre come proposta. Uno snooze
+        # attivo resta snoozed ma impatto/reasons vengono aggiornati; uno
+        # scaduto si riapre.
+        "status": "snoozed" if snooze_active else "applied" if applied else "open",
         "score": candidate.score,
         "confidence_band": _confidence_band(candidate),
         "reasons_json": reasons_json,
@@ -1786,12 +1816,28 @@ def _upsert_review_item(
         "algorithm_version": ALGORITHM_VERSION,
     }
     changed = is_new or any(getattr(item, key) != value for key, value in values.items())
+    if snooze_expired:
+        changed = True
+    if duplicate_to_stale is not None and duplicate_to_stale.status != "stale":
+        duplicate_to_stale.status = "stale"
+        duplicate_to_stale.snoozed_until = None
+        duplicate_to_stale.updated_at = now
+        duplicate_to_stale.version = int(duplicate_to_stale.version or 1) + 1
+        changed = True
     if changed:
         for key, value in values.items():
             setattr(item, key, value)
-        item.updated_at = datetime.now()
+        if snooze_expired:
+            item.snoozed_until = None
+            item.decision_id = None
+        item.updated_at = now
         if not is_new:
             item.version = int(item.version or 1) + 1
+    if existing_snoozed_by_source is not None:
+        if item.status == "snoozed":
+            existing_snoozed_by_source[cluster.source_key] = item
+        else:
+            existing_snoozed_by_source.pop(cluster.source_key, None)
     return item, changed
 
 
@@ -1851,8 +1897,8 @@ def _upsert_suggested_alias(
             uuid=str(uuid.uuid4()),
             product_id=candidate.product.id,
             supplier_id=cluster.supplier_id,
-            descrizione=cluster.representative_description[:300],
-            normalized=cluster.normalized[:300],
+            descrizione=cluster.representative_description,
+            normalized=cluster.normalized,
             supplier_code=cluster.rows[0].codice_articolo_fornitore if cluster.rows else None,
             supplier_code_normalized=cluster.supplier_code,
             scope="supplier",
@@ -2493,7 +2539,12 @@ def rebuild_product_candidates(
             _FULL_REBUILD_COUNT += 1
             _FULL_REBUILD_DONE.clear()
     try:
-        with _REBUILD_LOCK:
+        # Stesso lock di decisioni/undo/modalità: il rebuild carica,
+        # valuta e committa a blocchi senza finestre in cui una decisione
+        # umana possa essere applicata e poi sovrascritta dallo snapshot
+        # matcher. L'import incrementale durante un full resta accodato
+        # sopra, prima di qualunque attesa sul lock.
+        with identity_write_lock(db, expire=True), _REBUILD_LOCK:
             return _rebuild_product_candidates_locked(
                 db, row_ids=row_ids, invoice_ids=invoice_ids, commit=commit
             )
@@ -2694,6 +2745,16 @@ def _rebuild_product_candidates_locked(
         for item in review_by_identity.values()
         if item.fingerprint
     }
+    snoozed_by_source: dict[str, ProductReviewItem] = {}
+    for item in review_items:
+        if item.status != "snoozed":
+            continue
+        current = snoozed_by_source.get(item.source_key)
+        if current is None or (
+            (item.snoozed_until or datetime.min, item.id)
+            > (current.snoozed_until or datetime.min, current.id)
+        ):
+            snoozed_by_source[item.source_key] = item
     seen_identities: set[tuple[str, int]] = set()
     band_counts: Counter[str] = Counter()
     evaluated_clusters: list[tuple[SourceCluster, Candidate | None, ProductAlias | None]] = []
@@ -2802,6 +2863,7 @@ def _rebuild_product_candidates_locked(
                         mode=mode,
                         existing_by_identity=review_by_identity,
                         existing_by_fingerprint=review_by_fingerprint,
+                        existing_snoozed_by_source=snoozed_by_source,
                     )
                     seen_identities.add((item.source_key, item.candidate_product_id))
                     if changed:
@@ -2975,7 +3037,15 @@ def rebuild_product_candidates_if_stale(db: Session) -> dict[str, Any]:
         and previous.get("input_signature")
         and previous.get("input_signature") == _input_signature(db, mode=mode)
     ):
-        return {**previous, "skipped": True, "stale_check": "unchanged"}
+        # La firma è calcolata fuori dal lock per non bloccare le decisioni
+        # durante la scansione. Prima di dichiarare "unchanged" rivalida
+        # modalità/report sotto lock: un cambio modalità avvenuto nel
+        # frattempo non deve far perdere il rebuild schedulato.
+        with identity_write_lock(db, expire=True):
+            current_mode = get_product_identity_mode(db)
+            current_previous = _previous_matcher_report(db)
+            if current_mode == mode and current_previous == previous:
+                return {**previous, "skipped": True, "stale_check": "unchanged"}
     return rebuild_product_candidates(db)
 
 
