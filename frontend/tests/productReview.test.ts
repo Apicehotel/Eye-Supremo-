@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   decisionPayload,
@@ -99,4 +100,18 @@ test("signature payload, stati azionabili e paginazione", () => {
   assert.equal(reviewCaseActionable({ status: "open" }, "off"), false);
   assert.equal(reviewPaginationLabel(50, 50), "50–50 di 50");
   assert.equal(reviewPaginationLabel(0, 0), "0 casi");
+});
+
+test("anteprima mostra modalità, sorgente, destinazione e snooze", () => {
+  const source = readFileSync(
+    new URL("../src/pages/ProductReview.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /preview\.mode/);
+  assert.match(source, /preview\.source_name/);
+  assert.match(source, /preview\.new_product_name/);
+  assert.match(source, /preview\.target_name/);
+  assert.match(source, /preview\.snooze_days/);
+  assert.match(source, /product-review-preview-actions/);
+  assert.doesNotMatch(source, /pproduct-review-actions/);
 });

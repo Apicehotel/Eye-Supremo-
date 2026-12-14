@@ -667,6 +667,13 @@ def test_zero_eligible_rows_never_mutates_or_closes(db):
     with pytest.raises(ReviewError) as error:
         preview_decision(db, item, {"action": "same", "expected_version": item.version})
     assert error.value.code == "no_eligible_rows"
+    with pytest.raises(ReviewError) as snooze_error:
+        preview_decision(
+            db,
+            item,
+            {"action": "snooze", "snooze_days": 7, "expected_version": item.version},
+        )
+    assert snooze_error.value.code == "no_eligible_rows"
     db.refresh(item)
     assert item.status == "open"
     assert db.scalar(select(func.count()).select_from(ProductMatchDecision)) == 0
@@ -805,6 +812,9 @@ def test_strict_validation_rejects_bool_float_and_bad_product_fields(db):
         {"action": "create", "product": {"name": 123}},
         {"action": "create", "product": {"name": "X", "unknown": 1}},
         {"action": "create", "product": {"name": "X", "content_quantity": -1}},
+        {"action": "create", "product": {"name": "X", "content_quantity": 0}},
+        {"action": "create", "product": {"name": "X", "content_quantity": 1_000_001}},
+        {"action": "create", "product": {"name": "X", "content_quantity": 1e308}},
         {"action": "create", "product": {"name": "X", "content_quantity": float("nan")}},
         {"action": "create", "product": {"name": "X", "content_quantity": float("inf")}},
         {"action": "create", "product": {"name": "X", "pack_count": True}},
@@ -988,3 +998,243 @@ def test_preview_and_history_performance_invented(db):
     history_seconds = time.perf_counter() - started
     assert len(serialized) == 30
     assert history_seconds < 2.0
+
+
+def test_global_confirmed_alias_old_code_still_conflicts(db):
+    _supplier_obj, _candidate, rows, _alias, item = _case(db, mode="shadow")
+    other = _product(db, "Alias Globale Inventato")
+    db.add(
+        ProductAlias(
+            product_id=other.id,
+            supplier_id=None,
+            descrizione=rows[0].descrizione_originale,
+            normalized=normalize_text(rows[0].descrizione_originale),
+            supplier_code="VECCHIO",
+            supplier_code_normalized="VECCHIO",
+            scope="global",
+            status="confirmed",
+            confirmed=True,
+            method="human",
+        )
+    )
+    db.commit()
+    with pytest.raises(ReviewError) as conflict:
+        preview_decision(db, item, {"action": "same", "expected_version": item.version})
+    assert conflict.value.code == "alias_conflict"
+    assert db.scalar(select(func.count()).select_from(ProductMatchDecision)) == 0
+
+
+def test_rejected_sync_only_clears_original_pending_fill_in_on(db):
+    from app.product_review import set_identity_mode
+
+    # Rifiuto applicato in on: un ricollegamento successivo non viene
+    # cancellato da sync shadow/on per uguaglianza col vecchio prodotto.
+    _supplier_obj, _candidate, rows, _alias, item = _case(db, mode="on")
+    third = _product(db, "Terzo Ricollegato Inventato")
+    db.commit()
+    _set_matcher_fill(db, rows, third)
+    apply_decision(
+        db, item, _payload(db, item, action="different", key="review:reject-relink"),
+        actor="sviluppatore",
+    )
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id is None
+        row.product_id = third.id
+    db.commit()
+    set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:relink-shadow")
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:relink-on")
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id == third.id
+
+    # Rifiuto in shadow: il riempimento tracker resta finché non si passa
+    # a on; sync shadow/off non lo azzera. Il pending viene consumato una
+    # sola volta, quindi anche qui un ricollegamento successivo resta.
+    _supplier2, _candidate2, rows2, _alias2, item2 = _case(db, mode="shadow")
+    third2 = _product(db, "Terzo Pending Inventato")
+    db.commit()
+    _set_matcher_fill(db, rows2, third2)
+    apply_decision(
+        db, item2, _payload(db, item2, action="different", key="review:reject-pending"),
+        actor="sviluppatore",
+    )
+    for row in rows2:
+        db.refresh(row)
+        assert row.product_id == third2.id
+        evidence = json.loads(_match_for(db, row).evidence_json)
+        assert evidence["pending_clear_product_id"] == third2.id
+        assert evidence["cleared_product_id"] is False
+        # Simula evidenza precedente al campo pending: deve restare
+        # interpretabile senza cancellare in shadow/off.
+        evidence.pop("pending_clear_product_id")
+        _match_for(db, row).evidence_json = json.dumps(evidence)
+    db.commit()
+    set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:pending-shadow")
+    set_identity_mode(db, "off", actor="sviluppatore", idempotency_key="mode:pending-off")
+    for row in rows2:
+        db.refresh(row)
+        assert row.product_id == third2.id
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:pending-on")
+    for row in rows2:
+        db.refresh(row)
+        assert row.product_id is None
+        evidence = json.loads(_match_for(db, row).evidence_json)
+        assert evidence["pending_clear_product_id"] is None
+        assert evidence["cleared_product_id"] is True
+        row.product_id = third2.id
+    db.commit()
+    set_identity_mode(db, "shadow", actor="sviluppatore", idempotency_key="mode:pending-relink-shadow")
+    set_identity_mode(db, "on", actor="sviluppatore", idempotency_key="mode:pending-relink-on")
+    for row in rows2:
+        db.refresh(row)
+        assert row.product_id == third2.id
+
+
+def test_rebuild_serializes_decision_undo_and_mode(db, monkeypatch):
+    import threading
+
+    from app import product_matching
+    from app.database import SessionLocal
+    from app.product_review import set_identity_mode
+
+    _supplier_obj, candidate, rows, _alias, item = _case(db, mode="shadow")
+    original_locked = product_matching._rebuild_product_candidates_locked
+
+    class SuspendedRebuild:
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.armed = True
+
+        def rearm(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.armed = True
+
+        def __call__(self, session, **kwargs):
+            if self.armed:
+                self.armed = False
+                self.entered.set()
+                assert self.release.wait(timeout=10)
+            return original_locked(session, **kwargs)
+
+    suspended = SuspendedRebuild()
+    monkeypatch.setattr(
+        product_matching, "_rebuild_product_candidates_locked", suspended
+    )
+
+    def run_suspended_rebuild(action):
+        rebuild_db = SessionLocal()
+        rebuild_thread = threading.Thread(
+            target=lambda: product_matching.rebuild_product_candidates(rebuild_db),
+            daemon=True,
+        )
+        outcome = {}
+        done = threading.Event()
+
+        def run_action():
+            try:
+                outcome["result"] = action()
+            except Exception as exc:  # noqa: BLE001 - asserito sotto
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        action_thread = threading.Thread(target=run_action, daemon=True)
+        rebuild_thread.start()
+        try:
+            assert suspended.entered.wait(timeout=5)
+            action_thread.start()
+            # Decisione/undo/modalità aspettano il lock identità condiviso:
+            # non possono applicarsi dentro lo snapshot del rebuild.
+            assert not done.wait(timeout=0.25)
+        finally:
+            suspended.release.set()
+            rebuild_thread.join(timeout=10)
+            action_thread.join(timeout=10)
+            rebuild_db.close()
+        assert not rebuild_thread.is_alive()
+        assert not action_thread.is_alive()
+        db.expire_all()
+        return outcome
+
+    payload = _payload(db, item, key="review:during-rebuild")
+    item_id = item.id
+
+    def decide():
+        session = SessionLocal()
+        try:
+            return apply_decision(
+                session,
+                session.get(ProductReviewItem, item_id),
+                payload,
+                actor="sviluppatore",
+            )
+        finally:
+            session.close()
+
+    outcome = run_suspended_rebuild(decide)
+    # Il rebuild ha aggiornato caso/match: la preview pre-rebuild è stale,
+    # ma nessuna decisione umana è stata applicata e poi sovrascritta.
+    assert isinstance(outcome.get("error"), ReviewError)
+    assert outcome["error"].code in {"stale_preview", "version_conflict"}
+    item = db.get(ProductReviewItem, item_id)
+    assert item.status == "open"
+    for row in rows:
+        assert _match_for(db, row).status == "suggested"
+
+    result = apply_decision(
+        db, item, _payload(db, item, key="review:after-rebuild"), actor="sviluppatore"
+    )
+    decision_id = result["decision"]["id"]
+    for row in rows:
+        assert _match_for(db, row).status == "confirmed"
+
+    suspended.rearm()
+
+    def undo():
+        session = SessionLocal()
+        try:
+            return undo_decision(
+                session,
+                session.get(ProductMatchDecision, decision_id),
+                actor="sviluppatore",
+                idempotency_key="undo:during-rebuild",
+            )
+        finally:
+            session.close()
+
+    outcome = run_suspended_rebuild(undo)
+    assert "error" not in outcome, outcome.get("error")
+    item = db.get(ProductReviewItem, item_id)
+    assert item.status == "open"
+    for row in rows:
+        assert _match_for(db, row).status == "suggested"
+
+    result = apply_decision(
+        db, item, _payload(db, item, key="review:before-mode-rebuild"),
+        actor="sviluppatore",
+    )
+    assert result["case_status"] == "resolved"
+    suspended.rearm()
+
+    def change_mode():
+        session = SessionLocal()
+        try:
+            return set_identity_mode(
+                session,
+                "on",
+                actor="sviluppatore",
+                idempotency_key="mode:during-rebuild",
+            )
+        finally:
+            session.close()
+
+    outcome = run_suspended_rebuild(change_mode)
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["result"]["mode"] == "on"
+    for row in rows:
+        db.refresh(row)
+        assert row.product_id == candidate.id
+        assert _match_for(db, row).status == "confirmed"

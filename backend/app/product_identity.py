@@ -7,8 +7,10 @@ fusi e una diagnostica aggregata delle nuove strutture locali.
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -34,6 +36,24 @@ MODE_KEY = "product_identity_v1_mode"
 IMPORT_REPORT_KEY = "product_identity_import_report"
 VALID_MODES = ("off", "shadow", "on")
 ALGORITHM_VERSION = "foundation-v1"
+_IDENTITY_WRITE_LOCK = threading.RLock()
+
+
+@contextmanager
+def identity_write_lock(db: Session | None = None, *, expire: bool = False):
+    """Serializza tutte le scritture identità nel processo locale.
+
+    Matcher, decisioni umane, undo e cambio modalità condividono lo stesso
+    lock: un rebuild non può quindi caricare uno snapshot, lasciare passare
+    una decisione/undo/modalità e poi sovrascriverla con bulk update vecchi.
+    ``expire`` scarta l'identity map caricata prima dell'attesa, così chi
+    entra dopo il lock rilegge modalità/versioni/stati committati.
+    """
+
+    with _IDENTITY_WRITE_LOCK:
+        if expire and db is not None:
+            db.expire_all()
+        yield
 
 __all__ = [
     "ALGORITHM_VERSION",
@@ -44,6 +64,7 @@ __all__ = [
     "ensure_product_identity_fields",
     "get_product_identity_mode",
     "identity_diagnostics",
+    "identity_write_lock",
     "normalize_supplier_code",
     "record_decision",
     "resolve_active_product",

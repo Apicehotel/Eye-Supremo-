@@ -851,6 +851,15 @@ export default function ProductReview() {
                     <div className="product-review-preview" role="region" aria-label="Anteprima effetto">
                       <h4>Anteprima: {reviewActionLabel(preview.action)}</h4>
                       <div className="product-review-preview-grid">
+                        <span>Modalità <b>{preview.mode}</b></span>
+                        <span>Sorgente <b>{preview.source_name || preview.representative_description || "—"}</b></span>
+                        <span>
+                          {preview.creates_product ? "Nuovo prodotto" : preview.action === "different" ? "Candidato rifiutato" : "Destinazione"}
+                          <b>{preview.new_product_name || preview.target_name || preview.target_product?.name || "—"}</b>
+                        </span>
+                        {preview.action === "snooze" && (
+                          <span>Rimando <b>{preview.snooze_days} giorni</b></span>
+                        )}
                         <span>Righe coinvolte <b>{preview.affected_rows}</b></span>
                         <span>Spesa coinvolta <b>{euro(preview.affected_spend_eur)}</b></span>
                         <span>Righe modificate <b>{preview.changed_rows}</b></span>
@@ -863,7 +872,7 @@ export default function ProductReview() {
                           {preview.warnings.map((warning: string) => <li key={warning}>{warning}</li>)}
                         </ul>
                       )}
-                      <div className="product-review-pproduct-review-actions">
+                      <div className="product-review-preview-actions">
                         <button className="primary-btn" onClick={applyPreview} disabled={busy || !caseActionable}>
                           <Check size={16} /> Conferma decisione
                         </button>

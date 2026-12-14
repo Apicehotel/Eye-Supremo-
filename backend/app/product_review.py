@@ -19,10 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import threading
 import uuid
 from collections import Counter
-from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -51,6 +49,7 @@ from .product_identity import (
     ensure_alias_identity_fields,
     ensure_product_identity_fields,
     get_product_identity_mode,
+    identity_write_lock,
     record_decision,
     set_product_identity_mode,
 )
@@ -68,24 +67,12 @@ DECISION_ACTIONS = {
     "snooze": "snooze",
 }
 UNDOABLE_ACTIONS = set(DECISION_ACTIONS.values()) | {"create_product"}
-_IDENTITY_WRITE_LOCK = threading.RLock()
 
 
-@contextmanager
 def _identity_write_lock(db: Session):
-    """Serializza decisioni/undo/modalità nel processo locale.
+    """Lock identità condiviso anche col matcher; stato ricaricato da DB."""
 
-    Il lock applicativo evita interleave tra finestre dello stesso backend;
-    CAS su versione, vincoli unici e rivalidazione dopo ``expire_all``
-    proteggono anche sessioni/processi diversi. Gli oggetti caricati prima
-    del lock non vengono mai fidati: il chiamante li ricarica da DB.
-    """
-
-    with _IDENTITY_WRITE_LOCK:
-        # Le entry point di scrittura partono da stato committato. Scartare
-        # identity map stale è essenziale per expected_version/undo/mode.
-        db.expire_all()
-        yield
+    return identity_write_lock(db, expire=True)
 
 
 class ReviewError(Exception):
@@ -333,8 +320,6 @@ class ClusterContext:
         self, row: InvoiceRow, match: InvoiceRowMatch | None
     ) -> tuple[bool, str | None]:
         action = self.action
-        if action == "snooze":
-            return True, None
         if match is not None and not _matcher_owned(match):
             if match.status == "rejected" and action in {
                 "same",
@@ -746,7 +731,11 @@ def _validate_product_fields(
         quantity = fields.get("content_quantity")
         if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
             raise ReviewError(422, code, "Contenuto prodotto non valido.")
-        if not math.isfinite(float(quantity)) or float(quantity) < 0:
+        if (
+            not math.isfinite(float(quantity))
+            or float(quantity) <= 0
+            or float(quantity) > 1_000_000
+        ):
             raise ReviewError(422, code, "Contenuto prodotto non valido.")
         result["content_quantity"] = format(
             Decimal(str(quantity)).normalize(), "f"
@@ -757,7 +746,7 @@ def _validate_product_fields(
             code=code,
             message="Pezzi confezione non validi.",
         )
-        if pack_count <= 0:
+        if pack_count <= 0 or pack_count > 1_000_000:
             raise ReviewError(422, code, "Pezzi confezione non validi.")
         result["pack_count"] = pack_count
     return result
@@ -938,11 +927,13 @@ def _relevant_aliases(
         )
         if not exact_name and not exact_code:
             continue
-        # Codice cambiato: un alias esatto col vecchio codice non blocca
-        # l'assegnazione del nuovo codice. Un alias senza codice resta
-        # invece applicabile a ogni codice dello stesso nome/fornitore.
+        # Codice cambiato: solo un alias supplier-scoped esatto col vecchio
+        # codice non blocca l'assegnazione del nuovo codice. Un alias
+        # globale esatto resta applicabile a ogni fornitore/codice: il suo
+        # eventuale vecchio codice non lo rende aggirabile.
         if (
             exact_name
+            and alias.scope == "supplier"
             and cluster.supplier_code_normalized
             and alias.supplier_code_normalized
             and alias.supplier_code_normalized != cluster.supplier_code_normalized
@@ -1027,7 +1018,7 @@ def _preview_context(
         action=action,
         target_id=target.id if target else None,
     )
-    if action != "snooze" and not cluster.rows:
+    if not cluster.rows:
         raise ReviewError(
             409,
             "no_eligible_rows",
@@ -2405,6 +2396,19 @@ def _apply_decision_locked(
                 db.add(match)
                 cluster.matches[row.id] = match
             cleared = bool(mode == "on" and previous_product_id is not None)
+            # In shadow il collegamento tracciato resta visibile finché non
+            # si passa a on: registra esplicitamente quale riempimento
+            # originario andrà azzerato allora. Senza pending, una sync
+            # successiva non deve cancellare un ricollegamento più recente.
+            pending_clear_product_id = (
+                previous_product_id
+                if (
+                    mode != "on"
+                    and previous_product_id is not None
+                    and previous_filled_by is not None
+                )
+                else None
+            )
             if mode == "on":
                 row.product_id = None
             match.product_id = None
@@ -2424,6 +2428,7 @@ def _apply_decision_locked(
                     "filled_product_id": False,
                     "filled_by": None,
                     "cleared_product_id": cleared,
+                    "pending_clear_product_id": pending_clear_product_id,
                     "previous_product_id": previous_product_id,
                     "previous_filled_by": previous_filled_by,
                     "mode_at_decision": mode,
@@ -3079,11 +3084,22 @@ def sync_human_identity_links(db: Session, mode: str) -> dict[str, int]:
         previous_product_id = row.product_id
         tracked = _tracked_filled(match, row)
         if match.status == "rejected":
-            rejected_product_id = evidence.get("rejected_product_id")
-            if row.product_id is not None and (
-                tracked
-                or row.product_id == rejected_product_id
-                or row.product_id == evidence.get("previous_product_id")
+            # Solo il passaggio a on applica il rifiuto a product_id.
+            # In shadow/off il riempimento tracciato preesistente resta, e
+            # un ricollegamento successivo a un rifiuto già applicato non
+            # viene mai cancellato per semplice uguaglianza col vecchio id.
+            pending_clear_product_id = evidence.get("pending_clear_product_id")
+            if pending_clear_product_id is None and (
+                evidence.get("mode_at_decision") == "shadow"
+                and not evidence.get("cleared_product_id")
+                and evidence.get("previous_filled_by") is not None
+            ):
+                # Evidenza scritta prima del campo pending esplicito.
+                pending_clear_product_id = evidence.get("previous_product_id")
+            if (
+                mode == "on"
+                and pending_clear_product_id is not None
+                and row.product_id == pending_clear_product_id
             ):
                 row.product_id = None
                 evidence.update(
@@ -3091,6 +3107,7 @@ def sync_human_identity_links(db: Session, mode: str) -> dict[str, int]:
                         "filled_product_id": False,
                         "filled_by": None,
                         "cleared_product_id": True,
+                        "pending_clear_product_id": None,
                         "previous_product_id": previous_product_id,
                     }
                 )

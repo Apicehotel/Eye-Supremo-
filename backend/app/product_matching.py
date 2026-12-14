@@ -59,6 +59,7 @@ from .product_identity import (
     ensure_alias_identity_fields,
     ensure_product_identity_fields,
     get_product_identity_mode,
+    identity_write_lock,
     record_decision,
     set_alias_status,
 )
@@ -2538,7 +2539,12 @@ def rebuild_product_candidates(
             _FULL_REBUILD_COUNT += 1
             _FULL_REBUILD_DONE.clear()
     try:
-        with _REBUILD_LOCK:
+        # Stesso lock di decisioni/undo/modalità: il rebuild carica,
+        # valuta e committa a blocchi senza finestre in cui una decisione
+        # umana possa essere applicata e poi sovrascritta dallo snapshot
+        # matcher. L'import incrementale durante un full resta accodato
+        # sopra, prima di qualunque attesa sul lock.
+        with identity_write_lock(db, expire=True), _REBUILD_LOCK:
             return _rebuild_product_candidates_locked(
                 db, row_ids=row_ids, invoice_ids=invoice_ids, commit=commit
             )
@@ -3031,7 +3037,15 @@ def rebuild_product_candidates_if_stale(db: Session) -> dict[str, Any]:
         and previous.get("input_signature")
         and previous.get("input_signature") == _input_signature(db, mode=mode)
     ):
-        return {**previous, "skipped": True, "stale_check": "unchanged"}
+        # La firma è calcolata fuori dal lock per non bloccare le decisioni
+        # durante la scansione. Prima di dichiarare "unchanged" rivalida
+        # modalità/report sotto lock: un cambio modalità avvenuto nel
+        # frattempo non deve far perdere il rebuild schedulato.
+        with identity_write_lock(db, expire=True):
+            current_mode = get_product_identity_mode(db)
+            current_previous = _previous_matcher_report(db)
+            if current_mode == mode and current_previous == previous:
+                return {**previous, "skipped": True, "stale_check": "unchanged"}
     return rebuild_product_candidates(db)
 
 
