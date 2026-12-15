@@ -235,7 +235,7 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
       }
       if (action === "identity_shadow_check") {
         const validation = validateIdentitySyncBatch(body, String(a.username || ""), raw.bytes);
-        return json({ ok: validation.ok, ...validation }, validation.ok ? 200 : 422);
+        return json(validation, validation.ok ? 200 : 422);
       }
       return json({ error: "Sincronizzazione identità non ancora implementata", code: "identity_sync_not_implemented", persisted: false }, 501);
     }

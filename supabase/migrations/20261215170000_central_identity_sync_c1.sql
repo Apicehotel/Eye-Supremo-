@@ -309,12 +309,14 @@ begin
       check (eye_supremo.eye_identity_summary_valid(before_summary)
              and eye_supremo.eye_identity_summary_valid(after_summary));
   end if;
-  if not exists (select 1 from pg_constraint where conname='eye_identity_decisions_source_key_check'
-                 and conrelid='eye_supremo.eye_identity_decisions'::regclass) then
-    alter table eye_supremo.eye_identity_decisions
-      add constraint eye_identity_decisions_source_key_check
-      check (source_key is null or source_key ~ '^[a-f0-9]{64}$');
-  end if;
+  -- Il check inline sulla lunghezza nella create table riceve automaticamente
+  -- questo stesso nome: va sostituito, non saltato per esistenza, altrimenti
+  -- source_key non hashato resterebbe accettato dal DB.
+  alter table eye_supremo.eye_identity_decisions
+    drop constraint if exists eye_identity_decisions_source_key_check;
+  alter table eye_supremo.eye_identity_decisions
+    add constraint eye_identity_decisions_source_key_check
+    check (source_key is null or source_key ~ '^[a-f0-9]{64}$');
   -- Alias: globale senza codice fornitore, coppia codice/normalizzata coerente,
   -- stato terminale solo con revisione > 1 (transizione, non creazione).
   if not exists (select 1 from pg_constraint where conname='eye_identity_aliases_code_check'

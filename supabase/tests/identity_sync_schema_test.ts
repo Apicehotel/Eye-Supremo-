@@ -45,6 +45,12 @@ Deno.test({ name: "identity-sync C1: schema additivo ripetibile, RLS e vincoli",
     );
     await sql.unsafe(migration);
     await sql.unsafe(migration); // Ripetibile sullo schema già aggiornato.
+    const sourceKeyCheck = await sql`
+      select pg_get_constraintdef(oid) as definition from pg_constraint
+      where conname = 'eye_identity_decisions_source_key_check'
+        and conrelid = 'eye_supremo.eye_identity_decisions'::regclass`;
+    assert(sourceKeyCheck.length === 1 && sourceKeyCheck[0].definition.includes("[a-f0-9]{64}"),
+      `Vincolo source_key hashato assente o errato: ${sourceKeyCheck[0]?.definition ?? "nessuno"}`);
 
     // Elenco esatto C1: le tabelle sessioni/limiti del test di integrazione
     // condividono il prefisso e non devono alterare questo conteggio.
