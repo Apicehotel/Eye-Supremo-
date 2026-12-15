@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, ChevronRight, Bell, Search } from "lucide-react";
 import { api, eyeApi, euro, shortDate } from "../../lib/api";
 import { InvoiceViewer, OpenInvoiceButton, type InvoiceRefTarget } from "../../components/InvoiceRef";
@@ -14,26 +14,114 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { HistoricalReportPage } from "../HistoricalReport";
 
 import {SortHeader, ariaSort, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
-import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, onlineSearchScopeText, searchOrderingLabel, registerEscapeHandler} from "../../lib/productIdentity";
+import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, onlineSearchScopeText, searchOrderingLabel, registerEscapeHandler, safeCount} from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 function DetailPreview({ detail, loading, onClose, consumerMode }: { detail: any; loading: boolean; onClose: () => void; consumerMode?: string | null }) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const [rowLimit, setRowLimit] = useState(200);
+  useEffect(() => { setRowLimit(200); }, [detail?.invoice_number, detail?.source_hash]);
   useEffect(() => { if (detail || loading) closeRef.current?.focus(); }, [detail, loading]);
   useEffect(() => {
     if (!detail && !loading) return;
-    return registerEscapeHandler(onClose);
-  }, [detail, loading, onClose]);
+    // Registrazione stabile: re-render non sposta il livello sopra
+    // un dialog nested aperto dopo (Escape chiude solo il top).
+    return registerEscapeHandler(() => onCloseRef.current());
+  }, [detail, loading]);
   if (!detail && !loading) return null;
   return (
     <article className="panel detail-panel detail-preview-panel" role="region" aria-labelledby="invoice-preview-heading">
       <div className="panel-title"><h2 id="invoice-preview-heading">Anteprima · Fattura {detail?.invoice_number || ""}</h2><button ref={closeRef} type="button" className="secondary-btn preview-close" aria-label={`Chiudi anteprima fattura ${detail?.invoice_number || ""}${detail?.supplier_name ? `, fornitore ${detail.supplier_name}` : ""}${detail?.invoice_date ? `, data ${detail.invoice_date}` : ""}`} title="Chiudi anteprima" onClick={onClose}>×</button></div>
       {loading && !detail ? <Loading label="Carico anteprima fattura…" /> : detail?.error ? <Empty title="Dettaglio non disponibile" text={detail.error} /> : detail ? <>
         <p><b>Fornitore:</b> {detail.supplier_name || "—"} · <b>Data:</b> {detail.invoice_date || "—"} · <b>Totale:</b> {euro(Number(detail.total))}</p>
-        {detail.rows?.length ? <div className="table-wrap"><table><caption className="sr-only">Righe della fattura in anteprima</caption><thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale riga</th></tr></thead><tbody>{detail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; const badge = identityBadgeText(row, consumerMode || detail.identity?.mode); return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{badge && <small className="recognized-tag">{badge}</small>}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>; })}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
+        {detail.rows?.length ? <div className="table-wrap"><table><caption className="sr-only">Righe della fattura in anteprima</caption><thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale riga</th></tr></thead><tbody>{detail.rows.slice(0, rowLimit).map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; const badge = identityBadgeText(row, consumerMode || detail.identity?.mode); return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{badge && <small className="recognized-tag">{badge}</small>}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>; })}</tbody></table>{detail.rows.length > rowLimit && <button type="button" className="secondary-btn" aria-label={`Mostra altre righe fattura, ${detail.rows.length - rowLimit} restanti`} onClick={() => setRowLimit((value) => value + 200)}>Mostra altre righe ({detail.rows.length - rowLimit} restanti)</button>}</div> : <p>Nessuna riga prodotto disponibile.</p>}
       </> : null}
     </article>
   );
 }
+
+function SupplierBreakdownLine({ label, list }: { label: string; list: any[] | undefined }) {
+  if (!list?.length) return null;
+  const shown = list.slice(0, 8);
+  return (
+    <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
+      {label}: {shown.map((entry: any) => `${entry.supplier} (${safeCount(entry.rows) ?? "?"})`).join(" · ")}
+      {list.length > shown.length ? ` · +${list.length - shown.length} altri` : ""}
+    </p>
+  );
+}
+
+/** Preview shadow centrale/locale: pagina separata, numeri legacy invariati. */
+function IdentityPreviewSection({ source, consumerMode, onOffset, onOpenDetail }: {
+  source: any;
+  consumerMode?: string | null;
+  onOffset: (offset: number) => void;
+  onOpenDetail: (id: string) => void;
+}) {
+  const total = safeCount(source?.identity_preview_total);
+  const results = Array.isArray(source?.identity_preview_results)
+    ? source.identity_preview_results : [];
+  if (consumerMode !== "shadow" || total == null || (total === 0 && !results.length)) return null;
+  const offset = safeCount(source.identity_preview_offset) ?? 0;
+  const returned = safeCount(source.identity_preview_returned) ?? results.length;
+  const nextOffset = safeCount(source.identity_preview_next_offset);
+  const hasMore = source.identity_preview_has_more === true ||
+    (nextOffset != null && offset + returned < total);
+  const unsupported = source.identity_preview_offset_supported === false;
+  return (
+    <section className="panel list-panel" aria-label="Anteprima identità separata">
+      <div className="panel-title">
+        <h2>Anteprima identità (shadow, non applicata)</h2>
+        <Status tone="warn">
+          {returned} di {total} righe would-include · offset {offset}
+          {source.identity_preview_supplier_count_would_include != null
+            ? ` · ${safeCount(source.identity_preview_supplier_count_would_include) ?? "?"} fornitori would-include` : ""}
+          {source.identity_preview_truncated ? " · anteprima paginata/troncata separatamente" : ""}
+        </Status>
+      </div>
+      <p className="muted" role="status" style={{ margin: "0 0 12px", fontSize: 13 }}>
+        Righe che sarebbero incluse se l’identità fosse attiva: risultati e totali legacy sopra restano invariati.
+        {unsupported ? ` Offset anteprima richiesto ${safeCount(source.identity_preview_offset_requested) ?? "?"} non applicato dal backend/gateway: mostrata la pagina restituita (offset ${offset}).` : ""}
+        {source.identity_preview_metadata_incoherent ? " Metadata anteprima incoerenti: breakdown ricalcolati sulla pagina restituita." : ""}
+        {source.identity_preview_offset_beyond_pool ? " Offset anteprima oltre il pool preview." : ""}
+      </p>
+      <SupplierBreakdownLine label="Fornitori anteprima" list={source.identity_preview_suppliers} />
+      <SupplierBreakdownLine label="Fornitori would-include in anteprima (non applicati)" list={source.identity_preview_suppliers_would_include} />
+      {results.length ? (
+        <div className="table-wrap">
+          <table>
+            <caption className="sr-only">Righe anteprima identità would-include, non applicate</caption>
+            <thead><tr><th scope="col">Descrizione</th><th scope="col">Data</th><th scope="col">Fornitore</th><th scope="col">Fattura</th><th scope="col">Quantità</th><th scope="col">Prezzo</th><th scope="col">Totale</th><th scope="col">Dettaglio</th></tr></thead>
+            <tbody>
+              {results.map((r: any, i: number) => {
+                const badge = identityBadgeText(r, consumerMode);
+                return (
+                  <tr key={`preview-${r.id || r.source_hash || i}-${i}`}>
+                    <td data-label="Descrizione"><b>{r.original_description || r.description || "—"}</b>{badge && <small className="recognized-tag">{badge}</small>}</td>
+                    <td data-label="Data">{shortDate(r.invoice_date || r.date)}</td>
+                    <td data-label="Fornitore">{r.supplier_name || r.supplier}</td>
+                    <td data-label="Fattura">{r.invoice_number || r.invoice}</td>
+                    <td data-label="Quantità">{r.quantity}</td>
+                    <td data-label="Prezzo">{euro(Number(r.unit_price))}</td>
+                    <td data-label="Totale"><b>{euro(Number(r.line_total ?? r.row_total))}</b></td>
+                    <td>{(r.source_hash || r.id) && <button type="button" className="secondary-btn" aria-label={`Anteprima fattura ${r.invoice_number || r.invoice || ""} da anteprima identità`} onClick={() => onOpenDetail(String(r.source_hash || r.id))}>Anteprima</button>}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : <Empty title="Nessuna riga anteprima in questa pagina" text="L’offset anteprima è oltre le righe restituite o il pool preview è vuoto." />}
+      <div className="pagination" aria-label="Paginazione anteprima identità">
+        <span>Anteprima offset {offset} · {returned} di {total}</span>
+        <button type="button" disabled={offset === 0 || unsupported} onClick={() => onOffset(Math.max(0, offset - Math.max(1, returned || 1)))}>← Anteprima precedenti</button>
+        <button type="button" disabled={!hasMore || nextOffset == null || unsupported} onClick={() => nextOffset != null && onOffset(nextOffset)}>Anteprima successive →</button>
+      </div>
+    </section>
+  );
+}
+
 
 export function Invoices() {
   const requests = useLatestRequest();
@@ -43,6 +131,7 @@ export function Invoices() {
     [remote, setRemote] = useState<any>(),
     [q, setQState] = useState(""),
     [page, setPage] = useState(0),
+    [previewOffset, setPreviewOffset] = useState(0),
     [pageSize, setPageSize] = useState(50),
     [detail, setDetail] = useState<any>(),
     [detailLoading, setDetailLoading] = useState(false),
@@ -55,11 +144,13 @@ export function Invoices() {
     [localSort, setLocalSort] = useState<{key: SortKey; direction: SortDirection}>({key: "backend", direction: "desc"});
   const setQ = (value: string) => {
     setPage(0);
+    setPreviewOffset(0);
     setQState(value);
     setDetail(undefined);
   };
   const changePageSize = (value: number) => {
     setPage(0);
+    setPreviewOffset(0);
     setPageSize(value);
     setDetail(undefined);
   };
@@ -75,11 +166,11 @@ export function Invoices() {
     } catch {if(request.current())setDetail({error:"Dettaglio non disponibile"});}
     finally { if(request.current())setDetailLoading(false); }
   }
-  const closeDetail = () => {
+  const closeDetail = useCallback(() => {
     detailRequests.cancel(); setDetailLoading(false); setDetail(undefined);
     const opener = detailOpenerRef.current;
     if (opener?.isConnected) window.setTimeout(() => opener.focus(), 0);
-  };
+  }, [detailRequests]);
   useEffect(() => {
     const request = requests.start();
     setSearching(true);
@@ -87,9 +178,9 @@ export function Invoices() {
       const options = {signal: request.signal};
       const offset = page * pageSize;
       const local = q.trim()
-        ? eyeApi<any>(`/search/live?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}`, options)
+        ? eyeApi<any>(`/search/live?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}&identity_preview_offset=${previewOffset}`, options)
         : api<any[]>(`/invoices`, options);
-      const central = eyeApi<any>(`/central/invoices?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}`, options);
+      const central = eyeApi<any>(`/central/invoices?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}&identity_preview_offset=${previewOffset}`, options);
       void Promise.allSettled([local, central]).then(([localResult, centralResult]) => {
         if (!request.current()) return;
         if (q.trim()) setLive(localResult.status === 'fulfilled' ? localResult.value : undefined);
@@ -99,8 +190,9 @@ export function Invoices() {
       });
     }, 180);
     return () => {clearTimeout(t); requests.cancel();};
-  }, [q, page, pageSize, requests]);
-  const searchTotal = Math.max(live?.total ?? 0, remote?.total ?? 0);
+  }, [q, page, pageSize, previewOffset, requests]);
+  const searchTotal = Math.max(safeCount(live?.total) ?? 0, safeCount(remote?.total) ?? 0);
+  const remoteTotal = safeCount(remote?.total) ?? 0;
   const centralHasRows = Boolean(
     remote?.items?.some((r: any) => r.original_description != null),
   );
@@ -145,10 +237,10 @@ export function Invoices() {
               <option value={150}>150</option>
             </select>
           </label>
-          {(q.trim() ? searchTotal : (remote?.total ?? 0)) > pageSize && <div className="pagination header-pagination" aria-label="Paginazione fatture">
-            <span>{page * pageSize + 1}–{Math.min((page + 1) * pageSize, q.trim() ? searchTotal : remote.total)} di {remote?.truncated ? "almeno " : ""}{q.trim() ? searchTotal : remote.total}{remote?.truncated ? " (perimetro centrale online con cap dichiarato)" : ""}</span>
+          {(q.trim() ? searchTotal : remoteTotal) > pageSize && <div className="pagination header-pagination" aria-label="Paginazione fatture">
+            <span>{page * pageSize + 1}–{Math.min((page + 1) * pageSize, q.trim() ? searchTotal : remoteTotal)} di {remote?.truncated ? "almeno " : ""}{q.trim() ? searchTotal : remoteTotal}{remote?.truncated ? " (perimetro centrale online con cap dichiarato)" : ""}</span>
             <button disabled={page === 0} onClick={() => setPage(page - 1)}>← Precedenti</button>
-            <button disabled={(page + 1) * pageSize >= (q.trim() ? searchTotal : remote.total)} onClick={() => setPage(page + 1)}>Successivi →</button>
+            <button disabled={(page + 1) * pageSize >= (q.trim() ? searchTotal : remoteTotal)} onClick={() => setPage(page + 1)}>Successivi →</button>
           </div>}
         </div>
         </div>
@@ -182,12 +274,8 @@ export function Invoices() {
               {live?.identity?.mode && live.identity.mode !== "off" ? ` Ambito identità: ${live.identity.mode === "shadow" ? "risultati e totali legacy invariati; anteprima would-include separata, incluse righe trovabili solo da alias/codice" : "solo righe affidabili nei totali affidabili dichiarati"}. ${identityCandidateCapText(live)}` : ""}
               {identitySearchCountsText(live) ? ` Conteggi: ${identitySearchCountsText(live)}.` : ""}
             </p>
-            {(() => { const scoped = live?.identity?.mode === "on" ? live.suppliers_reliable : live?.suppliers; return scoped?.length > 1 && (
-              <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
-                {live?.identity?.mode === "on" ? "Fornitori affidabili" : live?.identity?.mode === "shadow" ? "Fornitori (ambito legacy)" : "Fornitori"}: {scoped.slice(0, 8).map((s: any) => `${s.supplier} (${s.rows})`).join(" · ")}
-                {scoped.length > 8 ? ` · +${scoped.length - 8} altri` : ""}
-              </p>
-            ); })()}
+            <SupplierBreakdownLine label={live?.identity?.mode === "on" ? "Fornitori affidabili" : live?.identity?.mode === "shadow" ? "Fornitori (ambito legacy)" : "Fornitori"} list={live?.identity?.mode === "on" ? live.suppliers_reliable : live?.suppliers} />
+            {live?.identity?.mode === "shadow" && <SupplierBreakdownLine label="Fornitori would-include in anteprima (non applicati)" list={live.suppliers_would_include} />}
             {!live ? (
               <Loading />
             ) : live.results?.length ? (
@@ -256,12 +344,8 @@ export function Invoices() {
               {identitySearchCountsText(remote) ? ` Conteggi identità: ${identitySearchCountsText(remote)}.` : ""}{onlineSearchScopeText(remote) ? ` Scope conteggi/gateway: ${onlineSearchScopeText(remote)}.` : ""}
               {identityCandidateCapText(remote) ? ` ${identityCandidateCapText(remote)}` : ""}
             </p>
-            {remote?.suppliers?.length > 1 && (
-              <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
-                {remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? "Fornitori affidabili: " : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? "Fornitori che includerebbe in anteprima (non applicati): " : "Fornitori (ambito centrale): "}{(remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? remote.suppliers_would_include : remote.suppliers).slice(0, 8).map((s: any) => `${s.supplier} (${s.rows})`).join(" · ")}
-                {(() => { const scoped = remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? remote.suppliers_would_include : remote.suppliers; return scoped.length > 8 ? ` · +${scoped.length - 8} altri nell'ambito centrale` : ""; })()}
-              </p>
-            )}
+            <SupplierBreakdownLine label={remote?.identity?.mode === "on" ? "Fornitori affidabili (ambito centrale)" : remote?.identity?.mode === "shadow" ? "Fornitori legacy (ambito centrale)" : "Fornitori (ambito centrale)"} list={remote?.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote?.suppliers} />
+            {remote?.identity?.mode === "shadow" && <SupplierBreakdownLine label="Fornitori would-include in anteprima (non applicati)" list={remote.suppliers_would_include} />}
             {remote?.items?.length ? (
               <div className="table-wrap">
                 <table>
@@ -307,6 +391,7 @@ export function Invoices() {
               />
             )}
           </section>
+          <IdentityPreviewSection source={(safeCount(remote?.identity_preview_total) ?? 0) > 0 ? remote : live} consumerMode={remote?.identity?.mode || live?.identity?.mode} onOffset={setPreviewOffset} onOpenDetail={openDetail} />
           <DetailPreview detail={detail} loading={detailLoading} onClose={closeDetail} consumerMode={remote?.identity?.mode || live?.identity?.mode} />
         </>
       ) : (

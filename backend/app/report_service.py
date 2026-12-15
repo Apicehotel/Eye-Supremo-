@@ -682,6 +682,11 @@ def historical_product_report(
             "excluded_points_returned": len(excluded_identity_points),
             "excluded_points_truncated": excluded_points_total > len(excluded_identity_points),
             "excluded_points_limit": EXCLUDED_POINTS_LIMIT,
+            # total_rows/bucket identity contano entry pre-dedupe;
+            # excluded points deduplicano copie stessa occorrenza tra
+            # sorgenti. Basis dichiarata, numeri non mescolati.
+            "excluded_points_basis": "occurrence_deduped_across_sources",
+            "identity_total_rows_basis": "identity_entries_before_occurrence_dedupe",
         }
 
     def reconcile_excluded_points() -> None:
@@ -1131,12 +1136,14 @@ def historical_product_report(
             entry for entry in identity_entries
             if entry.get("_would_original") and entry.get("_price")
         ]
+        # Multiplicità anche se un UUID ha solo prezzo 0: preview=on.
         preview_uuids = {
             canonical_uuid(
                 (entry.get("identity") or {}).get("product_uuid")
                 or (entry.get("identity") or {}).get("candidate_product_uuid")
             )
-            for entry in preview_pool
+            for entry in identity_entries
+            if entry.get("_would_original")
         }
         preview_uuids.discard(None)
         preview_units: dict[str, int] = defaultdict(int)
@@ -1153,7 +1160,10 @@ def historical_product_report(
             if not entry.get("_price"):
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "invalid_price"
-                identity["label"] = "invalid_price"
+                identity["label"] = (
+                    "identity_multiple_candidates"
+                    if len(preview_uuids) > 1 else "invalid_price"
+                )
             elif len(preview_uuids) > 1:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "identity_multiple_candidates"
@@ -1178,6 +1188,21 @@ def historical_product_report(
         and point["identity"].get("reliable")
         and canonical_uuid(point["identity"].get("product_uuid"))
     }
+    # UUID qualificato con solo prezzo 0 non entra in grouped ma rende
+    # comunque ambiguo il report generico: selettore, non scelta muta.
+    declared_uuids = {
+        canonical_uuid(
+            (entry.get("identity") or {}).get("product_uuid")
+            or (entry.get("identity") or {}).get("candidate_product_uuid")
+        )
+        for entry in identity_entries
+        if entry.get("_would_original")
+        and (entry.get("identity") or {}).get("state") in {"confirmed", "auto_high"}
+        and (entry.get("identity") or {}).get("identity_state") == "confirmed"
+        and (entry.get("identity") or {}).get("product_status") == "active"
+    }
+    declared_uuids.discard(None)
+    reliable_uuids |= declared_uuids
     if mode == "on" and len(reliable_uuids) > 1:
         matches = _identity_candidate_matches(db, identity_candidates, mode, entries=identity_entries)
         for entry in identity_entries:
@@ -1196,7 +1221,14 @@ def historical_product_report(
                 match_item["identity"]["exclusion_reason"] = "identity_multiple_candidates"
                 match_item["identity"]["label"] = "identity_multiple_candidates"
                 match_item["identity"]["would_include_in_on"] = False
-        if len(matches) < 2:
+        grouped_uuids = {
+            canonical_uuid(point["identity"].get("product_uuid"))
+            for points in grouped.values() for point in points
+            if isinstance(point.get("identity"), dict)
+            and point["identity"].get("reliable")
+        }
+        grouped_uuids.discard(None)
+        if len(matches) < 2 and len(grouped_uuids) > 1:
             matches = []
             for uuid_value in sorted(reliable_uuids):
                 product = reliable_products.get(uuid_value)
@@ -1336,7 +1368,9 @@ def historical_product_report(
         summary_product = product_names[0] if product_names else query.strip()
     summary = {
         "product": summary_product,
-        "manufacturers": sorted(manufacturers),
+        "manufacturers": sorted(manufacturers)[:100],
+        "manufacturers_total": len(manufacturers),
+        "manufacturers_truncated": len(manufacturers) > 100,
         "unit": dominant_unit,
         "unit_tie_break": UNIT_TIE_BREAK,
         "initial_price": first_point["price"],
@@ -1412,7 +1446,12 @@ def historical_product_report(
         "summary": summary,
         "suppliers": supplier_blocks,
         "dates": dates,
-        "units": sorted(unit_counts),
+        "units": sorted(unit_counts)[:50],
+        "units_total": len(unit_counts),
+        "units_truncated": len(unit_counts) > 50,
+        "original_units": sorted(unit_counts)[:50],
+        "original_units_total": len(unit_counts),
+        "original_units_truncated": len(unit_counts) > 50,
         "identity": identity,
         "identity_matches": _identity_candidate_matches(db, identity_candidates, mode, entries=identity_entries) if mode != "off" else [],
         "excluded_identity_points": excluded_identity_points,
@@ -1589,7 +1628,12 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
         },
         "suppliers": blocks,
         "dates": sorted({p["date"] for p in all_points}),
-        "units": sorted(unit_counts),
+        "units": sorted(unit_counts)[:50],
+        "units_total": len(unit_counts),
+        "units_truncated": len(unit_counts) > 50,
+        "original_units": sorted(unit_counts)[:50],
+        "original_units_total": len(unit_counts),
+        "original_units_truncated": len(unit_counts) > 50,
         "identity": identity,
         "comparison_note": note,
     }

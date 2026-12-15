@@ -458,11 +458,53 @@ export function isPreviewWouldIncludeIdentity(identity?: ProductIdentity | null)
   if (identity.would_include_in_on !== true) return false;
   if (identity.exclusion_reason) return false;
   if (hasSuggestedState(identity)) return false;
+  if (identity.archived || identity.identity_archived || identity.product_status === "archived") return false;
+  if (identity.identity_state === "provisional" || identity.identity_state === "legacy") return false;
   const matchStates = [
     identity.state, identity.status, identity.match_status,
     identity.match_band, identity.band,
   ].filter((value): value is string => Boolean(value));
+  if (matchStates.some((state) => isIdentityReviewState(state))) return false;
   return matchStates.includes("confirmed") || matchStates.includes("auto_high");
+}
+
+/**
+ * Would-include locale qualificato: il solo flag non basta. Servono
+ * shadow non applicata e stato confirmed/auto_high (o aggregato
+ * mixed/multi preview coerente, o aggregato registro con soli stati
+ * qualificati). Suggested/unknown/conflict/archived/provisional/legacy
+ * con flag would-include restano dichiarazioni incoerenti, mai preview.
+ */
+export function isQualifiedWouldIncludeIdentity(identity?: ProductIdentity | null): boolean {
+  if (!identity || identity.mode !== "shadow") return false;
+  if (identity.reliable === true || identity.applied === true) return false;
+  if (identity.exclusion_reason || hasSuggestedState(identity)) return false;
+  if (isPreviewWouldIncludeIdentity(identity)) return true;
+  if (isMultiProductPreview(identity)) return true;
+  const raw = identityRawStates(identity);
+  if (raw.includes("mixed_preview")) {
+    return identity.would_include_in_on === true &&
+      !raw.some((state) => isIdentityReviewState(state));
+  }
+  const stateKeys = aggregateStateKeys(identity);
+  const allowed = ["confirmed", "auto_high", "mixed_preview", "multi_product_preview"];
+  if (stateKeys.length && stateKeys.every((key) => allowed.includes(key))) {
+    return identity.would_include_in_on === true ||
+      (typeof identity.would_include_rows === "number" &&
+        Number.isInteger(identity.would_include_rows) && identity.would_include_rows > 0);
+  }
+  // Aggregato registro senza stato singolo (copertura DataHealth):
+  // qualificato solo se dichiara righe would-include e nessun conteggio
+  // di stati non qualificati è presente.
+  if (raw.length || stateKeys.length) return false;
+  if (identity.would_include_in_on === false) return false;
+  // Shape slim/aggregata senza stato singolo: qualificata solo con
+  // would_be+would_include espliciti o conteggi aggregati preview.
+  if (identity.would_include_in_on === true && identity.would_be_reliable === true) return true;
+  const wouldRows = finiteCount(identity.would_include_rows);
+  if (wouldRows != null && wouldRows > 0) return true;
+  const includedRows = finiteCount(identity.included_rows);
+  return Boolean(includedRows && identity.excluded_are_preview);
 }
 
 function distinctUuids(values?: Array<string | null | undefined>): string[] {
@@ -565,15 +607,12 @@ export function isProposedIdentity(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode === "off") return false;
   if (isMultiProductReliable(identity) || isMultiProductPreview(identity)) return false;
   if (hasSuggestedState(identity)) return true;
-  if (identity.mode === "shadow" && identity.would_include_in_on === true &&
-      identity.reliable !== true && hasRawState(identity, ["confirmed", "auto_high"])) {
-    return false;
-  }
+  if (isQualifiedWouldIncludeIdentity(identity)) return false;
   if (identity.proposed) return true;
   if (hasRawState(identity, ["auto_high"]) && !isAppliedReliableIdentity(identity)) return true;
   const candidate = identity.candidate_product_uuid;
   if (candidate && candidate !== identity.product_uuid && identity.reliable !== true &&
-      !(identity.mode === "shadow" && identity.would_include_in_on === true)) return true;
+      !isQualifiedWouldIncludeIdentity(identity)) return true;
   return false;
 }
 
@@ -600,9 +639,7 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
     if (identity.mode === "on" && identity.reliable === true &&
         identity.applied !== false && identity.would_include_in_on !== false &&
         !identity.exclusion_reason) return "mixed_reliable";
-    if (identity.mode === "shadow" && identity.would_include_in_on === true &&
-        identity.reliable !== true && identity.applied !== true &&
-        !identity.exclusion_reason) return "mixed_preview";
+    if (isQualifiedWouldIncludeIdentity(identity)) return "mixed_preview";
     return "mixed";
   }
   if (raw.includes("mixed") || raw.includes("identity_mixed")) return "mixed";
@@ -632,7 +669,7 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
       : "suggested";
   }
   if (raw.includes("auto_high") && !isAppliedReliableIdentity(identity)) {
-    return identity.mode === "shadow" && identity.would_include_in_on === true
+    return isQualifiedWouldIncludeIdentity(identity)
       ? "auto_high"
       : "proposed_auto_high";
   }
@@ -651,10 +688,10 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
 export function identityStateLabelFor(identity?: ProductIdentity | null): string {
   const state = identityDisplayState(identity);
   if (state === "auto_high" && isAppliedReliableIdentity(identity)) return "Automatico affidabile";
-  if (state === "auto_high" && identity?.mode === "shadow" && identity.would_include_in_on === true) {
+  if (state === "auto_high" && isQualifiedWouldIncludeIdentity(identity)) {
     return "Automatico in anteprima · non applicato";
   }
-  if (state === "confirmed" && identity?.mode === "shadow" && identity.would_include_in_on === true) {
+  if (state === "confirmed" && isQualifiedWouldIncludeIdentity(identity)) {
     return "Confermato in anteprima · non applicato";
   }
   if ((state === "confirmed" || state === "auto_high") && identity?.producer_mode === "shadow" &&
@@ -671,7 +708,7 @@ export function identityStateLabelFor(identity?: ProductIdentity | null): string
       (identity.applied === false || identity.would_include_in_on === false ||
        identity.exclusion_reason ||
        (identity.mode === "on" && identity.reliable === false) ||
-       (identity.mode === "shadow" && identity.would_include_in_on !== true &&
+       (identity.mode === "shadow" && !isQualifiedWouldIncludeIdentity(identity) &&
         identity.reliable !== true && identity.producer_mode !== "on"))) {
     return "Confermato dichiarato · non incluso · da verificare";
   }
@@ -819,10 +856,13 @@ export function identityReliabilityLabel(identity?: ProductIdentity | null): str
   if (identity?.mode === "shadow") {
     // Would-include coerente col badge: mai "affidabile/inclusa" in shadow,
     // mai effetto economico; suggested resta proposta esclusa.
-    if (wouldInclude === true && !suggested) {
+    if (isQualifiedWouldIncludeIdentity(identity)) {
       return "sarebbe inclusa se l’identità fosse attiva · ora non applicata, numeri invariati";
     }
     if (suggested) return "proposta non applicata · esclusa dai confronti affidabili";
+    if (wouldInclude === true) {
+      return "would-include dichiarato ma stato non qualificato · non applicata, da verificare";
+    }
     if (wouldInclude === false) return "non applicata · non sarebbe inclusa se l’identità fosse attiva";
     return "inclusione solo dichiarata in anteprima · non applicata";
   }
@@ -853,11 +893,19 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
     // Off legacy: solo se il payload dichiara una preview would-include
     // (diagnostica) la si dichiara come tale, numeri legacy invariati.
     const previewParts: string[] = [identityModeLabel(identity.mode)];
-    if (identity.would_include_rows != null && Number.isFinite(Number(identity.would_include_rows))) {
-      previewParts.push(`anteprima dichiarata: includerebbe ${identity.would_include_rows} righe se attivata, numeri legacy invariati`);
+    const offStateKeys = aggregateStateKeys(identity);
+    const offQualified = !offStateKeys.length ||
+      offStateKeys.every((key) => ["confirmed", "auto_high", "mixed_preview", "multi_product_preview"].includes(key));
+    if (identity.would_include_rows != null) {
+      const rows = finiteCount(identity.would_include_rows);
+      previewParts.push(rows != null && offQualified
+        ? `anteprima dichiarata: includerebbe ${rows} righe se attivata, numeri legacy invariati`
+        : "anteprima would-include dichiarata ma incoerente/non qualificata, numeri legacy invariati");
     }
-    if (identity.would_exclude_rows) {
-      previewParts.push(`escluderebbe ${identity.would_exclude_rows} righe se attivata`);
+    if (identity.would_exclude_rows != null) {
+      const rows = finiteCount(identity.would_exclude_rows);
+      if (rows) previewParts.push(`escluderebbe ${rows} righe se attivata`);
+      else if (rows == null) previewParts.push("righe che escluderebbe dichiarate incoerenti");
     }
     return previewParts.join(" · ");
   }
@@ -868,19 +916,34 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
   if (proposed) {
     parts.push(`${identityStateLabelFor(identity)} · proposta esclusa dai confronti affidabili`);
   }
-  const proposedRows = reliability.suggested_rows ?? reliability.proposed_rows ?? reliability.suggested_auto_high_rows;
+  const proposedRowsRaw = reliability.suggested_rows ?? reliability.proposed_rows ?? reliability.suggested_auto_high_rows;
+  const proposedRows = finiteCount(proposedRowsRaw);
   if (proposedRows) {
     parts.push(`${proposedRows} righe suggerite/proposte escluse`);
+  } else if (proposedRowsRaw != null && proposedRows == null) {
+    parts.push("conteggio righe suggerite/proposte incoerente");
   }
   const includedRows = preview
     ? reliability.would_include_rows ?? reliability.included_rows
     : reliability.included_rows;
-  if (includedRows != null && Number.isFinite(Number(includedRows))) {
+  const includedCount = finiteCount(includedRows);
+  const previewQualified = !preview || isQualifiedWouldIncludeIdentity(identity) ||
+    isQualifiedWouldIncludeIdentity(reliability) ||
+    // Aggregato registro: conteggi confirmed/auto_high coerenti col totale.
+    (finiteCount(reliability.confirmed_rows) != null &&
+      finiteCount(reliability.auto_high_rows) != null &&
+      includedCount != null &&
+      Number(reliability.confirmed_rows) + Number(reliability.auto_high_rows) === includedCount);
+  if (includedRows != null && includedCount != null) {
     parts.push(
       preview
-        ? `includerebbe ${includedRows} righe se attivata`
-        : `${includedRows} righe affidabili incluse`,
+        ? previewQualified
+          ? `includerebbe ${includedCount} righe se attivata`
+          : `would-include dichiarato ${includedCount} righe ma stato non qualificato · non applicato, da verificare`
+        : `${includedCount} righe affidabili incluse`,
     );
+  } else if (includedRows != null && includedCount == null) {
+    parts.push("conteggio righe incluse/would-include incoerente");
   } else if (identity.would_include_in_on != null || identity.would_be_reliable != null || identity.reliable != null) {
     const label = identityReliabilityLabel(identity);
     // Niente duplicazione suggested/proposta: già detta sopra.
@@ -893,37 +956,65 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
   const excludedRows = preview
     ? reliability.would_exclude_rows ?? reliability.excluded_rows
     : reliability.excluded_rows;
-  if (excludedRows && Number.isFinite(Number(excludedRows))) {
+  const excludedCount = finiteCount(excludedRows);
+  if (excludedCount) {
     parts.push(
-      `${preview ? "escluderebbe" : "escluse"} ${excludedRows} righe (${formatEuro(reliability.excluded_absolute_spend_eur)})`,
+      `${preview ? "escluderebbe" : "escluse"} ${excludedCount} righe (${formatEuro(reliability.excluded_absolute_spend_eur)})`,
     );
+  } else if (excludedRows != null && excludedCount == null) {
+    parts.push("conteggio righe escluse incoerente");
   }
   if (hasUnverifiedFallback(identity)) {
     parts.push(preview ? "fallback non verificato dichiarato" : "attenzione: fallback non verificato");
   }
-  if (identity.open_review_cases) {
-    parts.push(`${identity.open_review_cases} casi da verificare`);
+  const openCases = finiteCount(identity.open_review_cases);
+  if (openCases) parts.push(`${openCases} casi da verificare`);
+  else if (identity.open_review_cases != null && openCases == null) {
+    parts.push("conteggio casi da verificare incoerente");
   }
   const proposedKey = proposedKeyText(identity);
   if (proposedKey) parts.push(proposedKey);
   return parts.join(" · ");
 }
 
-/** proposed_key/proposed_keys backend, se presenti, dichiarati in UI. */
+/**
+ * canonical_names valido solo come list[str] non vuote: una stringa o
+ * una lista mista è metadata incoerente (null), mai iterata carattere
+ * per carattere né unita in UI/azioni.
+ */
+export function validatedCanonicalNames(value: unknown): string[] | null {
+  if (value == null) return [];
+  if (!Array.isArray(value)) return null;
+  if (value.some((name) => typeof name !== "string" || !name.trim())) return null;
+  return [...new Set(value.map((name) => name.trim()))];
+}
+
+/** proposed_key/proposed_keys backend, se presenti, dichiarati in UI (slim). */
 export function proposedKeyText(source: any): string {
   if (!source || typeof source !== "object") return "";
   const identity = source.identity && typeof source.identity === "object" ? source.identity : {};
+  const rawLists = [source.proposed_keys, identity.proposed_keys]
+    .filter((value) => value != null);
+  const malformed = rawLists.some((value) => !Array.isArray(value) ||
+    value.some((key: unknown) => typeof key !== "string" || !key.trim())) ||
+    [source.proposed_key, identity.proposed_key]
+      .some((key) => key != null && (typeof key !== "string" || !key.trim()));
   const keys = [...new Set([
     ...(Array.isArray(source.proposed_keys) ? source.proposed_keys : []),
     ...(Array.isArray(identity.proposed_keys) ? identity.proposed_keys : []),
     source.proposed_key,
     identity.proposed_key,
-  ].filter((key): key is string => typeof key === "string" && Boolean(key.trim())))];
-  if (!keys.length) return "";
+  ].filter((key): key is string => typeof key === "string" && Boolean(key.trim()))
+    .map((key) => key.trim()))];
+  if (!keys.length) return malformed ? "chiavi proposte dichiarate incoerenti" : "";
+  const shown = keys.slice(0, 5).map((key) =>
+    key.length > 120 ? `${key.slice(0, 117)}…` : key);
+  const extra = keys.length > shown.length ? ` · +${keys.length - shown.length} altre chiavi proposte` : "";
   const mixed = source.proposed_key_mixed || identity.proposed_key_mixed || keys.length > 1;
-  return mixed
-    ? `chiavi proposte miste: ${keys.join(", ")}`
-    : `chiave proposta: ${keys[0]}`;
+  const text = mixed
+    ? `chiavi proposte miste: ${shown.join(", ")}${extra}`
+    : `chiave proposta: ${shown[0]}${extra}`;
+  return malformed ? `${text} · altre chiavi proposte dichiarate incoerenti` : text;
 }
 
 /**
@@ -1057,11 +1148,14 @@ export function identityUuidText(item: any, identity?: ProductIdentity | null): 
     ...(item?.candidate_product_uuids || []), ...(effective?.candidate_product_uuids || []),
     ...(item?.proposed_product_uuids || []), ...(effective?.proposed_product_uuids || []),
   ].filter(Boolean))];
+  const shownUuids = uuids.slice(0, 10);
+  const extraUuids = uuids.length > shownUuids.length
+    ? ` · +${uuids.length - shownUuids.length} altri UUID` : "";
   if (effective && isMultiProductReliable(effective)) {
-    return uuids.length ? `UUID ${uuids.join(", ")}` : "";
+    return uuids.length ? `UUID ${shownUuids.join(", ")}${extraUuids}` : "";
   }
   if (effective && isMultiProductPreview(effective)) {
-    return uuids.length ? `UUID candidati ${uuids.join(", ")}` : "";
+    return uuids.length ? `UUID candidati ${shownUuids.join(", ")}${extraUuids}` : "";
   }
   const productUuid = item?.product_uuid || item?.uuid || effective?.product_uuid || "";
   const candidateUuid = item?.candidate_product_uuid || effective?.candidate_product_uuid || "";
@@ -1125,8 +1219,10 @@ export function identityCsvValues(
       : canonicalText.replace(/^canonico: /, ""),
     effectiveIdentity ? [identityStateLabelFor(effectiveIdentity), proposedKeyText(item) || proposedKeyText(effectiveIdentity)].filter(Boolean).join(" · ") : "",
     effectiveIdentity ? identityReliabilityLabel(effectiveIdentity) : "",
-    multiReliable && multiUuids.length ? multiUuids.join(", ")
-      : multiPreview && multiUuids.length ? `candidati: ${multiUuids.join(", ")}`
+    multiReliable && multiUuids.length
+      ? `${multiUuids.slice(0, 10).join(", ")}${multiUuids.length > 10 ? ` · +${multiUuids.length - 10} altri UUID` : ""}`
+      : multiPreview && multiUuids.length
+        ? `candidati: ${multiUuids.slice(0, 10).join(", ")}${multiUuids.length > 10 ? ` · +${multiUuids.length - 10} altri UUID candidati` : ""}`
       : uuidText.replace(/^UUID candidato /, "candidato: ")
           .replace(/^UUID dichiarato non applicato /, "dichiarato non applicato: ")
           .replace(/^UUID /, ""),
@@ -1545,7 +1641,19 @@ export function centralContractIdentity(row: any, currentMode?: string | null): 
     (contract.supplier_codes == null ||
       (Array.isArray(contract.supplier_codes) &&
         contract.supplier_codes.every((code: unknown) =>
-          typeof code === "string" && Boolean(code.trim())))),
+          typeof code === "string" && Boolean(code.trim())))) &&
+    // Liste arricchite: solo list[str] (canonical_names/proposed_keys)
+    // e list[UUID] proposte; shape mista = contratto incoerente.
+    validatedCanonicalNames(contract.canonical_names) != null &&
+    (contract.proposed_keys == null ||
+      (Array.isArray(contract.proposed_keys) &&
+        contract.proposed_keys.every((key: unknown) =>
+          typeof key === "string" && Boolean(key.trim())))) &&
+    (contract.proposed_key == null ||
+      (typeof contract.proposed_key === "string" && Boolean(contract.proposed_key.trim()))) &&
+    (contract.proposed_product_uuids == null ||
+      (Array.isArray(contract.proposed_product_uuids) &&
+        contract.proposed_product_uuids.every((uuid: unknown) => canonicalUuid(uuid)))),
   );
   const matchStatus = typeof contract.match_status === "string" ? contract.match_status : "";
   const matchBand = typeof contract.match_band === "string" ? contract.match_band : "";
@@ -1673,7 +1781,15 @@ export function centralContractIdentity(row: any, currentMode?: string | null): 
     candidate_canonical_name: declaredCandidateName,
     supplier_code: typeof contract.supplier_code === "string" ? contract.supplier_code : null,
     supplier_codes: contractValid && Array.isArray(contract.supplier_codes)
-      ? contract.supplier_codes : undefined,
+      ? contract.supplier_codes.slice(0, 20) : undefined,
+    canonical_names: contractValid
+      ? (validatedCanonicalNames(contract.canonical_names) || []).slice(0, 20) : undefined,
+    proposed_key: contractValid && typeof contract.proposed_key === "string"
+      ? contract.proposed_key : undefined,
+    proposed_keys: contractValid && Array.isArray(contract.proposed_keys)
+      ? contract.proposed_keys.slice(0, 20) : undefined,
+    proposed_product_uuids: contractValid && Array.isArray(contract.proposed_product_uuids)
+      ? contract.proposed_product_uuids.slice(0, 20) : undefined,
     exclusion_reason: wouldInclude ? null : reasonForState(state),
     source: "central_contract",
   };
@@ -1810,6 +1926,12 @@ export function identityScopeLabel(scope?: string | null): string {
     fetched_deduped_before_limit: "perimetro scaricato e deduplicato prima del limite di pagina",
     fetched_before_limit: "perimetro scaricato prima del limite di pagina",
     fetched_cap_before_pagination: "perimetro scaricato con cap prima della paginazione",
+    fetched_pool: "perimetro scaricato dal gateway",
+    fetched_pool_empty: "perimetro scaricato vuoto",
+    fetched_pool_page_items_only: "solo voci pagina del perimetro scaricato",
+    loaded_pages: "pagine backend caricate accumulate",
+    identity_preview_page: "pagina anteprima identità separata",
+    returned_preview_page: "solo pagina anteprima restituita",
     full_cache: "intera cache locale",
     "full-cache": "intera cache locale",
     central_online_page_cap: "centrale online, perimetro con cap dichiarato",
@@ -1965,10 +2087,20 @@ export function catalogPageMetaText(
   const source = catalogSourceLabel(meta);
   if (source) text += ` · sorgente ${source}`;
   const centralTotal = finiteCount(meta.central_total);
+  const centralBasis = typeof meta.central_total_basis === "string" && meta.central_total_basis
+    ? meta.central_total_basis === "online_rpc_total"
+      ? "totale RPC online dichiarato"
+      : meta.central_total_basis === "online_total_malformed"
+        ? "totale online malformato, non usato"
+        : italianCodeLabel(meta.central_total_basis).toLowerCase()
+    : "";
   if (centralTotal != null && centralTotal !== poolTotal) {
     text += centralTotal < poolTotal
       ? ` · totale centrale dichiarato ${centralTotal} (inferiore al pool: metadata incoerenti)`
       : ` · totale centrale dichiarato ${centralTotal}`;
+    if (centralBasis) text += ` (base: ${centralBasis})`;
+  } else if (centralTotal != null && centralBasis) {
+    text += ` · totale centrale ${centralTotal} (base: ${centralBasis})`;
   } else if (meta.central_total != null && centralTotal == null) {
     text += " · totale centrale dichiarato incoerente";
   }
@@ -1999,14 +2131,112 @@ export function catalogPageMetaText(
     text += ` · base totale: ${italianCodeLabel(meta.total_basis).toLowerCase()}`;
   }
   const limit = finiteCount(meta.limit);
-  if (limit != null) {
+  const fetchLimit = finiteCount(meta.fetch_limit);
+  if (limit != null || fetchLimit != null) {
     const backendReturned = finiteCount(meta.returned);
-    text += ` · voci caricate ${loaded} (limite richiesta ${limit}${backendReturned != null && backendReturned !== loaded ? `, restituite backend ${backendReturned}` : ""})`;
+    text += ` · voci caricate ${loaded} (${limit != null ? `limite richiesta ${limit}` : "limite richiesta non dichiarato"}${fetchLimit != null && fetchLimit !== limit ? `, limite fetch ${fetchLimit}` : ""}${backendReturned != null && backendReturned !== loaded ? `, restituite backend ${backendReturned}` : ""})`;
   }
-  if (loaded > poolTotal && poolTotal > 0 && !truncated) {
-    text += " · voci caricate oltre il totale pool: metadata incoerenti";
+  const incoherent: string[] = [];
+  if (meta.metadata_incoherent === true) incoherent.push("metadata dichiarati incoerenti");
+  if (meta.pool_total != null && finiteCount(meta.pool_total) == null) incoherent.push("pool_total");
+  if (meta.pool_total != null && finiteCount(meta.pool_total) != null &&
+      finiteCount(meta.total) != null && finiteCount(meta.pool_total) !== finiteCount(meta.total) &&
+      meta.total_is_pool !== false) incoherent.push("total diverso da pool_total");
+  if (loaded > poolTotal && poolTotal > 0 && !truncated) incoherent.push("voci caricate oltre il totale pool");
+  if (poolTotal === 0 && (loaded > 0 || safeReturned > 0)) incoherent.push("pool zero con voci caricate");
+  if (limit === 0 && (loaded > 0 || safeReturned > 0)) incoherent.push("limite zero con voci restituite");
+  if (fetchLimit != null && loaded > fetchLimit) incoherent.push("voci caricate oltre il limite fetch");
+  if (meta.returned != null && finiteCount(meta.returned) == null) incoherent.push("returned");
+  if (meta.next_offset != null && nextOffset == null) incoherent.push("next_offset");
+  const skip = finiteCount(meta.skip) ?? finiteCount(meta.offset);
+  if (nextOffset != null && skip != null && nextOffset <= skip) incoherent.push("next_offset non avanzante");
+  if (meta.has_more === true && nextOffset == null && meta.has_more_unknown !== true) {
+    incoherent.push("has_more senza next_offset");
   }
+  if (meta.has_more === false && nextOffset != null) incoherent.push("next_offset con has_more falso");
+  if (meta.beyond_fetched === true && !beyondPool) {
+    text += " · pagina oltre il perimetro scaricato (non necessariamente oltre il pool)";
+  }
+  if (meta.has_more_unknown === true) {
+    text += " · altre voci oltre il perimetro possibili ma non dichiarate";
+  }
+  if (incoherent.length) text += ` · metadata incoerenti (${[...new Set(incoherent)].join(", ")})`;
   return text;
+}
+
+export const ONLINE_CATALOG_FETCH_CAP = 500;
+
+/** Fetch online per raggiungere skip+limit senza superare il cap RPC. */
+export function onlineCatalogFetchLimit(limit: unknown, skip: unknown): number {
+  const safeLimit = Math.max(1, Math.min(finiteCount(limit) || 200, ONLINE_CATALOG_FETCH_CAP));
+  const safeSkip = finiteCount(skip) ?? 0;
+  return Math.min(ONLINE_CATALOG_FETCH_CAP, safeSkip + safeLimit);
+}
+
+/**
+ * Shaping catalogo online: skip raggiunto fetchando skip+limit (cap
+ * 500), overcap tagliato e dichiarato, totale malformato mai usato,
+ * central_total con base dichiarata, beyond_fetched distinto da
+ * beyond_pool, has_more_unknown quando il totale non è noto.
+ */
+export function shapeOnlineCatalogPage(data: any, options: { limit: unknown; skip: unknown }): any {
+  const limit = Math.max(1, Math.min(finiteCount(options.limit) || 200, ONLINE_CATALOG_FETCH_CAP));
+  const skip = finiteCount(options.skip) ?? 0;
+  const fetchLimit = onlineCatalogFetchLimit(limit, skip);
+  const rawItems = Array.isArray(data?.items) ? data.items : [];
+  const objectItems = rawItems.filter((item: any) => item && typeof item === "object");
+  let metadataIncoherent = objectItems.length !== rawItems.length || objectItems.length > fetchLimit;
+  const loadedItems = objectItems.slice(0, fetchLimit);
+  const loaded = loadedItems.length;
+  const items = loadedItems.slice(skip, skip + limit);
+  const centralTotalRaw = data?.total;
+  const centralTotal = finiteCount(centralTotalRaw);
+  if (centralTotalRaw != null && centralTotal == null) metadataIncoherent = true;
+  if (centralTotal != null && centralTotal < loaded) metadataIncoherent = true;
+  const capReached = loaded >= ONLINE_CATALOG_FETCH_CAP;
+  const fetchTruncated = Boolean(
+    (centralTotal != null && centralTotal > loaded) ||
+    (centralTotal == null && capReached),
+  );
+  const paginationCapped = Boolean(fetchTruncated && capReached);
+  const hasMoreLoaded = skip + items.length < loaded;
+  const hasMoreUnknown = Boolean(!hasMoreLoaded && fetchTruncated);
+  const beyondPool = Boolean(
+    (centralTotal != null && skip >= centralTotal && (centralTotal > 0 || skip > 0)) ||
+    (centralTotal == null && !fetchTruncated && loaded > 0 && skip >= loaded),
+  );
+  return {
+    items,
+    total: loaded,
+    pool_total: loaded,
+    returned: items.length,
+    loaded,
+    skip,
+    offset: skip,
+    limit,
+    source: typeof data?.source === "string" && data.source ? data.source : "supabase-online",
+    pool_sources: data?.pool_sources || data?.sources,
+    fetch_limit: fetchLimit,
+    fetch_cap: ONLINE_CATALOG_FETCH_CAP,
+    fetch_truncated: fetchTruncated,
+    truncated: fetchTruncated,
+    total_truncated: fetchTruncated,
+    total_is_pool: true,
+    central_total: centralTotal,
+    central_total_basis: centralTotal != null
+      ? (typeof data?.central_total_basis === "string" && data.central_total_basis
+        ? data.central_total_basis : "online_rpc_total")
+      : centralTotalRaw != null ? "online_total_malformed" : "online_total_not_declared",
+    total_basis: "online_page_only",
+    has_more: hasMoreLoaded,
+    has_more_unknown: hasMoreUnknown || undefined,
+    next_offset: hasMoreLoaded ? skip + items.length : null,
+    beyond_pool: beyondPool,
+    beyond_fetched: skip >= loaded && loaded > 0 && !beyondPool,
+    pagination_capped: paginationCapped,
+    max_reachable: paginationCapped ? ONLINE_CATALOG_FETCH_CAP : null,
+    metadata_incoherent: metadataIncoherent || undefined,
+  };
 }
 
 function productReferenceParts(item: any): string[] {
@@ -2033,8 +2263,11 @@ function productReferenceParts(item: any): string[] {
     item?.supplier_code || item?.code || "";
   if (codes) parts.push(`codice fornitore ${codes}`);
   if (finiteCount(item?.purchases) != null) parts.push(`${item.purchases} acquisti`);
-  if (Array.isArray(item?.canonical_names) && item.canonical_names.length > 1) {
-    parts.push(`nomi uniti ${item.canonical_names.join(", ")}`);
+  const canonicalNames = validatedCanonicalNames(item?.canonical_names);
+  if (canonicalNames == null) parts.push("nomi uniti dichiarati incoerenti");
+  else if (canonicalNames.length > 1) {
+    const shown = canonicalNames.slice(0, 5);
+    parts.push(`nomi uniti ${shown.join(", ")}${canonicalNames.length > shown.length ? ` · +${canonicalNames.length - shown.length} altri` : ""}`);
   }
   return parts;
 }
@@ -2077,6 +2310,14 @@ const LEGAL_TOKENS = new Set([
 
 function normalizeSupplierText(name: unknown): string {
   return String(name || "")
+    // ß/legature: casefold backend (ß->ss), NFKD da solo non le espande.
+    .replace(/ß/g, "ss").replace(/ẞ/g, "ss")
+    .replace(/æ/g, "ae").replace(/Æ/g, "ae")
+    .replace(/œ/g, "oe").replace(/Œ/g, "oe")
+    .replace(/ø/g, "o").replace(/Ø/g, "o")
+    .replace(/đ/g, "d").replace(/Đ/g, "d")
+    .replace(/ł/g, "l").replace(/Ł/g, "l")
+    .replace(/þ/g, "th").replace(/Þ/g, "th")
     .normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
     .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
 }
@@ -2250,22 +2491,54 @@ export function orderOnlineSearchEntries<T extends { item: any; identity: Produc
 const finiteCount = (value: unknown): number | null =>
   typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 
+/** Conteggio sanificato per UI: Infinity/stringhe/negativi/float => null. */
+export function safeCount(value: unknown): number | null {
+  return finiteCount(value);
+}
+
 const KNOWN_COUNTS_SCOPES = new Set([
   "returned_page", "page_items_only", "fetched_cap_before_pagination",
   "fetched_deduped_before_limit", "fetched_before_limit", "full_cache",
-  "central_online_page_cap", "central_online_fetched_cap",
+  "full-cache", "central_online_page_cap", "central_online_fetched_cap",
+  "fetched_pool", "fetched_pool_empty", "fetched_pool_page_items_only",
   "supplier_period_loaded", "distinct_articles", "supplier", "global",
+  "loaded_pages", "identity_preview_page", "returned_preview_page",
+]);
+// Scope pertinenti ai conteggi righe ricerca: fetched = solo perimetro
+// scaricato (mai più ampio), full_cache = unico scope più ampio
+// ammesso. Scope articoli/fornitore/globale/pagina non autorizzano
+// conteggi wider: fallback fetched + metadata_incoherent.
+const FETCHED_COUNTS_SCOPES = new Set([
+  "fetched_cap_before_pagination", "fetched_deduped_before_limit",
+  "fetched_before_limit", "central_online_page_cap",
+  "central_online_fetched_cap", "fetched_pool", "fetched_pool_empty",
+]);
+const WIDER_COUNTS_SCOPES = new Set(["full_cache", "full-cache"]);
+const ONLINE_STATE_KEYS = new Set([
+  "confirmed", "auto_high", "suggested", "suggested_high",
+  "suggested_medium", "suggested_low", "suggested_auto_high",
+  "identity_suggested_auto_high", "unknown", "unmatched",
+  "identity_unknown", "conflict", "identity_conflict", "rejected",
+  "identity_rejected", "legacy_unknown", "identity_legacy_unknown",
+  "provisional", "legacy", "archived", "identity_archived", "mixed",
+  "identity_mixed", "mixed_reliable", "mixed_preview",
+  "multi_product_reliable", "multi_product_preview",
+  "multiple_candidates", "identity_multiple_candidates",
+  "central_identity_unverified",
 ]);
 
 /**
  * Shaping ricerca online su perimetro scaricato dichiarato (cap 500):
  * valida contratti col modo consumatore gateway (assente = fail-closed
  * sconosciuto, ordine legacy, nessun reliable/would), ordina per
- * tier/diversificazione in `on` PRIMA di limit+offset reali, conteggi
- * sul perimetro scaricato (scope gateway più ampio solo se coerente),
- * fornitori uniti per forma societaria, fetched vs totale dichiarato
- * distinti e sanificati (fetched>cap tagliato al cap, totale<fetched
- * dichiarato incoerente).
+ * tier/diversificazione in `on` PRIMA di limit+offset reali.
+ * Conteggi/breakdown/stati gateway accettati solo con scope pertinente
+ * e cross-check completo contro fetched/totale/modalità: qualsiasi
+ * incoerenza => fallback integrale sul fetched + metadata_incoherent.
+ * Preview shadow separata e paginabile con identity_preview_offset:
+ * se il gateway non applica l'offset richiesto lo dichiara, senza
+ * fingere la pagina; senza campi preview la pagina è derivata dalle
+ * righe would-include del perimetro scaricato.
  */
 export function shapeOnlineSearchResult(options: {
   fetched: any[];
@@ -2273,18 +2546,23 @@ export function shapeOnlineSearchResult(options: {
   limit: number;
   offset: number;
   fetchCap?: number;
+  identityPreviewOffset?: number;
+  identityPreviewLimit?: number;
 }): any {
   const gateway = options.gateway || {};
   const fetchCap = Math.max(1, Math.min(
     finiteCount(options.fetchCap) || ONLINE_SEARCH_FETCH_CAP, ONLINE_SEARCH_FETCH_CAP));
   const limit = Math.max(1, finiteCount(options.limit) || 50);
   const offset = finiteCount(options.offset) ?? 0;
-  const returnedRows = (options.fetched || []).filter(
+  const previewLimit = Math.max(1, finiteCount(options.identityPreviewLimit) || limit);
+  const previewOffsetRequested = finiteCount(options.identityPreviewOffset) ?? 0;
+  const rawRows = Array.isArray(options.fetched) ? options.fetched : [];
+  const returnedRows = rawRows.filter(
     (item) => item && typeof item === "object");
   const fetchedReturned = returnedRows.length;
   const fetched = returnedRows.slice(0, fetchCap);
   const fetchedCount = fetched.length;
-  let metadataIncoherent = fetchedReturned > fetchCap;
+  let metadataIncoherent = fetchedReturned > fetchCap || returnedRows.length !== rawRows.length;
   const gatewayMode = ["off", "shadow", "on"].includes(gateway.identity?.mode)
     ? gateway.identity.mode
     : ["off", "shadow", "on"].includes(gateway.mode) ? gateway.mode : null;
@@ -2321,89 +2599,305 @@ export function shapeOnlineSearchResult(options: {
       stateCounts[entry.identity.state] = (stateCounts[entry.identity.state] || 0) + 1;
     }
   }
+  const fetchedSuppliers = supplierBreakdownNormalized(fetched);
+  const fetchedSuppliersReliable = supplierBreakdownNormalized(
+    reliableEntries.map((entry) => entry.item));
+  const fetchedSuppliersWould = supplierBreakdownNormalized(
+    wouldEntries.map((entry) => entry.item));
   const totalDeclaredRaw = finiteCount(gateway.total_declared) ?? finiteCount(gateway.total);
   if ((gateway.total != null && finiteCount(gateway.total) == null) ||
-      (gateway.total_declared != null && finiteCount(gateway.total_declared) == null)) {
+      (gateway.total_declared != null && finiteCount(gateway.total_declared) == null) ||
+      (gateway.total != null && gateway.total_declared != null &&
+        finiteCount(gateway.total) !== finiteCount(gateway.total_declared))) {
     metadataIncoherent = true;
   }
   let totalDeclared = totalDeclaredRaw ?? fetchedCount;
   if (totalDeclared < fetchedCount) {
-    // Totale dichiarato inferiore allo scaricato: incoerente, mai usato
-    // per troncare conteggi/paginazione sotto il perimetro reale.
     metadataIncoherent = true;
     totalDeclared = fetchedCount;
   }
-  const bound = Math.max(totalDeclared, fetchedCount);
-  const gatewayScopeRaw = typeof gateway.counts_scope === "string" ? gateway.counts_scope
-    : typeof gateway.identity?.counts_scope === "string" ? gateway.identity.counts_scope
-    : typeof gateway.scope === "string" ? gateway.scope : null;
+  const gatewayScopeRaw = [
+    gateway.counts_scope, gateway.identity?.counts_scope,
+    gateway.counts_basis, gateway.identity?.counts_basis,
+    gateway.identity?.ordering_scope, gateway.scope,
+  ].find((value) => typeof value === "string" && value) as string | undefined;
   const gatewayScope = gatewayScopeRaw && KNOWN_COUNTS_SCOPES.has(gatewayScopeRaw)
     ? gatewayScopeRaw : null;
   if (gatewayScopeRaw && !gatewayScope) metadataIncoherent = true;
-  const broaderScope = Boolean(gatewayScope &&
-    !["returned_page", "page_items_only"].includes(gatewayScope));
-  // Conteggi/breakdown gateway più ampi accettati solo se coerenti con
-  // modalità, totale e perimetro; altrimenti ricaduta sul fetched.
-  const gatewayCount = (value: unknown): number | null => {
-    const count = finiteCount(value);
-    if (value != null && count == null) metadataIncoherent = true;
-    return broaderScope && count != null && count <= bound ? count : null;
+  const fetchedScope = Boolean(gatewayScope && FETCHED_COUNTS_SCOPES.has(gatewayScope));
+  const widerScope = Boolean(gatewayScope && WIDER_COUNTS_SCOPES.has(gatewayScope));
+  const scopeTotal = widerScope ? totalDeclared : fetchedCount;
+
+  // --- Cross-check conteggi gateway (all-or-nothing) ---
+  let countsIncoherent = false;
+  const bad = () => { countsIncoherent = true; };
+  const rawStateCounts = gateway.identity?.counts ?? gateway.identity_counts ??
+    gateway.identity_state_counts ?? gateway.state_counts;
+  const hasGatewayCounts = [
+    gateway.reliable_rows, gateway.would_include_rows, rawStateCounts,
+    gateway.suppliers, gateway.suppliers_reliable,
+    gateway.suppliers_would_include, gateway.supplier_count,
+    gateway.supplier_count_all, gateway.supplier_count_reliable,
+    gateway.supplier_count_would_include,
+  ].some((value) => value != null);
+  if (hasGatewayCounts && !fetchedScope && !widerScope) bad();
+  if (widerScope && totalDeclaredRaw == null) {
+    // Scope wider senza totale dichiarato: nessun bound verificabile.
+    const anyWider = [gateway.reliable_rows, gateway.would_include_rows]
+      .some((value) => (finiteCount(value) ?? 0) > fetchedCount);
+    if (anyWider) bad();
+  }
+  const countField = (value: unknown): number | null => {
+    if (value == null) return null;
+    const parsed = finiteCount(value);
+    if (parsed == null) bad();
+    return parsed;
   };
-  let gatewayReliable = gatewayCount(gateway.reliable_rows);
-  let gatewayWould = gatewayCount(gateway.would_include_rows);
-  if (mode !== "on" && gatewayReliable) { gatewayReliable = null; metadataIncoherent = true; }
-  if (mode === "off" && gatewayWould) { gatewayWould = null; metadataIncoherent = true; }
-  if (!mode && (gatewayReliable || gatewayWould)) {
-    gatewayReliable = null; gatewayWould = null; metadataIncoherent = true;
-  }
+  let gatewayReliable = countField(gateway.reliable_rows);
+  let gatewayWould = countField(gateway.would_include_rows);
+  if (mode === "on" && gatewayWould) bad();
+  if (mode === "shadow" && gatewayReliable) bad();
+  if ((mode === "off" || !mode) && (gatewayReliable || gatewayWould)) bad();
+  if (gatewayReliable != null &&
+      (gatewayReliable < reliableEntries.length || gatewayReliable > scopeTotal ||
+        (scopeTotal === fetchedCount && gatewayReliable !== reliableEntries.length))) bad();
+  if (gatewayWould != null &&
+      (gatewayWould < wouldEntries.length || gatewayWould > scopeTotal ||
+        (scopeTotal === fetchedCount && gatewayWould !== wouldEntries.length))) bad();
   if (gatewayReliable != null && gatewayWould != null &&
-      gatewayReliable + gatewayWould > bound) {
-    gatewayReliable = null; gatewayWould = null; metadataIncoherent = true;
-  }
+      gatewayReliable + gatewayWould > scopeTotal) bad();
+
   let gatewayStateCounts: Record<string, number> | null = null;
-  const rawCounts = gateway.identity?.counts;
-  if (broaderScope && rawCounts && typeof rawCounts === "object" && !Array.isArray(rawCounts)) {
-    const entriesCounts = Object.entries(rawCounts);
-    const sum = entriesCounts.reduce(
-      (total, [, n]) => total + (finiteCount(n) ?? Number.NaN), 0);
-    if (entriesCounts.every(([, n]) => finiteCount(n) != null) && sum <= bound && mode) {
-      gatewayStateCounts = Object.fromEntries(
-        entriesCounts.filter(([, n]) => Number(n) > 0)) as Record<string, number>;
+  if (rawStateCounts != null) {
+    if (!rawStateCounts || typeof rawStateCounts !== "object" || Array.isArray(rawStateCounts)) {
+      bad();
     } else {
-      metadataIncoherent = true;
+      const stateEntries = Object.entries(rawStateCounts);
+      let sum = 0;
+      for (const [state, value] of stateEntries) {
+        const parsed = finiteCount(value);
+        if (parsed == null || !ONLINE_STATE_KEYS.has(state)) { bad(); continue; }
+        sum += parsed;
+        if (parsed < (stateCounts[state] || 0)) bad();
+        if (scopeTotal === fetchedCount && parsed !== (stateCounts[state] || 0)) bad();
+        if ((state === "mixed_reliable" || state === "multi_product_reliable") && mode !== "on") bad();
+        if ((state === "mixed_preview" || state === "multi_product_preview") && mode !== "shadow") bad();
+        if (mode === "off" && !["unknown", "unmatched", "identity_unknown",
+          "central_identity_unverified"].includes(state) && parsed > 0) bad();
+      }
+      for (const state of Object.keys(stateCounts)) {
+        if (!(state in rawStateCounts) && stateCounts[state] > 0) bad();
+      }
+      if (sum !== scopeTotal) bad();
+      const qualified = ["confirmed", "auto_high",
+        ...(mode === "on" ? ["mixed_reliable", "multi_product_reliable"] : []),
+        ...(mode === "shadow" ? ["mixed_preview", "multi_product_preview"] : [])]
+        .reduce((total, state) => total + (finiteCount(rawStateCounts[state]) ?? 0), 0);
+      if (mode === "on" && gatewayReliable != null && qualified !== gatewayReliable) bad();
+      if (mode === "shadow" && gatewayWould != null && qualified !== gatewayWould) bad();
+      if (mode === "on" && gatewayReliable == null) gatewayReliable = qualified;
+      if (mode === "shadow" && gatewayWould == null) gatewayWould = qualified;
+      gatewayStateCounts = Object.fromEntries(
+        stateEntries.filter(([, n]) => finiteCount(n) != null && Number(n) > 0)) as Record<string, number>;
     }
   }
-  const breakdownSum = (list: SupplierBreakdownEntry[] | null) =>
-    list ? list.reduce((total, entry) => total + entry.rows, 0) : null;
-  const gatewayBreakdown = (
-    list: unknown, expectedRows: number | null, allRows = false,
+
+  const breakdownMap = (list: SupplierBreakdownEntry[]) => new Map(
+    list.map((entry) => [supplierOccurrenceKey(entry.supplier) || "—", entry.rows]));
+  const validateBreakdown = (
+    raw: unknown,
+    fetchedList: SupplierBreakdownEntry[],
+    expectedRows: number | null,
+    kind: "all" | "reliable" | "would",
   ): SupplierBreakdownEntry[] | null => {
-    if (!broaderScope || list == null) return null;
-    const merged = mergeSupplierBreakdown(list);
-    if (!merged) { metadataIncoherent = true; return null; }
-    const sum = breakdownSum(merged) ?? 0;
-    if (sum > bound || (expectedRows != null && sum !== expectedRows) ||
-        (allRows && sum < fetchedCount)) {
-      metadataIncoherent = true;
-      return null;
+    if (raw == null) return null;
+    const merged = mergeSupplierBreakdown(raw);
+    if (!merged) { bad(); return null; }
+    const sum = merged.reduce((total, entry) => total + entry.rows, 0);
+    if (kind === "reliable" && mode !== "on" && sum > 0) bad();
+    if (kind === "would" && mode !== "shadow" && sum > 0) bad();
+    if ((mode === "off" || !mode) && kind !== "all" && sum > 0) bad();
+    const expected = kind === "all" ? scopeTotal : expectedRows;
+    if (expected != null && sum !== expected) bad();
+    if (expected == null && kind !== "all") {
+      if (kind === "reliable") gatewayReliable = sum;
+      if (kind === "would") gatewayWould = sum;
     }
+    const fetchedMap = breakdownMap(fetchedList);
+    const mergedMap = breakdownMap(merged);
+    for (const [key, rows] of fetchedMap) {
+      if ((mergedMap.get(key) ?? 0) < rows) bad();
+      if (scopeTotal === fetchedCount && mergedMap.get(key) !== rows) bad();
+    }
+    if (scopeTotal === fetchedCount && merged.length !== fetchedList.length) bad();
     return merged;
   };
-  const gatewaySuppliers = gatewayBreakdown(gateway.suppliers, null, true);
-  const suppliers = gatewaySuppliers || supplierBreakdownNormalized(fetched);
-  const suppliersReliable = mode === "on"
-    ? gatewayBreakdown(gateway.suppliers_reliable, gatewayReliable) ||
-      supplierBreakdownNormalized(reliableEntries.map((entry) => entry.item))
-    : [];
-  const suppliersWould = mode === "shadow"
-    ? gatewayBreakdown(gateway.suppliers_would_include, gatewayWould) ||
-      supplierBreakdownNormalized(wouldEntries.map((entry) => entry.item))
-    : [];
-  if (gateway.supplier_count_all != null &&
-      finiteCount(gateway.supplier_count_all) !== suppliers.length &&
-      broaderScope) {
-    metadataIncoherent = true;
+  const gatewaySuppliers = validateBreakdown(gateway.suppliers, fetchedSuppliers, null, "all");
+  const gatewaySuppliersReliable = validateBreakdown(
+    gateway.suppliers_reliable, fetchedSuppliersReliable, gatewayReliable, "reliable");
+  const gatewaySuppliersWould = validateBreakdown(
+    gateway.suppliers_would_include, fetchedSuppliersWould, gatewayWould, "would");
+  // Breakdown reliable/would non può superare, per fornitore, l'all.
+  if (gatewaySuppliers && (gatewaySuppliersReliable || gatewaySuppliersWould)) {
+    const allMap = breakdownMap(gatewaySuppliers);
+    for (const list of [gatewaySuppliersReliable, gatewaySuppliersWould]) {
+      for (const entry of list || []) {
+        if (entry.rows > (allMap.get(supplierOccurrenceKey(entry.supplier) || "—") ?? 0)) bad();
+      }
+    }
   }
+  const validateSupplierCount = (
+    raw: unknown, breakdown: SupplierBreakdownEntry[] | null,
+    fetchedList: SupplierBreakdownEntry[], rowsBound: number | null,
+  ) => {
+    if (raw == null) return;
+    const parsed = finiteCount(raw);
+    if (parsed == null) { bad(); return; }
+    if (breakdown && parsed !== breakdown.length) bad();
+    if (parsed < fetchedList.length) bad();
+    if (scopeTotal === fetchedCount && parsed !== fetchedList.length) bad();
+    if (rowsBound != null && parsed > Math.max(rowsBound, 0) && !(rowsBound === 0 && parsed === 0)) bad();
+    if (rowsBound === 0 && parsed !== 0) bad();
+  };
+  validateSupplierCount(
+    gateway.supplier_count_all ?? gateway.supplier_count,
+    gatewaySuppliers, fetchedSuppliers, scopeTotal);
+  validateSupplierCount(
+    gateway.supplier_count_reliable, gatewaySuppliersReliable,
+    fetchedSuppliersReliable, gatewayReliable);
+  validateSupplierCount(
+    gateway.supplier_count_would_include, gatewaySuppliersWould,
+    fetchedSuppliersWould, gatewayWould);
+  if (countsIncoherent) metadataIncoherent = true;
+  const useGatewayCounts = hasGatewayCounts && !countsIncoherent &&
+    (fetchedScope || widerScope);
+  const suppliers = useGatewayCounts && gatewaySuppliers ? gatewaySuppliers : fetchedSuppliers;
+  const suppliersReliable = mode === "on"
+    ? (useGatewayCounts && gatewaySuppliersReliable) || fetchedSuppliersReliable : [];
+  const suppliersWould = mode === "shadow"
+    ? (useGatewayCounts && gatewaySuppliersWould) || fetchedSuppliersWould : [];
+  const reliableRows = useGatewayCounts && gatewayReliable != null
+    ? gatewayReliable : reliableEntries.length;
+  const wouldRows = useGatewayCounts && gatewayWould != null
+    ? gatewayWould : wouldEntries.length;
+  const countsScope = useGatewayCounts && gatewayScope
+    ? gatewayScope : "fetched_cap_before_pagination";
+
+  // --- Preview shadow separata, paginabile ---
+  let previewIncoherent = false;
+  const previewBad = () => { previewIncoherent = true; };
+  const hasPreviewFields = [
+    gateway.identity_preview_results, gateway.identity_preview_total,
+    gateway.identity_preview_offset, gateway.identity_preview_suppliers,
+    gateway.identity_preview_suppliers_would_include,
+  ].some((value) => value != null);
+  let previewResults: any[] = [];
+  let previewTotal = 0;
+  let previewOffset = previewOffsetRequested;
+  let previewSuppliers: SupplierBreakdownEntry[] = [];
+  let previewSuppliersWould: SupplierBreakdownEntry[] = [];
+  let previewOffsetSupported = true;
+  let previewTruncated = false;
+  if (hasPreviewFields) {
+    const rawResults = Array.isArray(gateway.identity_preview_results)
+      ? gateway.identity_preview_results : null;
+    if (!rawResults || rawResults.some((item: any) => !item || typeof item !== "object")) previewBad();
+    const results = (rawResults || []).filter((item: any) => item && typeof item === "object");
+    const declaredTotal = finiteCount(gateway.identity_preview_total);
+    if (gateway.identity_preview_total != null && declaredTotal == null) previewBad();
+    previewTotal = declaredTotal ?? results.length;
+    const declaredOffset = finiteCount(gateway.identity_preview_offset);
+    if (gateway.identity_preview_offset != null && declaredOffset == null) previewBad();
+    const gatewayPreviewOffset = declaredOffset ?? 0;
+    const declaredReturned = finiteCount(gateway.identity_preview_returned);
+    if (gateway.identity_preview_returned != null &&
+        (declaredReturned == null || declaredReturned !== results.length)) previewBad();
+    const declaredLimit = finiteCount(gateway.identity_preview_limit);
+    if (gateway.identity_preview_limit != null &&
+        (declaredLimit == null || declaredLimit === 0 || results.length > declaredLimit)) previewBad();
+    if (gatewayPreviewOffset + results.length > previewTotal) previewBad();
+    if (mode !== "shadow" && (previewTotal > 0 || results.length > 0)) previewBad();
+    let pageResults = results;
+    previewOffset = gatewayPreviewOffset;
+    if (previewOffsetRequested !== gatewayPreviewOffset) {
+      if (gatewayPreviewOffset === 0 && previewTotal === results.length &&
+          previewOffsetRequested < results.length) {
+        // Pool preview intero restituito: offset applicato lato frontend.
+        pageResults = results.slice(
+          previewOffsetRequested, previewOffsetRequested + previewLimit);
+        previewOffset = previewOffsetRequested;
+      } else {
+        previewBad();
+        previewOffsetSupported = false;
+      }
+    }
+    if (pageResults.length > previewLimit) {
+      previewBad();
+      pageResults = pageResults.slice(0, previewLimit);
+    }
+    previewResults = pageResults.map((item: any) => {
+      const identity = item.product_identity
+        ? centralContractIdentity(item, gatewayMode || undefined)
+        : item.identity;
+      return identity ? { ...item, identity } : { ...item };
+    });
+    previewTruncated = Boolean(
+      gateway.identity_preview_truncated === true ||
+      previewOffset + previewResults.length < previewTotal);
+    const expectedHasMore = previewOffset + previewResults.length < previewTotal;
+    if (gateway.identity_preview_has_more != null &&
+        Boolean(gateway.identity_preview_has_more) !== expectedHasMore &&
+        previewOffset === gatewayPreviewOffset) previewBad();
+    const declaredNext = gateway.identity_preview_next_offset;
+    if (declaredNext != null && finiteCount(declaredNext) == null) previewBad();
+    // Breakdown preview: somme coerenti col totale preview, altrimenti
+    // fallback dichiarato sulla pagina restituita.
+    const rawPreviewSuppliers = gateway.identity_preview_suppliers;
+    const rawPreviewWould = gateway.identity_preview_suppliers_would_include;
+    const mergedPreview = rawPreviewSuppliers == null
+      ? null : mergeSupplierBreakdown(rawPreviewSuppliers);
+    const mergedPreviewWould = rawPreviewWould == null
+      ? null : mergeSupplierBreakdown(rawPreviewWould);
+    if (rawPreviewSuppliers != null && !mergedPreview) previewBad();
+    if (rawPreviewWould != null && !mergedPreviewWould) previewBad();
+    const previewSum = (list: SupplierBreakdownEntry[] | null) =>
+      list ? list.reduce((total, entry) => total + entry.rows, 0) : null;
+    if (mergedPreview && previewSum(mergedPreview) !== previewTotal) previewBad();
+    if (mergedPreviewWould && (previewSum(mergedPreviewWould) ?? 0) > previewTotal) previewBad();
+    if (gateway.identity_preview_supplier_count != null &&
+        (finiteCount(gateway.identity_preview_supplier_count) == null ||
+          (mergedPreview && finiteCount(gateway.identity_preview_supplier_count) !== mergedPreview.length) ||
+          (!mergedPreview && finiteCount(gateway.identity_preview_supplier_count) !== 0 &&
+            rawPreviewSuppliers != null))) previewBad();
+    if (gateway.identity_preview_supplier_count_would_include != null &&
+        (finiteCount(gateway.identity_preview_supplier_count_would_include) == null ||
+          (mergedPreviewWould &&
+            finiteCount(gateway.identity_preview_supplier_count_would_include) !== mergedPreviewWould.length) ||
+          (!mergedPreviewWould &&
+            finiteCount(gateway.identity_preview_supplier_count_would_include) !== 0 &&
+            rawPreviewWould != null))) previewBad();
+    if (!previewIncoherent && mergedPreview) previewSuppliers = mergedPreview;
+    if (!previewIncoherent && mergedPreviewWould) previewSuppliersWould = mergedPreviewWould;
+    if (!previewSuppliers.length && previewResults.length) {
+      previewSuppliers = supplierBreakdownNormalized(previewResults);
+    }
+    if (!previewSuppliersWould.length && previewResults.length) {
+      previewSuppliersWould = supplierBreakdownNormalized(previewResults.filter(
+        (item: any) => item.identity?.would_include_in_on === true));
+    }
+  } else if (mode === "shadow") {
+    previewTotal = wouldEntries.length;
+    previewOffset = previewOffsetRequested;
+    previewResults = wouldEntries
+      .slice(previewOffset, previewOffset + previewLimit)
+      .map(({ item, identity }) => ({ ...item, identity }));
+    previewSuppliers = fetchedSuppliersWould;
+    previewSuppliersWould = fetchedSuppliersWould;
+    previewTruncated = previewOffset + previewResults.length < previewTotal;
+  }
+  if (previewIncoherent) metadataIncoherent = true;
+  const previewHasMore = previewOffset + previewResults.length < previewTotal;
+
   const fetchTruncated = Boolean(
     fetchedReturned > fetchCap ||
     totalDeclared > fetchedCount ||
@@ -2422,21 +2916,12 @@ export function shapeOnlineSearchResult(options: {
     (mode !== "on" && declaredOrdering === "legacy_date_diversified_by_supplier");
   if (!orderingCoherent) metadataIncoherent = true;
   const ordering = orderingCoherent && declaredOrdering ? declaredOrdering : derivedOrdering;
-  const usedBroader = Boolean(
-    gatewayReliable != null || gatewayWould != null || gatewayStateCounts ||
-    Boolean(gatewaySuppliers),
-  );
-  const countsScope = broaderScope && usedBroader
-    ? gatewayScope
-    : "fetched_cap_before_pagination";
   const hasMore = offset + items.length < fetchedCount;
   return {
     enabled: true,
     items,
     count: items.length,
     returned: items.length,
-    // total = perimetro raggiungibile con paginazione; il totale
-    // dichiarato gateway (se più ampio) resta separato.
     total: fetchedCount,
     total_declared: totalDeclared,
     fetched_count: fetchedCount,
@@ -2463,8 +2948,25 @@ export function shapeOnlineSearchResult(options: {
     supplier_count_reliable: suppliersReliable.length,
     suppliers_would_include: suppliersWould,
     supplier_count_would_include: suppliersWould.length,
-    reliable_rows: gatewayReliable ?? reliableEntries.length,
-    would_include_rows: gatewayWould ?? wouldEntries.length,
+    reliable_rows: reliableRows,
+    would_include_rows: wouldRows,
+    identity_preview_results: previewResults,
+    identity_preview_total: previewTotal,
+    identity_preview_returned: previewResults.length,
+    identity_preview_offset: previewOffset,
+    identity_preview_offset_requested: previewOffsetRequested,
+    identity_preview_offset_supported: previewOffsetSupported,
+    identity_preview_limit: previewLimit,
+    identity_preview_has_more: previewHasMore,
+    identity_preview_next_offset: previewHasMore
+      ? previewOffset + previewResults.length : null,
+    identity_preview_offset_beyond_pool: previewTotal > 0 && previewOffset >= previewTotal,
+    identity_preview_truncated: previewTruncated,
+    identity_preview_suppliers: previewSuppliers,
+    identity_preview_supplier_count: previewSuppliers.length,
+    identity_preview_suppliers_would_include: previewSuppliersWould,
+    identity_preview_supplier_count_would_include: previewSuppliersWould.length,
+    identity_preview_metadata_incoherent: previewIncoherent || undefined,
     identity: {
       mode,
       producer_modes: producerModes,
@@ -2472,7 +2974,7 @@ export function shapeOnlineSearchResult(options: {
       consumer_mode_missing: !mode || undefined,
       ordering,
       ordering_declared: declaredOrdering || undefined,
-      counts: gatewayStateCounts || stateCounts,
+      counts: useGatewayCounts && gatewayStateCounts ? gatewayStateCounts : stateCounts,
       counts_scope: countsScope,
     },
   };
@@ -2522,6 +3024,25 @@ export function onlineSearchScopeText(payload: any): string {
   if (payload.beyond_pool) parts.push("pagina oltre il perimetro scaricato");
   else if (payload.has_more && finiteCount(payload.next_offset) != null) {
     parts.push(`altre righe nel perimetro (prossimo offset ${payload.next_offset})`);
+  }
+  const previewTotal = finiteCount(payload.identity_preview_total);
+  if (previewTotal != null && (previewTotal > 0 || payload.identity_preview_results?.length)) {
+    const previewOffset = finiteCount(payload.identity_preview_offset) ?? 0;
+    const previewReturned = finiteCount(payload.identity_preview_returned) ??
+      (Array.isArray(payload.identity_preview_results) ? payload.identity_preview_results.length : 0);
+    parts.push(`anteprima identità separata: ${previewReturned} di ${previewTotal} righe (offset ${previewOffset}, non applicate)`);
+    if (payload.identity_preview_offset_supported === false) {
+      parts.push(`offset anteprima richiesto ${finiteCount(payload.identity_preview_offset_requested) ?? "?"} non applicato dal backend/gateway`);
+    }
+    if (payload.identity_preview_truncated) parts.push("anteprima troncata/paginata separatamente");
+    if (payload.identity_preview_offset_beyond_pool) parts.push("offset anteprima oltre il pool preview");
+    else if (payload.identity_preview_has_more &&
+        finiteCount(payload.identity_preview_next_offset) != null) {
+      parts.push(`altre righe anteprima (prossimo offset ${payload.identity_preview_next_offset})`);
+    }
+    if (payload.identity_preview_metadata_incoherent) {
+      parts.push("metadata anteprima incoerenti: breakdown ricalcolati sulla pagina restituita");
+    }
   }
   return parts.join(" · ");
 }
@@ -2646,13 +3167,22 @@ export function identitySearchCountsText(payload: any, options: { pageScope?: bo
   const supplierAll = finiteCount(payload.supplier_count_all) ??
     (mode === "on" ? null : finiteCount(payload.supplier_count));
   const supplierReliable = finiteCount(payload.supplier_count_reliable);
-  const supplierWould = finiteCount(payload.supplier_count_would_include);
+  const supplierWould = finiteCount(payload.supplier_count_would_include) ??
+    (Array.isArray(payload.suppliers_would_include)
+      ? mergeSupplierBreakdown(payload.suppliers_would_include)?.length ?? null : null);
   if (mode === "on" && supplierReliable != null) {
     parts.push(`${supplierReliable} fornitori affidabili${scope}${supplierAll != null ? ` su ${supplierAll} fornitori complessivi` : ""}`);
   } else if (mode === "shadow" && supplierWould != null) {
     parts.push(`${supplierAll ?? finiteCount(payload.supplier_count) ?? "?"} fornitori legacy${scope}; in anteprima sarebbero ${supplierWould} fornitori (non applicati)`);
   } else if (supplierAll != null) {
     parts.push(`${supplierAll} fornitori${scope}`);
+  }
+  const previewSupplierWould = finiteCount(payload.identity_preview_supplier_count_would_include) ??
+    (Array.isArray(payload.identity_preview_suppliers_would_include)
+      ? mergeSupplierBreakdown(payload.identity_preview_suppliers_would_include)?.length ?? null : null);
+  const previewTotal = finiteCount(payload.identity_preview_total);
+  if (mode === "shadow" && previewTotal != null && previewTotal > 0) {
+    parts.push(`anteprima separata ${previewTotal} righe${previewSupplierWould != null ? `, ${previewSupplierWould} fornitori would-include` : ""} (non applicate)`);
   }
   if (identity.mode_mixed) {
     parts.push(`produttori identità misti (${(identity.producer_modes || []).join("/")}), convertiti per modalità consumatore`);
@@ -2663,12 +3193,13 @@ export function identitySearchCountsText(payload: any, options: { pageScope?: bo
 export function supplierCodesInlineText(codes: any): string {
   if (!codes) return "";
   const list = Array.isArray(codes) ? codes : [codes];
-  return list.map((entry: any) => {
+  const shown = list.slice(0, 10).map((entry: any) => {
     if (typeof entry === "string") return entry;
     const code = entry?.code || entry?.supplier_code || "";
     const supplier = entry?.supplier_name || entry?.supplier || "";
     return supplier && code ? `${supplier}: ${code}` : code;
   }).filter(Boolean).join(", ");
+  return list.length > 10 && shown ? `${shown} · +${list.length - 10} altri codici` : shown;
 }
 
 function validityRangeText(value: IdentityAlias | IdentitySupplierCode): string {
@@ -3015,12 +3546,29 @@ export function payloadLimitText(source: any): string {
   const beyond = pagination?.beyond_pool === true || source.beyond_pool === true ||
     viewsBeyond ||
     Boolean(total != null && total > 0 && offset != null && offset >= total);
+  if (limit === 0 && returned != null && returned > 0) incoherent.push("limite zero con righe restituite");
+  if (limit != null && limit > 0 && returned != null && returned > limit &&
+      source.accumulated_scope !== "loaded_pages") incoherent.push("restituite oltre il limite pagina");
+  if (nextOffset != null && offset != null && nextOffset <= offset) incoherent.push("next_offset non avanzante");
+  if (hasMore && nextOffset == null && source.has_more_unknown !== true &&
+      pagination?.has_more_unknown !== true) incoherent.push("has_more senza next_offset");
+  if (!hasMore && nextOffset != null) incoherent.push("next_offset con has_more falso");
+  if (total != null && returned != null && (offset ?? 0) + returned > total &&
+      source.accumulated_scope !== "loaded_pages") incoherent.push("offset+restituite oltre il totale");
+  const historyMeta = pagination?.price_history || source.price_history;
+  const historyLimit = historyMeta ? count(historyMeta.limit, "history_limit") : null;
+  const historyNext = historyMeta ? count(historyMeta.next_offset, "history_next_offset") : null;
+  if (historyLimit === 0 && historyMeta?.truncated === true) incoherent.push("history_limit zero ma history troncata dichiarata");
+  if (historyNext != null && historyMeta?.has_more === false) incoherent.push("history next_offset con has_more falso");
   if (truncated || pagination || limits || limit != null || viewBits.length) {
     const bits = [
       viewBits.length ? `viste caricate: ${viewBits.join(" · ")}` : null,
       !viewBits.length && returned != null && total != null
         ? `caricate ${returned} di ${total} righe` : null,
-      limit != null ? `limite backend ${limit} per vista` : null,
+      limit != null ? limit === 0 ? "limite backend 0 per vista (nessuna riga richiesta)" : `limite backend ${limit} per vista` : null,
+      source.accumulated_scope === "loaded_pages"
+        ? `ambito accumulato: ${finiteCount(source.loaded_pages) ?? "?"} pagine backend caricate (conteggi pagina sommati, totali intero pool dall'ultima risposta)`
+        : null,
       offset != null && offset > 0 ? `offset ${offset}` : null,
       beyond ? "pagina oltre il pool dichiarato" : null,
       hasMore && !beyond
@@ -3035,8 +3583,10 @@ export function payloadLimitText(source: any): string {
         : typeof pagination?.scope === "string" && pagination.scope !== "full_pool"
           ? `ambito paginazione: ${italianCodeLabel(pagination.scope).toLowerCase()}`
           : null,
-      pagination?.price_history
-        ? `history prezzi: limite ${count(pagination.price_history.limit, "history_limit") ?? "non dichiarato"} per articolo${pagination.price_history.truncated === true ? ", troncata per alcuni articoli" : ""}`
+      historyMeta
+        ? historyLimit === 0
+          ? "history prezzi: limite 0 per articolo (history non richiesta in questa vista)"
+          : `history prezzi: limite ${historyLimit ?? "non dichiarato"} per articolo${historyMeta.truncated === true ? ", troncata per alcuni articoli" : ""}${historyNext != null ? `, prossimo offset history ${historyNext}` : ""}${historyMeta.has_more === true ? ", altre righe history oltre il limite" : ""}`
         : null,
       incoherent.length ? `metadata incoerenti (${[...new Set(incoherent)].join(", ")})` : null,
     ].filter(Boolean);
@@ -3092,21 +3642,88 @@ export function mergeSupplierOrdersPage(previous: any, next: any): any {
   if (!previous) return next;
   if (!next) return previous;
   const concat = (a: any, b: any) => [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])];
+  const movements = concat(previous.movements, next.movements);
+  const summary = concat(previous.summary, next.summary);
+  const prices = concat(previous.prices, next.prices);
+  const invoices = concat(previous.invoices, next.invoices);
+  const deliveriesRows = concat(previous.deliveries?.rows, next.deliveries?.rows);
+  const verifyRows = concat(previous.checks?.verify_rows, next.checks?.verify_rows);
+  // Scope accumulato dichiarato: liste/conteggi pagina sommati, totali e
+  // checks intero pool dall'ultima risposta. Conteggi identità sommati
+  // solo se dichiarati per pagina; se intero pool restano quelli next.
+  const countsScope = next.identity_counts_scope || next.counts_scope ||
+    next.checks?.identity_counts_scope || next.checks?.counts_scope ||
+    next.identity?.counts_scope;
+  const pageScopedCounts = ["returned_page", "page_items_only",
+    "fetched_pool_page_items_only"].includes(countsScope);
+  const sumCounts = (a: any, b: any) => {
+    if (!a && !b) return undefined;
+    const out: Record<string, number> = {};
+    for (const source of [a, b]) {
+      if (!source || typeof source !== "object") continue;
+      for (const [key, value] of Object.entries(source)) {
+        const parsed = finiteCount(value);
+        if (parsed != null) out[key] = (out[key] || 0) + parsed;
+      }
+    }
+    return out;
+  };
+  const sumField = (field: string) => {
+    const a = finiteCount(previous[field]);
+    const b = finiteCount(next[field]);
+    return pageScopedCounts && (a != null || b != null) ? (a ?? 0) + (b ?? 0) : next[field];
+  };
+  const mergeBreakdownField = (field: string) => {
+    if (!pageScopedCounts) return next[field];
+    const merged = mergeSupplierBreakdown([
+      ...(Array.isArray(previous[field]) ? previous[field] : []),
+      ...(Array.isArray(next[field]) ? next[field] : []),
+    ]);
+    return merged || next[field];
+  };
+  const totalsChanged = Boolean(
+    previous.pagination?.totals && next.pagination?.totals &&
+    JSON.stringify(previous.pagination.totals) !== JSON.stringify(next.pagination.totals));
+  const pagination = next.pagination ? {
+    ...next.pagination,
+    returned: {
+      ...(typeof next.pagination.returned === "object" ? next.pagination.returned : {}),
+      movements: movements.length,
+      summary: summary.length,
+      prices: prices.length,
+      invoices: invoices.length,
+      deliveries: deliveriesRows.length,
+      verify_rows: verifyRows.length,
+    },
+    accumulated_scope: "loaded_pages",
+  } : next.pagination;
   return {
     ...next,
-    movements: concat(previous.movements, next.movements),
-    summary: concat(previous.summary, next.summary),
-    prices: concat(previous.prices, next.prices),
-    invoices: concat(previous.invoices, next.invoices),
+    movements, summary, prices, invoices,
     xml_checks: concat(previous.xml_checks, next.xml_checks),
-    deliveries: {
-      ...(next.deliveries || {}),
-      rows: concat(previous.deliveries?.rows, next.deliveries?.rows),
-    },
-    checks: {
-      ...(next.checks || {}),
-      verify_rows: concat(previous.checks?.verify_rows, next.checks?.verify_rows),
-    },
+    deliveries: { ...(next.deliveries || {}), rows: deliveriesRows },
+    checks: { ...(next.checks || {}), verify_rows: verifyRows },
+    pagination,
+    accumulated_scope: "loaded_pages",
+    loaded_pages: (finiteCount(previous.loaded_pages) ?? 1) + 1,
+    identity_counts_scope: pageScopedCounts ? "loaded_pages" : countsScope,
+    counts_scope: pageScopedCounts ? "loaded_pages" : next.counts_scope,
+    identity: next.identity ? {
+      ...next.identity,
+      counts: pageScopedCounts
+        ? sumCounts(previous.identity?.counts, next.identity?.counts)
+        : next.identity.counts,
+      counts_scope: pageScopedCounts ? "loaded_pages" : next.identity.counts_scope,
+    } : next.identity,
+    identity_states: pageScopedCounts
+      ? sumCounts(previous.identity_states, next.identity_states) : next.identity_states,
+    reliable_rows: sumField("reliable_rows"),
+    would_include_rows: sumField("would_include_rows"),
+    suppliers: mergeBreakdownField("suppliers"),
+    suppliers_reliable: mergeBreakdownField("suppliers_reliable"),
+    suppliers_would_include: mergeBreakdownField("suppliers_would_include"),
+    metadata_incoherent: Boolean(
+      previous.metadata_incoherent || next.metadata_incoherent || totalsChanged) || undefined,
   };
 }
 
@@ -3114,56 +3731,137 @@ export function mergeSupplierOrdersPage(previous: any, next: any): any {
 export function historyDetailMetaText(detail: any): string {
   if (!detail || typeof detail !== "object") return "";
   const parts: string[] = [];
-  const total = finiteCount(detail.history_total);
-  const returned = finiteCount(detail.history_returned) ??
+  const incoherent: string[] = [];
+  const field = (value: unknown, label: string): number | null => {
+    if (value == null) return null;
+    const parsed = finiteCount(value);
+    if (parsed == null) incoherent.push(label);
+    return parsed;
+  };
+  const total = field(detail.history_total, "history_total");
+  const returnedDeclared = field(detail.history_returned, "history_returned");
+  const returned = returnedDeclared ??
     (Array.isArray(detail.history) ? detail.history.length : null);
-  const limit = finiteCount(detail.history_limit);
-  if (total != null || returned != null || limit != null || detail.history_truncated != null) {
+  if (returnedDeclared != null && Array.isArray(detail.history) &&
+      returnedDeclared !== detail.history.length) incoherent.push("history_returned diverso dalle righe");
+  const limit = field(detail.history_limit, "history_limit");
+  const offset = field(detail.history_offset, "history_offset");
+  const nextOffset = field(detail.history_next_offset, "history_next_offset");
+  if (total != null || returned != null || limit != null ||
+      detail.history_truncated != null || nextOffset != null) {
+    if (limit === 0 && returned) incoherent.push("history_limit zero con righe restituite");
+    if (limit != null && limit > 0 && returned != null && returned > limit) {
+      incoherent.push("history restituita oltre il limite");
+    }
+    if (nextOffset != null && offset != null && nextOffset <= offset) {
+      incoherent.push("history_next_offset non avanzante");
+    }
+    if (detail.history_has_more === false && nextOffset != null) {
+      incoherent.push("history next_offset con has_more falso");
+    }
+    if (detail.history_has_more === true && nextOffset == null &&
+        detail.history_has_more_unknown !== true) {
+      incoherent.push("history has_more senza next_offset");
+    }
     parts.push(
-      `storico backend: ${returned ?? "non dichiarato"} righe restituite` +
-      `${total != null ? ` di ${total}` : ""}` +
-      `${limit != null ? ` (limite ${limit})` : ""}` +
-      `${detail.history_truncated === true ? ", troncato dal backend" : ""}` +
-      `${total != null && returned != null && returned > total ? ", metadata incoerenti" : ""}`,
+      limit === 0
+        ? "storico backend: limite 0 (history non richiesta/restituita in questa vista)"
+        : `storico backend: ${returned ?? "non dichiarato"} righe restituite` +
+          `${total != null ? ` di ${total}` : ""}` +
+          `${limit != null ? ` (limite ${limit})` : ""}` +
+          `${offset ? `, offset ${offset}` : ""}` +
+          `${detail.history_truncated === true ? ", troncato dal backend" : ""}` +
+          `${detail.history_has_more === true
+            ? `, altre righe oltre il limite${nextOffset != null ? ` (prossimo offset ${nextOffset})` : ""}`
+            : ""}` +
+          `${total != null && returned != null && returned > total ? ", metadata incoerenti" : ""}` +
+          `${total != null && returned != null && returned < total && nextOffset == null
+            ? ", righe oltre quelle restituite non raggiungibili da questa UI" : ""}`,
     );
   }
-  const aliasesTotal = finiteCount(detail.aliases_total ?? detail.identity?.aliases_total);
+  const aliasesTotal = field(
+    detail.aliases_total ?? detail.identity?.aliases_total, "aliases_total");
   const aliasesReturned = Array.isArray(detail.aliases) ? detail.aliases.length : null;
+  const aliasesLimit = field(detail.aliases_limit ?? detail.identity?.aliases_limit, "aliases_limit");
+  const aliasesNext = field(
+    detail.aliases_next_offset ?? detail.identity?.aliases_next_offset, "aliases_next_offset");
   if (aliasesTotal != null || detail.aliases_truncated === true ||
-      detail.identity?.aliases_truncated === true) {
+      detail.identity?.aliases_truncated === true || aliasesLimit != null) {
+    if (aliasesLimit === 0 && aliasesReturned) incoherent.push("aliases_limit zero con alias restituiti");
     parts.push(
-      `alias: ${aliasesReturned ?? "non dichiarato"} restituiti` +
-      `${aliasesTotal != null ? ` di ${aliasesTotal}` : ""}` +
-      `${detail.aliases_truncated === true || detail.identity?.aliases_truncated === true
-        ? ", elenco troncato dal backend (conteggi completi a parte)" : ""}`,
+      aliasesLimit === 0
+        ? "alias: limite 0 (elenco non richiesto)"
+        : `alias: ${aliasesReturned ?? "non dichiarato"} restituiti` +
+          `${aliasesTotal != null ? ` di ${aliasesTotal}` : ""}` +
+          `${aliasesLimit != null ? ` (limite ${aliasesLimit})` : ""}` +
+          `${detail.aliases_truncated === true || detail.identity?.aliases_truncated === true
+            ? ", elenco troncato dal backend (conteggi completi a parte)" : ""}` +
+          `${aliasesNext != null ? `, prossimo offset alias ${aliasesNext}` : ""}`,
     );
   }
-  const codesTotal = finiteCount(detail.identity?.supplier_codes_total);
-  if (codesTotal != null || detail.identity?.supplier_codes_truncated === true) {
+  const codesTotal = field(detail.identity?.supplier_codes_total, "supplier_codes_total");
+  const codesLimit = field(detail.identity?.supplier_codes_limit, "supplier_codes_limit");
+  const codesNext = field(detail.identity?.supplier_codes_next_offset, "supplier_codes_next_offset");
+  if (codesTotal != null || detail.identity?.supplier_codes_truncated === true ||
+      codesLimit != null) {
     const codesReturned = Array.isArray(detail.identity?.supplier_codes)
       ? detail.identity.supplier_codes.length : null;
+    if (codesLimit === 0 && codesReturned) incoherent.push("supplier_codes_limit zero con codici restituiti");
     parts.push(
-      `codici fornitore: ${codesReturned ?? "non dichiarato"} restituiti` +
-      `${codesTotal != null ? ` di ${codesTotal}` : ""}` +
-      `${detail.identity?.supplier_codes_truncated === true ? ", elenco troncato" : ""}`,
+      codesLimit === 0
+        ? "codici fornitore: limite 0 (elenco non richiesto)"
+        : `codici fornitore: ${codesReturned ?? "non dichiarato"} restituiti` +
+          `${codesTotal != null ? ` di ${codesTotal}` : ""}` +
+          `${codesLimit != null ? ` (limite ${codesLimit})` : ""}` +
+          `${detail.identity?.supplier_codes_truncated === true ? ", elenco troncato" : ""}` +
+          `${codesNext != null ? `, prossimo offset codici ${codesNext}` : ""}`,
     );
   }
+  if (incoherent.length) parts.push(`metadata history incoerenti (${[...new Set(incoherent)].join(", ")})`);
   return parts.join(" · ");
 }
 
 export function excludedPointsMetaText(payload: any): string {
   if (!payload || typeof payload !== "object") return "";
-  const total = finiteCount(payload.excluded_points_total);
-  const returned = finiteCount(payload.excluded_points_returned) ??
+  const incoherent: string[] = [];
+  const field = (value: unknown, label: string): number | null => {
+    if (value == null) return null;
+    const parsed = finiteCount(value);
+    if (parsed == null) incoherent.push(label);
+    return parsed;
+  };
+  const total = field(payload.excluded_points_total, "excluded_points_total");
+  const returnedDeclared = field(payload.excluded_points_returned, "excluded_points_returned");
+  const returned = returnedDeclared ??
     (Array.isArray(payload.excluded_identity_points)
       ? payload.excluded_identity_points.length : null);
-  const limit = finiteCount(payload.excluded_points_limit);
-  if (total == null && returned == null && limit == null &&
-      payload.excluded_points_truncated == null) return "";
+  const limit = field(payload.excluded_points_limit, "excluded_points_limit");
+  const offset = field(payload.excluded_points_offset, "excluded_points_offset");
+  const nextOffset = field(payload.excluded_points_next_offset, "excluded_points_next_offset");
+  if (total == null && returned == null && limit == null && nextOffset == null &&
+      payload.excluded_points_truncated == null && !incoherent.length) return "";
+  if (limit === 0 && returned) incoherent.push("excluded_points_limit zero con punti restituiti");
+  if (limit != null && limit > 0 && returned != null && returned > limit) {
+    incoherent.push("punti esclusi restituiti oltre il cap");
+  }
+  if (nextOffset != null && offset != null && nextOffset <= offset) {
+    incoherent.push("excluded_points_next_offset non avanzante");
+  }
+  if (payload.excluded_points_has_more === false && nextOffset != null) {
+    incoherent.push("excluded_points next_offset con has_more falso");
+  }
+  if (limit === 0) {
+    return `punti esclusi: cap 0 (elenco non richiesto)${total != null ? `, totale dichiarato ${total}` : ""}` +
+      `${incoherent.length ? `, metadata incoerenti (${[...new Set(incoherent)].join(", ")})` : ""}`;
+  }
   return `punti esclusi dichiarati ${returned ?? "non dichiarato"} di ${total ?? "non dichiarato"}` +
     `${limit != null ? ` (cap ${limit})` : ""}` +
+    `${offset ? `, offset ${offset}` : ""}` +
     `${payload.excluded_points_truncated === true ? ", elenco troncato dal backend" : ""}` +
-    `${total != null && returned != null && returned > total ? ", metadata incoerenti" : ""}`;
+    `${payload.excluded_points_has_more === true
+      ? `, altri punti oltre il cap${nextOffset != null ? ` (prossimo offset ${nextOffset})` : ""}` : ""}` +
+    `${total != null && returned != null && returned > total ? ", metadata incoerenti" : ""}` +
+    `${incoherent.length ? `, metadata incoerenti (${[...new Set(incoherent)].join(", ")})` : ""}`;
 }
 
 export function supplierMatrixKey(supplier: { supplier_id?: number | string; supplier?: string; unit?: string }): string {
@@ -3216,6 +3914,10 @@ export function createEscapeStack() {
   let nextId = 1;
   return {
     register(handler: EscapeHandler): () => void {
+      // Stesso handler registrato due volte (re-render): una sola voce,
+      // così un Escape non chiude due livelli nested.
+      const existing = stack.findIndex((entry) => entry.handler === handler);
+      if (existing >= 0) stack.splice(existing, 1);
       const id = nextId++;
       stack.push({ id, handler });
       return () => {
@@ -3224,7 +3926,7 @@ export function createEscapeStack() {
       };
     },
     handleEscape(): boolean {
-      const top = stack[stack.length - 1];
+      const top = stack.pop();
       if (!top) return false;
       top.handler();
       return true;
@@ -3240,13 +3942,14 @@ export function registerEscapeHandler(handler: EscapeHandler): () => void {
   if (typeof window !== "undefined" && !escapeListenerInstalled) {
     escapeListenerInstalled = true;
     window.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      // Campi di ricerca/autocomplete gestiscono Escape localmente
-      // (chiusura lista/filtro) prima dei livelli dettaglio.
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+      // Autocomplete aperto gestisce Escape localmente (chiude solo la
+      // lista); a lista chiusa Escape raggiunge il livello nested top.
       const target = event.target as HTMLElement | null;
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT") &&
-          target.getAttribute("role") === "combobox") return;
+          target.getAttribute("role") === "combobox" &&
+          target.getAttribute("aria-expanded") === "true") return;
       if (globalEscapeStack.handleEscape()) event.preventDefault();
     });
   }
@@ -3270,59 +3973,137 @@ export function restoreFocus(
 /** Shaping pagina fatture online: metadata sanificati, consumer fail-closed. */
 export function shapeOnlineInvoicePage(gateway: any, options: { limit: number; offset: number }): any {
   const data = gateway || {};
-  const items = Array.isArray(data.items) ? data.items : [];
-  const limit = Math.max(1, finiteCount(options.limit) || 50);
+  const limit = Math.max(1, Math.min(finiteCount(options.limit) || 50, ONLINE_SEARCH_FETCH_CAP));
   const offset = finiteCount(options.offset) ?? 0;
+  const rawItems = Array.isArray(data.items) ? data.items : [];
+  const objectItems = rawItems.filter((item: any) => item && typeof item === "object");
+  let metadataIncoherent = objectItems.length !== rawItems.length ||
+    objectItems.length > limit;
+  const items = objectItems.slice(0, limit);
   const totalDeclaredRaw = finiteCount(data.total_declared) ?? finiteCount(data.total);
-  let metadataIncoherent = Boolean(
-    (data.total != null && finiteCount(data.total) == null) ||
-    (data.total_declared != null && finiteCount(data.total_declared) == null) ||
-    (totalDeclaredRaw != null && totalDeclaredRaw < offset + items.length),
-  );
+  if ((data.total != null && finiteCount(data.total) == null) ||
+      (data.total_declared != null && finiteCount(data.total_declared) == null) ||
+      (data.total != null && data.total_declared != null &&
+        finiteCount(data.total) !== finiteCount(data.total_declared)) ||
+      (totalDeclaredRaw != null && totalDeclaredRaw < offset + items.length)) {
+    metadataIncoherent = true;
+  }
+  if (data.count != null && finiteCount(data.count) !== objectItems.length) {
+    metadataIncoherent = true;
+  }
+  if (data.returned != null && finiteCount(data.returned) !== objectItems.length) {
+    metadataIncoherent = true;
+  }
+  if (data.offset != null && finiteCount(data.offset) !== offset) metadataIncoherent = true;
+  if (data.limit != null && (finiteCount(data.limit) == null || finiteCount(data.limit) === 0)) {
+    metadataIncoherent = true;
+  }
   const total = Math.max(totalDeclaredRaw ?? offset + items.length, offset + items.length);
   const mode = ["off", "shadow", "on"].includes(data.identity?.mode)
     ? data.identity.mode
     : ["off", "shadow", "on"].includes(data.mode) ? data.mode : undefined;
-  const suppliers = mergeSupplierBreakdown(data.suppliers) || undefined;
-  if (data.suppliers != null && !suppliers) metadataIncoherent = true;
+  const countsScopeRaw = [
+    data.counts_scope, data.identity?.counts_scope,
+    data.counts_basis, data.identity?.counts_basis, data.scope,
+  ].find((value) => typeof value === "string" && value) as string | undefined;
+  const countsScope = countsScopeRaw && KNOWN_COUNTS_SCOPES.has(countsScopeRaw)
+    ? countsScopeRaw : undefined;
+  const pertinentScope = Boolean(countsScope &&
+    (FETCHED_COUNTS_SCOPES.has(countsScope) || WIDER_COUNTS_SCOPES.has(countsScope) ||
+      ["returned_page", "page_items_only", "fetched_pool_page_items_only"].includes(countsScope)));
+  const hasCounts = [
+    data.reliable_rows, data.would_include_rows, data.suppliers,
+    data.suppliers_reliable, data.suppliers_would_include,
+    data.supplier_count_all, data.supplier_count_reliable,
+    data.supplier_count_would_include,
+  ].some((value) => value != null);
+  if (hasCounts && countsScopeRaw && !pertinentScope) metadataIncoherent = true;
+  const countField = (value: unknown): number | null => {
+    if (value == null) return null;
+    const parsed = finiteCount(value);
+    if (parsed == null) metadataIncoherent = true;
+    return parsed;
+  };
+  let reliableRows = countField(data.reliable_rows);
+  let wouldRows = countField(data.would_include_rows);
+  if (mode !== "on" && reliableRows) { metadataIncoherent = true; reliableRows = null; }
+  if (mode !== "shadow" && wouldRows) { metadataIncoherent = true; wouldRows = null; }
+  if (reliableRows != null && reliableRows > total) { metadataIncoherent = true; reliableRows = null; }
+  if (wouldRows != null && wouldRows > total) { metadataIncoherent = true; wouldRows = null; }
+  const breakdown = (
+    raw: unknown, expectedRows: number | null, kind: "all" | "reliable" | "would",
+  ): SupplierBreakdownEntry[] | undefined => {
+    if (raw == null) return undefined;
+    const merged = mergeSupplierBreakdown(raw);
+    if (!merged) { metadataIncoherent = true; return undefined; }
+    const sum = merged.reduce((acc, entry) => acc + entry.rows, 0);
+    if (kind === "reliable" && mode !== "on" && sum > 0) metadataIncoherent = true;
+    if (kind === "would" && mode !== "shadow" && sum > 0) metadataIncoherent = true;
+    if (sum > total) metadataIncoherent = true;
+    if (expectedRows != null && sum !== expectedRows) metadataIncoherent = true;
+    if (kind === "reliable" && reliableRows == null && mode === "on") reliableRows = sum;
+    if (kind === "would" && wouldRows == null && mode === "shadow") wouldRows = sum;
+    return merged;
+  };
+  const suppliers = breakdown(data.suppliers, null, "all");
   const suppliersReliable = mode === "on"
-    ? mergeSupplierBreakdown(data.suppliers_reliable) || undefined : undefined;
+    ? breakdown(data.suppliers_reliable, reliableRows, "reliable") : undefined;
   const suppliersWould = mode === "shadow"
-    ? mergeSupplierBreakdown(data.suppliers_would_include) || undefined : undefined;
+    ? breakdown(data.suppliers_would_include, wouldRows, "would") : undefined;
+  if (mode !== "on" && Array.isArray(data.suppliers_reliable) &&
+      data.suppliers_reliable.length) metadataIncoherent = true;
+  if (mode !== "shadow" && Array.isArray(data.suppliers_would_include) &&
+      data.suppliers_would_include.length) metadataIncoherent = true;
+  const supplierCount = (raw: unknown, list: SupplierBreakdownEntry[] | undefined) => {
+    if (raw == null) return list?.length;
+    const parsed = finiteCount(raw);
+    if (parsed == null || (list && parsed !== list.length) || parsed > total) {
+      metadataIncoherent = true;
+      return list?.length;
+    }
+    return parsed;
+  };
+  const supplierCountAll = supplierCount(
+    data.supplier_count_all ?? data.supplier_count, suppliers);
+  const supplierCountReliable = mode === "on"
+    ? supplierCount(data.supplier_count_reliable, suppliersReliable) : undefined;
+  const supplierCountWould = mode === "shadow"
+    ? supplierCount(data.supplier_count_would_include, suppliersWould) : undefined;
   const hasMore = offset + items.length < total;
+  const truncated = data.fetch_truncated === true || data.truncated === true;
   return {
     enabled: true,
     items,
     count: items.length,
     returned: items.length,
+    fetched_returned: objectItems.length,
     total,
     total_declared: total,
     fetched_count: items.length,
-    fetch_truncated: data.fetch_truncated === true || data.truncated === true || undefined,
-    truncated: data.truncated === true || data.fetch_truncated === true || undefined,
+    fetch_truncated: truncated || undefined,
+    truncated: truncated || undefined,
     has_more: hasMore,
-    next_offset: hasMore ? offset + limit : null,
+    has_more_unknown: !hasMore && truncated ? true : undefined,
+    next_offset: hasMore ? offset + items.length : null,
     beyond_pool: total > 0 && offset >= total,
     offset,
     limit,
     source: "supabase",
     scope: typeof data.scope === "string" && KNOWN_COUNTS_SCOPES.has(data.scope)
       ? data.scope : "central_online_page_cap",
-    counts_scope: typeof data.counts_scope === "string" && KNOWN_COUNTS_SCOPES.has(data.counts_scope)
-      ? data.counts_scope : undefined,
+    counts_scope: pertinentScope ? countsScope : undefined,
     metadata_incoherent: metadataIncoherent || undefined,
     identity: mode
       ? { ...(data.identity || {}), mode }
       : { consumer_mode_missing: true },
     suppliers,
-    supplier_count: suppliers?.length,
-    supplier_count_all: suppliers?.length,
+    supplier_count: supplierCountAll,
+    supplier_count_all: supplierCountAll,
     suppliers_reliable: suppliersReliable,
-    supplier_count_reliable: suppliersReliable?.length,
+    supplier_count_reliable: supplierCountReliable,
     suppliers_would_include: suppliersWould,
-    supplier_count_would_include: suppliersWould?.length,
-    reliable_rows: mode === "on" ? finiteCount(data.reliable_rows) ?? undefined : undefined,
-    would_include_rows: mode === "shadow"
-      ? finiteCount(data.would_include_rows) ?? undefined : undefined,
+    supplier_count_would_include: supplierCountWould,
+    reliable_rows: mode === "on" ? reliableRows ?? undefined : undefined,
+    would_include_rows: mode === "shadow" ? wouldRows ?? undefined : undefined,
   };
 }

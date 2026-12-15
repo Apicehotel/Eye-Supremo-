@@ -38,6 +38,7 @@ from ..product_identity_integration import (
     resolve_product_reference,
     row_identity_payload,
     finite_float,
+    sanitize_canonical_names,
     validate_central_identity_contract,
 )
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
@@ -639,7 +640,9 @@ def central_status():
 
 
 @router.get("/central/invoices")
-async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), offset: int = Query(0, ge=0), background_tasks: BackgroundTasks = None, role: str = Depends(current_role)):
+async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), offset: int = Query(0, ge=0), identity_preview_offset: int = Query(0, ge=0), background_tasks: BackgroundTasks = None, role: str = Depends(current_role)):
+    # identity_preview_offset pagina solo la preview shadow, separata
+    # da offset/limit principali; conteggi su tutto il pool dichiarato.
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
     from ..database import SessionLocal
@@ -651,7 +654,10 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
             if background_tasks is not None and central_configured():
                 background_tasks.add_task(refresh_central_cache)
             if q.strip():
-                row_page = cached_row_search(db, q, limit=limit, offset=offset)
+                row_page = cached_row_search(
+                    db, q, limit=limit, offset=offset,
+                    identity_preview_offset=identity_preview_offset,
+                )
                 if row_page.get("total") or row_page.get("identity_preview_total"):
                     return {
                         "enabled": True,
@@ -670,6 +676,7 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                         "suppliers_would_include": row_page.get("suppliers_would_include") or [],
                         "supplier_count_would_include": row_page.get("supplier_count_would_include") or 0,
                         "identity": row_page.get("identity"),
+                        "counts_basis": row_page.get("counts_basis") or (row_page.get("identity") or {}).get("counts_basis"),
                         "identity_preview_results": row_page.get("identity_preview_results") or [],
                         "identity_preview_total": row_page.get("identity_preview_total") or 0,
                         "identity_preview_returned": row_page.get("identity_preview_returned") or 0,
@@ -701,14 +708,21 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                 # Cache piena ma 0 match per questa query → prova Supabase
                 # (la cache può essere parziale/stale; non bloccare la ricerca).
             else:
-                cached = cached_search(db, q, limit, offset)
+                cached = cached_search(
+                    db, q, limit, offset,
+                    identity_preview_offset=identity_preview_offset,
+                )
                 return cached | {"source": "sqlite-cache", "sync": status}
     finally:
         db.close()
     # Cache vuota, oppure query senza match in cache: prova Supabase.
     if background_tasks is not None and central_configured():
         background_tasks.add_task(refresh_central_cache)
-    central = await central_invoice_search(q, limit, offset=offset)
+    central = await central_invoice_search(
+        q, limit, offset=offset,
+        **({"identity_preview_offset": identity_preview_offset}
+           if identity_preview_offset else {}),
+    )
     if central.get("items") or central.get("identity_preview_total") or not central.get("message"):
         if not isinstance(central.get("identity"), dict):
             # Compatibilità: risposta centrale senza meta identità.
@@ -750,9 +764,20 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
             )
             preview_total = central.get("identity_preview_total")
             preview_total = preview_total if type(preview_total) is int and preview_total >= 0 else 0
-            preview_results = central.get("identity_preview_results") or []
-            preview_returned = len(preview_results) if isinstance(preview_results, list) else 0
-            preview_has_more = preview_returned < preview_total
+            preview_results_all = central.get("identity_preview_results") or []
+            if not isinstance(preview_results_all, list):
+                preview_results_all = []
+            # Shape compat senza meta: preview già pagina del produttore
+            # oppure pool intero; offset esplicito si applica solo se
+            # il pool restituito supera la pagina richiesta.
+            if len(preview_results_all) > effective_limit:
+                preview_results = preview_results_all[
+                    identity_preview_offset:identity_preview_offset + effective_limit
+                ]
+            else:
+                preview_results = preview_results_all[:effective_limit]
+            preview_returned = len(preview_results)
+            preview_has_more = identity_preview_offset + preview_returned < preview_total
             central = {
                 **central,
                 "items": items,
@@ -775,24 +800,53 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                 "identity_preview_results": preview_results,
                 "identity_preview_total": preview_total,
                 "identity_preview_returned": preview_returned,
-                "identity_preview_offset": 0,
+                "identity_preview_offset": identity_preview_offset,
                 "identity_preview_limit": effective_limit,
                 "identity_preview_has_more": preview_has_more,
                 "identity_preview_has_more_known": preview_has_more,
                 "identity_preview_has_more_unknown": bool(not preview_has_more and total_incoherent),
-                "identity_preview_next_offset": preview_returned if preview_has_more else None,
-                "identity_preview_offset_beyond_pool": False,
+                "identity_preview_next_offset": (
+                    identity_preview_offset + preview_returned
+                    if preview_has_more else None
+                ),
+                "identity_preview_offset_beyond_pool": bool(
+                    identity_preview_offset >= preview_total
+                    and (preview_total or identity_preview_offset)
+                ),
                 "identity_preview_truncated": bool(central.get("identity_preview_truncated") or preview_returned < preview_total),
                 "limit": effective_limit,
+                "counts_basis": "page_items_only",
                 **central_search_identity_meta(
                     items, consumer_mode=mode, counts_basis="page_items_only"
                 ),
+                **{
+                    f"identity_preview_{key}": value
+                    for key, value in central_search_identity_meta(
+                        [item for item in preview_results_all if isinstance(item, dict)],
+                        consumer_mode=mode,
+                        counts_basis="identity_preview_page_items_only",
+                    ).items()
+                    if key in {
+                        "suppliers", "supplier_count",
+                        "suppliers_would_include",
+                        "supplier_count_would_include",
+                    }
+                },
             }
         return central | {"source": "supabase"}
     db = SessionLocal()
     try:
-        cached = cached_search(db, q, limit, offset)
-        return cached | {"source": "sqlite-cache-offline", "offline": True, "remote_message": central.get("message")}
+        cached = cached_search(
+            db, q, limit, offset,
+            identity_preview_offset=identity_preview_offset,
+        )
+        return cached | {
+            "source": "sqlite-cache-offline", "offline": True,
+            "remote_message": central.get("message"),
+            "fetch_partial": bool(central.get("fetch_partial")),
+            "fetch_failed": bool(central.get("fetch_failed") or central.get("message")),
+            "counts_basis": (cached.get("identity") or {}).get("counts_basis"),
+        }
     finally:
         db.close()
 
@@ -935,6 +989,70 @@ async def invoice_reference(ref: str, role: str = Depends(current_role), db: Ses
     raise HTTPException(404, "Fattura di riferimento non trovata")
 
 
+def _capped_reason_counts(reasons: dict[str, int], limit: int = 50) -> dict[str, int]:
+    """Ragioni escluse cappate/sanitizzate: chiavi note o identity_unknown."""
+    from ..product_identity_integration import KNOWN_EXCLUSION_REASONS
+    cleaned: dict[str, int] = {}
+    for reason, count in reasons.items():
+        key = reason if reason in KNOWN_EXCLUSION_REASONS | {
+            "analysis_status_not_product", "expected_product_uuid_required",
+            "expected_product_uuid_conflict",
+        } else "identity_unknown"
+        cleaned[key] = cleaned.get(key, 0) + int(count or 0)
+    return dict(sorted(cleaned.items(), key=lambda item: (-item[1], item[0]))[:limit])
+
+
+def _fix_history_pagination_metadata(detail: dict, history_limit, history_offset) -> dict:
+    """Metadata history coerenti per limit=0 (finestra vuota dichiarata).
+
+    paginate_history_detail (altro modulo) con limit 0 mette offset a
+    fine pool e has_more False: qui limit 0 significa nessuna riga
+    restituita, totale noto, has_more se esiste history e next_offset
+    all'offset richiesto (o 0), mai oltre il totale in silenzio.
+    """
+    pagination = detail.get("history_pagination")
+    if not isinstance(pagination, dict) or history_limit != 0:
+        return detail
+    requested_offset = max(0, int(history_offset or 0))
+    lists = pagination.get("lists") if isinstance(pagination.get("lists"), dict) else {}
+    for meta in lists.values():
+        if not isinstance(meta, dict):
+            continue
+        total = meta.get("total") if type(meta.get("total")) is int else 0
+        meta.update({
+            "limit": 0,
+            "offset": requested_offset,
+            "returned": 0,
+            "truncated": total > 0,
+            "has_more": bool(requested_offset < total),
+            "has_more_known": bool(requested_offset < total),
+            "has_more_unknown": False,
+            "next_offset": None,
+            "limit_zero": True,
+            "can_progress": False,
+            "offset_beyond_total": bool(requested_offset > total),
+            "window": "explicit_offset_chronological" if history_offset is not None else "latest",
+        })
+    main = lists.get("history") or {}
+    pagination.update({
+        "limit": 0,
+        "offset": history_offset,
+        "returned": 0,
+        "truncated": any(
+            bool(meta.get("truncated")) for meta in lists.values()
+            if isinstance(meta, dict)
+        ),
+        "has_more": bool(main.get("has_more")),
+        "has_more_known": bool(main.get("has_more")),
+        "has_more_unknown": False,
+        "next_offset": None,
+        "limit_zero": True,
+        "can_progress": False,
+        "offset_beyond_total": bool(main.get("offset_beyond_total")),
+    })
+    return detail
+
+
 def _validated_history_stats(rows: list[dict]) -> dict:
     """Statistiche solo da righe validate, unità dominante deterministica."""
     by_unit: dict[str, list[float]] = {}
@@ -961,19 +1079,32 @@ def _validated_history_stats(rows: list[dict]) -> dict:
             "max_price": max(unit_prices) if unit_prices else None,
             "avg_price": round(sum(unit_prices) / len(unit_prices), 4) if unit_prices else None,
         }
+    ranked_units = sorted(counts, key=lambda unit: (-counts[unit], unit))
+    capped_units = ranked_units[:50]
+    other_ranked = [unit for unit in ranked_units if unit != dominant]
     return {
         "purchases": counts.get(dominant, 0) if dominant else 0,
         "priced_purchases": len(prices),
         "purchases_all_units": sum(counts.values()),
-        "purchases_by_unit": dict(sorted(counts.items())),
-        "stats_by_unit": stats_by_unit,
+        "purchases_by_unit": {unit: counts[unit] for unit in capped_units},
+        "purchases_by_unit_total": len(counts),
+        "purchases_by_unit_truncated": len(counts) > 50,
+        "stats_by_unit": {unit: stats_by_unit[unit] for unit in capped_units},
+        "stats_by_unit_total": len(stats_by_unit),
+        "stats_by_unit_truncated": len(stats_by_unit) > 50,
         "price_unit": dominant,
         "dominant_unit": dominant,
-        "other_units": [unit for unit in sorted(counts) if unit != dominant],
+        "other_units": other_ranked[:50],
+        "other_units_total": len(other_ranked),
+        "other_units_truncated": len(other_ranked) > 50,
+        "original_units": capped_units,
+        "original_units_total": len(counts),
+        "original_units_truncated": len(counts) > 50,
+        "quantities_by_unit": {unit: counts[unit] for unit in capped_units},
         "other_units_detail": [
             {"unit": unit, "purchases": counts[unit],
              "priced_purchases": len(by_unit.get(unit, []))}
-            for unit in sorted(counts) if unit != dominant
+            for unit in other_ranked[:50]
         ],
         "min_price": min(prices) if prices else None,
         "max_price": max(prices) if prices else None,
@@ -1058,13 +1189,16 @@ async def central_product_detail_route(
                         "product_id": local_product.id,
                         "product_uuid": local_product.uuid,
                         "identity_state": local_product.identity_state,
-                        "canonical_names": sorted({
-                            name for name in (
-                                central_product.get("nome_canonico"),
-                                *(central_product.get("canonical_names") or []),
+                        "canonical_names": sanitize_canonical_names(
+                            [
+                                *sanitize_canonical_names(
+                                    central_product.get("canonical_names"),
+                                    central_product.get("nome_canonico"),
+                                ),
                                 local_product.nome_canonico,
-                            ) if name
-                        }),
+                            ],
+                            local_product.nome_canonico,
+                        ),
                     }
                 else:
                     detail["identity"] = {
@@ -1152,7 +1286,7 @@ async def central_product_detail_route(
                     for row in excluded_preview:
                         reason = str((row.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
                         reasons[reason] = reasons.get(reason, 0) + 1
-                    detail["history_excluded_reasons"] = reasons
+                    detail["history_excluded_reasons"] = _capped_reason_counts(reasons)
                     detail["history_excluded_are_preview"] = True
                     detail["stats"] = None
                     detail["stats_preview"] = _validated_history_stats(would_include)
@@ -1255,7 +1389,7 @@ async def central_product_detail_route(
                     for row in excluded_history:
                         reason = str((row.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
                         reasons[reason] = reasons.get(reason, 0) + 1
-                    detail["history_excluded_reasons"] = reasons
+                    detail["history_excluded_reasons"] = _capped_reason_counts(reasons)
                     detail["history_excluded_are_preview"] = False
                     product_detail = dict(detail.get("product") or {})
                     for field in ("purchases", "min_price", "max_price", "avg_price"):
@@ -1286,7 +1420,10 @@ async def central_product_detail_route(
             finally:
                 db.close()
             from ..supplier_orders import paginate_history_detail
-            return paginate_history_detail(detail, history_limit, history_offset)
+            return _fix_history_pagination_metadata(
+                paginate_history_detail(detail, history_limit, history_offset),
+                history_limit, history_offset,
+            )
     except HTTPException:
         raise
     except Exception:
@@ -1428,7 +1565,7 @@ async def central_product_detail_route(
             "history_excluded_preview": history_excluded_preview,
             "history_excluded_count": len(history_excluded),
             "history_excluded_preview_count": len(history_excluded_preview),
-            "history_excluded_reasons": excluded_reasons,
+            "history_excluded_reasons": _capped_reason_counts(excluded_reasons),
             "history_excluded_are_preview": mode == "shadow",
             "stats": stats,
             "stats_preview": stats_preview,
@@ -1436,7 +1573,10 @@ async def central_product_detail_route(
             "product": product_payload, "history": history_items,
         }
         from ..supplier_orders import paginate_history_detail
-        return paginate_history_detail(detail, history_limit, history_offset)
+        return _fix_history_pagination_metadata(
+            paginate_history_detail(detail, history_limit, history_offset),
+            history_limit, history_offset,
+        )
     finally:
         db.close()
 

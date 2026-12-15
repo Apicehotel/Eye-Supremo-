@@ -30,6 +30,7 @@ from .product_identity_integration import (
     mark_local_authoritative,
     occurrence_key,
     reliability_summary,
+    sanitize_canonical_names,
     sanitized_exclusion_reason,
     selector_totals,
     supplier_breakdown_normalized,
@@ -677,8 +678,23 @@ def _slim_selector_matches(report: dict[str, Any]) -> list[dict[str, Any]]:
             }
             if normalized_units != {unit}:
                 continue
+        label = item.get("label") if item.get("label") in {
+            "identity_preview", "identity_multiple_candidates",
+            "identity_selected",
+        } else None
+        exclusion = (
+            sanitized_exclusion_reason(item.get("exclusion_reason"))
+            if item.get("exclusion_reason") else None
+        )
+        if label in {"identity_preview", "identity_selected"} and exclusion:
+            label = None
+        if label == "identity_multiple_candidates" and exclusion != "identity_multiple_candidates":
+            label = None
         matches.append({
             "canonical_name": canonical_name.strip(),
+            "canonical_names": sanitize_canonical_names(
+                item.get("canonical_names"), canonical_name.strip()
+            ),
             "product_uuid": product_uuid,
             "purchases": purchases,
             "observations": observations,
@@ -689,23 +705,76 @@ def _slim_selector_matches(report: dict[str, Any]) -> list[dict[str, Any]]:
             "units": [unit],
             "total_spend_eur": total_spend,
             "absolute_spend_eur": absolute_spend,
-            "exclusion_reason": sanitized_exclusion_reason(item.get("exclusion_reason"))
-            if item.get("exclusion_reason") else None,
-            "label": item.get("label") if item.get("label") in {
-                "identity_preview", "identity_multiple_candidates",
-                "identity_selected",
-            } else None,
+            "exclusion_reason": exclusion,
+            "label": label,
         })
     return matches
 
 
 def _slim_excluded_points(excluded: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Esclusi slim senza flag autodichiarati incoerenti.
+
+    would_include/reliable solo shape qualificata confirmed/auto_high
+    attiva; candidato solo suggested/would-be qualificato; label solo
+    coerente con esclusione/would_include.
+    """
     out = []
     for point in excluded[:12]:
         if not isinstance(point, dict):
             continue
         identity = point.get("identity") if isinstance(point.get("identity"), dict) else {}
-        state = identity.get("state")
+        state = identity.get("state") if identity.get("state") in KNOWN_IDENTITY_STATES else "unknown"
+        mode = identity.get("mode") if identity.get("mode") in {"off", "shadow", "on"} else None
+        product_uuid = canonical_uuid(identity.get("product_uuid"))
+        candidate_uuid = canonical_uuid(identity.get("candidate_product_uuid"))
+        exclusion = sanitized_exclusion_reason(identity.get("exclusion_reason"), state)
+        qualified = bool(
+            state in {"confirmed", "auto_high"}
+            and identity.get("identity_state") == "confirmed"
+            and identity.get("product_status") == "active"
+            and product_uuid is not None
+            and (candidate_uuid is None or candidate_uuid == product_uuid)
+        )
+        would_include = bool(
+            qualified and identity.get("would_include_in_on") is True
+            and identity.get("exclusion_reason") is None
+        )
+        reliable = bool(
+            qualified and mode == "on" and identity.get("reliable") is True
+            and identity.get("exclusion_reason") is None
+        )
+        suggested_qualified = bool(
+            state == "suggested"
+            and identity.get("identity_state") == "confirmed"
+            and identity.get("product_status") == "active"
+            and candidate_uuid is not None
+            and identity.get("reliable") is False
+            and identity.get("would_include_in_on") is False
+            and identity.get("exclusion_reason") == "identity_suggested"
+            and identity.get("would_be_reliable") is (identity.get("band") == "auto_high")
+            and identity.get("band") in {"suggested", "auto_high"}
+        )
+        would_be = bool(
+            (qualified and identity.get("would_be_reliable") is True)
+            or (suggested_qualified and identity.get("band") == "auto_high")
+        )
+        canonical_name = identity.get("canonical_name")
+        candidate_name = identity.get("candidate_canonical_name")
+        shown_name = None
+        if qualified and isinstance(canonical_name, str) and canonical_name.strip():
+            shown_name = canonical_name.strip()
+        elif suggested_qualified and isinstance(candidate_name, str) and candidate_name.strip():
+            shown_name = candidate_name.strip()
+        label = identity.get("label")
+        if label in {"identity_preview", "identity_selected"} and not would_include:
+            label = None
+        elif label == "identity_multiple_candidates" and exclusion != "identity_multiple_candidates":
+            label = None
+        elif label not in {
+            "identity_preview", "identity_selected",
+            "identity_multiple_candidates", None,
+        }:
+            label = exclusion
         out.append({
             "invoice": point.get("invoice"),
             "date": point.get("date"),
@@ -714,18 +783,25 @@ def _slim_excluded_points(excluded: list[dict[str, Any]]) -> list[dict[str, Any]
             "spend_eur": point.get("spend_eur"),
             "source": point.get("source"),
             "identity": {
-                "mode": identity.get("mode"),
-                "state": state if state in KNOWN_IDENTITY_STATES else "unknown",
-                "reliable": identity.get("reliable") is True,
-                "would_be_reliable": identity.get("would_be_reliable") is True,
-                "would_include_in_on": identity.get("would_include_in_on") is True,
-                "product_uuid": canonical_uuid(identity.get("product_uuid")),
-                "candidate_product_uuid": canonical_uuid(identity.get("candidate_product_uuid")),
-                "canonical_name": identity.get("canonical_name") or identity.get("candidate_canonical_name"),
-                "identity_state": identity.get("identity_state"),
-                "exclusion_reason": sanitized_exclusion_reason(
-                    identity.get("exclusion_reason"), state
+                "mode": mode,
+                "state": state,
+                "reliable": reliable,
+                "would_be_reliable": would_be,
+                "would_include_in_on": would_include,
+                "product_uuid": product_uuid if qualified else None,
+                "candidate_product_uuid": (
+                    candidate_uuid if suggested_qualified
+                    else product_uuid if qualified and not would_include else None
                 ),
+                "canonical_name": shown_name,
+                "candidate_canonical_name": shown_name if suggested_qualified else None,
+                "canonical_names": sanitize_canonical_names(
+                    identity.get("canonical_names"), shown_name
+                ) if shown_name else [],
+                "identity_state": identity.get("identity_state") if identity.get("identity_state") in KNOWN_IDENTITY_STATES else None,
+                "product_status": identity.get("product_status") if identity.get("product_status") in {"active", "archived", "merged"} else None,
+                "exclusion_reason": None if would_include else exclusion,
+                "label": label,
             },
         })
     return out
@@ -743,6 +819,15 @@ def _slim_historical(report: dict[str, Any] | None) -> dict[str, Any] | None:
         ),
     }
     matches = _slim_selector_matches(report)
+    raw_matches = report.get("identity_matches") or report.get("matches") or []
+    matches_meta = {
+        "identity_matches_total": len(raw_matches),
+        "identity_matches_returned": len(matches),
+        "identity_matches_truncated": len(raw_matches) > len(matches),
+        "identity_matches_limit": 12,
+        "counts_basis": report.get("counts_basis") or "report_identity_entries_before_occurrence_dedupe",
+        "excluded_points_basis": report.get("excluded_points_basis") or "occurrence_deduped_across_sources",
+    }
     if not report.get("summary"):
         return {
             "summary": None,
@@ -751,6 +836,7 @@ def _slim_historical(report: dict[str, Any] | None) -> dict[str, Any] | None:
             "matches": matches,
             "excluded_identity_points": _slim_excluded_points(excluded),
             **excluded_meta,
+            **matches_meta,
             "comparison_note": report.get("comparison_note"),
         }
     suppliers = []
@@ -784,13 +870,19 @@ def _slim_historical(report: dict[str, Any] | None) -> dict[str, Any] | None:
         "supplier_count": len(comparable_suppliers),
         # Fornitori distinti (forma legale unita), non blocchi unità.
         "supplier_count_all_units": len(all_suppliers),
-        "units": report.get("units") or [],
+        "units": (report.get("units") or [])[:50],
+        "units_total": report.get("units_total", len(report.get("units") or [])),
+        "units_truncated": bool(report.get("units_truncated") or len(report.get("units") or []) > 50),
+        "suppliers_total": len(report.get("suppliers") or []),
+        "suppliers_returned": len(suppliers),
+        "suppliers_truncated": len(report.get("suppliers") or []) > len(suppliers),
         "comparison_note": report.get("comparison_note"),
         "identity": report.get("identity"),
         "identity_matches": matches,
         "matches": matches,
         "excluded_identity_points": _slim_excluded_points(excluded),
         **excluded_meta,
+        **matches_meta,
     }
 
 
@@ -1205,7 +1297,8 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
     valid = [item for item in prepared if item["price"] is not None]
     if mode == "on":
         reliable_valid = [item for item in valid if item["uuid"]]
-        uuids = sorted({item["uuid"] for item in reliable_valid})
+        # UUID qualificato solo prezzo0: ambiguità dichiarata.
+        uuids = sorted({item["uuid"] for item in prepared if item["uuid"]})
         if len(uuids) > 1:
             matches = selector_matches(reliable_valid, label="identity_multiple_candidates")
             entries = []
@@ -1242,7 +1335,10 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             item for item in valid
             if item["identity"].get("would_include_in_on") and item["declared_uuid"]
         ]
-        preview_uuids = sorted({item["declared_uuid"] for item in preview_pool})
+        preview_uuids = sorted({
+            item["declared_uuid"] for item in prepared
+            if item["identity"].get("would_include_in_on") and item["declared_uuid"]
+        })
         preview_selected = preview_uuids[0] if len(preview_uuids) == 1 else None
         preview_unit = None
         if preview_pool:
@@ -1266,10 +1362,10 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             )
             if included_preview:
                 reason = None
-            elif mode == "shadow" and len(preview_uuids) > 1 and item["identity"].get("would_include_in_on"):
-                reason = "identity_multiple_candidates"
             elif item["identity"].get("would_include_in_on") and item["price"] is None:
                 reason = "invalid_price"
+            elif mode == "shadow" and len(preview_uuids) > 1 and item["identity"].get("would_include_in_on"):
+                reason = "identity_multiple_candidates"
             elif mode == "shadow" and item["identity"].get("would_include_in_on"):
                 reason = "unit_incompatible"
             elif mode == "on" and item["uuid"] and item["price"] is None:
@@ -1326,7 +1422,10 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         _dominant_unit(preview_unit_counts)
         if preview_unit_counts else dominant_unit
     )
-    declared_uuids = sorted({item["declared_uuid"] for item in preview_pool})
+    declared_uuids = sorted({
+        item["declared_uuid"] for item in prepared
+        if item["identity"].get("would_include_in_on") and item["declared_uuid"]
+    })
     shadow_selected_uuid = declared_uuids[0] if len(declared_uuids) == 1 else None
     entries = []
     excluded = []
@@ -1351,10 +1450,10 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             )
             if included:
                 reason = None
-            elif len(declared_uuids) > 1 and item["identity"].get("would_include_in_on"):
-                reason = "identity_multiple_candidates"
             elif item["identity"].get("would_include_in_on") and item["price"] is None:
                 reason = "invalid_price"
+            elif len(declared_uuids) > 1 and item["identity"].get("would_include_in_on"):
+                reason = "identity_multiple_candidates"
             elif item["identity"].get("would_include_in_on"):
                 reason = "unit_incompatible"
             else:
@@ -1462,7 +1561,9 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         "query": product_needle,
         "summary": summary,
         "suppliers": supplier_blocks,
-        "units": sorted({block["unit"] for block in supplier_blocks}),
+        "units": sorted({block["unit"] for block in supplier_blocks})[:50],
+        "units_total": len({block["unit"] for block in supplier_blocks}),
+        "units_truncated": len({block["unit"] for block in supplier_blocks}) > 50,
         "dates": sorted({point["date"] for point in comparable_points if point.get("date")}),
         "identity": identity,
         "identity_matches": matches,

@@ -5,7 +5,7 @@
 import type { ApiArea, DataService } from "./dataService.ts";
 import { HOTELS } from "./reviewLexicon.ts";
 import * as reviewsEngine from "./reviewsEngine.ts";
-import { ONLINE_SEARCH_FETCH_CAP, shapeOnlineInvoicePage, shapeOnlineSearchResult } from "./productIdentity.ts";
+import { ONLINE_SEARCH_FETCH_CAP, onlineCatalogFetchLimit, shapeOnlineCatalogPage, shapeOnlineInvoicePage, shapeOnlineSearchResult } from "./productIdentity.ts";
 
 const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env || {};
 const baseUrl = String(env.VITE_SUPABASE_URL || "").replace(/\/+$/, "");
@@ -208,9 +208,14 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
     if (q) {
       // Perimetro sufficiente dichiarato: si scarica fino al cap gateway
       // (500), poi tier/diversificazione e limit+offset reali in UI.
-      // Conteggio/scope/troncamento sono dichiarati da
-      // shapeOnlineSearchResult (fetched vs totale gateway separati).
-      const r = await gateway({ action: "search_invoices", query: q, limit: ONLINE_SEARCH_FETCH_CAP });
+      // identity_preview_offset è inoltrato al gateway (se lo supporta)
+      // e comunque applicato/dichiarato nello shaping preview separata.
+      const previewOffset = Math.max(0, Number(url.searchParams.get("identity_preview_offset")) || 0);
+      const r = await gateway({
+        action: "search_invoices", query: q, limit: ONLINE_SEARCH_FETCH_CAP,
+        identity_preview_offset: previewOffset,
+        identity_preview_limit: limit,
+      });
       if (r.status !== 200) return failure(r);
       return reply(shapeOnlineSearchResult({
         fetched: r.data.items || [],
@@ -218,6 +223,8 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
         limit,
         offset,
         fetchCap: ONLINE_SEARCH_FETCH_CAP,
+        identityPreviewOffset: previewOffset,
+        identityPreviewLimit: limit,
       }));
     }
     const r = await gateway({ action: "invoice_page", limit, offset });
@@ -233,36 +240,20 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
   const route = url.pathname.replace(/\/+$/, "");
   if ((options?.method || "GET").toUpperCase() !== "GET") return unavailable();
   if (route === "/products") {
-    const limit = Math.min(Number(url.searchParams.get("limit")) || 200, 500);
-    const skip = Math.max(0, Number(url.searchParams.get("skip")) || 0);
-    const r = await rpc("eye_central_product_page", { p_query: url.searchParams.get("q") || "", p_limit: limit });
+    const rawLimit = Number(url.searchParams.get("limit"));
+    const limit = Number.isInteger(rawLimit) && rawLimit > 0
+      ? Math.min(rawLimit, 500) : 200;
+    const rawSkip = Number(url.searchParams.get("skip"));
+    const skip = Number.isInteger(rawSkip) && rawSkip > 0 ? rawSkip : 0;
+    // Skip raggiungibile: fetch skip+limit entro il cap 500, poi slice
+    // nello shaping (overcap/totale malformato dichiarati lì).
+    const fetchLimit = onlineCatalogFetchLimit(limit, skip);
+    const r = await rpc("eye_central_product_page", { p_query: url.searchParams.get("q") || "", p_limit: fetchLimit });
     if (!r.ok) return r;
     const data = await r.json();
-    const allItems = data.items || [];
-    const items = skip ? allItems.slice(skip) : allItems;
-    if (!url.searchParams.get("meta")) return reply(items);
-    const centralTotal = typeof data.total === "number" ? data.total : null;
-    // Fetch troncato solo se il totale centrale dichiarato supera il
-    // caricato, o pagina piena senza totale (altri possibili oltre cap).
-    const fetchTruncated = centralTotal != null
-      ? centralTotal > allItems.length
-      : allItems.length >= limit;
-    return reply({
-      items, total: allItems.length, pool_total: allItems.length,
-      returned: items.length, loaded: allItems.length,
-      skip, limit, source: data.source || "supabase-online",
-      pool_sources: data.pool_sources || data.sources,
-      fetch_limit: limit,
-      fetch_truncated: fetchTruncated, truncated: fetchTruncated,
-      total_truncated: fetchTruncated, total_is_pool: true,
-      central_total: centralTotal,
-      total_basis: "online_page_only",
-      has_more: skip + items.length < allItems.length,
-      next_offset: skip + items.length < allItems.length ? skip + items.length : null,
-      beyond_pool: allItems.length > 0 && skip >= allItems.length,
-      pagination_capped: fetchTruncated,
-      max_reachable: fetchTruncated ? limit : null,
-    });
+    const shaped = shapeOnlineCatalogPage(data, { limit, skip });
+    if (!url.searchParams.get("meta")) return reply(shaped.items);
+    return reply(shaped);
   }
   if (route === "/product-config" || route === "/product-tracking") return reply({});
   return unavailable();

@@ -27,12 +27,16 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   const [data, setData] = useState<any>();
   const [error, setError] = useState<string>();
   const [filter, setFilter] = useState("");
+  const [rowLimit, setRowLimit] = useState(200);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const firstHit = useRef<HTMLTableRowElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     setFilter("");
+    setRowLimit(200);
     setData(undefined);
     setError(undefined);
     if (!target) return;
@@ -58,8 +62,10 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   }, [target]);
   useEffect(() => {
     if (!target) return;
-    return registerEscapeHandler(onClose);
-  }, [target, onClose]);
+    // Registrazione stabile per target: re-render/onClose inline non
+    // sposta questo dialog sopra livelli nested aperti dopo.
+    return registerEscapeHandler(() => onCloseRef.current());
+  }, [target]);
   useEffect(() => {
     if (!target) return;
     const onKey = (event: KeyboardEvent) => {
@@ -78,7 +84,7 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [target, onClose]);
+  }, [target]);
   const needle = (target?.highlight || "").trim().toLowerCase();
   const isHit = (row: any) => isHighlighted(row, target?.highlight);
   const query = filter.trim().toLowerCase();
@@ -106,14 +112,14 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
             {data.rows?.length ? (
               <>
               <div className="invoice-ref-search">
-                <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Cerca nelle righe della fattura…" aria-label="Cerca nelle righe della fattura" />
+                <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape" && filter) { event.preventDefault(); setFilter(""); } }} placeholder="Cerca nelle righe della fattura…" aria-label="Cerca nelle righe della fattura" />
                 <span className="muted" role="status">{query ? `${rows.length} di ${data.rows.length} righe` : `${data.rows.length} righe`}{hits ? ` · ${hits} evidenziat${hits === 1 ? "a" : "e"}` : ""}</span>
               </div>
               <div className="table-wrap">
                 <table>
                   <thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Totale riga</th></tr></thead>
                   <tbody>
-                    {rows.map((row: any, i: number) => {
+                    {rows.slice(0, rowLimit).map((row: any, i: number) => {
                       const hit = isHit(row);
                       const ref = hit && !hitMarked ? ((hitMarked = true), firstHit) : undefined;
                       return (
@@ -126,6 +132,7 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
                     ); })}
                   </tbody>
                 </table>
+                {rows.length > rowLimit && <button type="button" className="secondary-btn" aria-label={`Mostra altre righe fattura, ${rows.length - rowLimit} restanti`} onClick={() => setRowLimit((value) => value + 200)}>Mostra altre righe ({rows.length - rowLimit} restanti)</button>}
               </div>
               </>
             ) : <p className="muted">Righe della fattura non disponibili offline: riprova con la connessione attiva.</p>}

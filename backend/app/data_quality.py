@@ -352,7 +352,10 @@ def _policies(db: Session) -> dict[str, Any]:
         "total_rows": total["rows"],
         "total_spend_eur": total["spend_eur"],
         "statuses": sorted(statuses, key=lambda item: item["status"]),
-        "reasons": reasons,
+        "reasons": reasons[:100],
+        "reasons_total": len(reasons),
+        "reasons_truncated": len(reasons) > 100,
+        "reasons_limit": 100,
     }
 
 
@@ -956,12 +959,19 @@ def _csv_value(value: Any) -> Any:
     if isinstance(value, float):
         return format(Decimal(str(value)), "f").replace(".", ",")
     if isinstance(value, str):
-        stripped = value.strip()
+        # Prefissi invisibili (NBSP, BOM, zero-width, VT/FF, spazi
+        # Unicode) non devono nascondere una formula a Excel.
+        invisible = (
+            " \t\r\n\x0b\x0c\xa0\u1680\u2000\u2001\u2002\u2003"
+            "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f"
+            "\u205f\u3000\ufeff\u200b\u200c\u200d\u2060\u00ad"
+        )
+        stripped = value.strip(invisible)
         # Negativi/positivi stringa numerici restano numeri coerenti
         # (decimali con virgola), non testo con apostrofo.
         if _CSV_NUMERIC_STRING.match(stripped):
             return stripped.replace(".", ",").lstrip("+")
-        stripped = value.lstrip(" \t\r\n")
+        stripped = value.lstrip(invisible)
         if stripped.startswith(_CSV_FORMULA_PREFIXES):
             return "'" + value
     return value
@@ -1068,6 +1078,7 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         aliases_identity = coverage_identity.get("aliases", {})
         for metric in (
             "total", "with_supplier_code", "conflicts", "supplier_code_conflicts",
+            "rejected_conflicts", "supplier_code_rejected_conflicts",
             "valid", "valid_confirmed", "valid_suggested", "invalid",
             "invalid_status", "expired", "future", "future_and_expired",
             "expired_all_statuses", "future_all_statuses",

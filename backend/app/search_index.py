@@ -649,14 +649,21 @@ def invoice_search_page(
     query: str,
     role_name: str = "developer",
     *,
-    limit: int = 50,
+    limit: int | None = 50,
     offset: int = 0,
+    identity_preview_offset: int = 0,
 ) -> dict:
-    """Cerca su tutto l'archivio; paginazione solo per la risposta UI."""
+    """Cerca su tutto l'archivio; paginazione solo per la risposta UI.
+
+    ``limit=None/0`` = unlimited dal offset. Preview shadow paginata
+    a parte con ``identity_preview_offset``; conteggi su tutto il set.
+    """
     records, identity_meta = _collect_all_matches_with_meta(db, query, role_name=role_name)
     offset = max(0, int(offset or 0))
-    limit = max(1, int(limit or 50))
-    page = records[offset: offset + limit]
+    preview_offset = max(0, int(identity_preview_offset or 0))
+    unlimited = limit is None or int(limit) <= 0
+    page_size = None if unlimited else max(1, int(limit))
+    page = records[offset:] if unlimited else records[offset: offset + page_size]
     mode = get_product_identity_mode(db)
 
     # Una sola passata per summary/supplier/counts su token comuni.
@@ -711,7 +718,10 @@ def invoice_search_page(
         return sorted(
             (dict(entry) for entry in bucket["suppliers"].values()),
             key=lambda entry: (-entry["rows"], entry["supplier"].lower()),
-        )
+        )[:100]
+
+    def breakdown_count(bucket: dict) -> int:
+        return len(bucket["suppliers"])
 
     suppliers = breakdown(totals["all"])
     suppliers_reliable = breakdown(totals["reliable"])
@@ -733,6 +743,33 @@ def invoice_search_page(
         r for r in preview_records if (r.get("identity") or {}).get("would_be_reliable")
     ]
 
+    def preview_breakdown(extra: list[dict]) -> list[dict]:
+        grouped: dict[str, dict] = {}
+        for record in extra:
+            supplier = str(record.get("supplier") or "—")
+            key = supplier_occurrence_key(supplier) or "—"
+            grouped.setdefault(key, {"supplier": supplier, "rows": 0})["rows"] += 1
+        return sorted(
+            grouped.values(),
+            key=lambda entry: (-entry["rows"], entry["supplier"].lower()),
+        )[:100]
+
+    def merged_breakdown(bucket_name: str, extra: list[dict]) -> list[dict]:
+        grouped: dict[str, dict] = {}
+        for entry in breakdown(totals[bucket_name]):
+            key = supplier_occurrence_key(entry["supplier"]) or "—"
+            grouped[key] = dict(entry)
+        for entry in preview_breakdown(extra):
+            key = supplier_occurrence_key(entry["supplier"]) or "—"
+            if key in grouped:
+                grouped[key]["rows"] += entry["rows"]
+            else:
+                grouped[key] = dict(entry)
+        return sorted(
+            grouped.values(),
+            key=lambda entry: (-entry["rows"], entry["supplier"].lower()),
+        )[:100]
+
     def preview_summary(bucket_name: str, extra: list[dict]) -> dict:
         base = summary(totals[bucket_name])
         return {
@@ -747,7 +784,12 @@ def invoice_search_page(
         "identity": {
             **identity_mode_semantics(mode),
             "counts": identity_counts,
-            "search_reason_counts": search_reason_counts,
+            "counts_basis": "full_archive_match_set_plus_identity_preview_union_top_level_preview_separate_fields",
+            "search_reason_counts": dict(sorted(
+                search_reason_counts.items(), key=lambda item: (-item[1], item[0])
+            )[:50]),
+            "search_reason_counts_total": len(search_reason_counts),
+            "search_reason_counts_truncated": len(search_reason_counts) > 50,
             **identity_meta,
             "ordering": (
                 "reliable_tiers_first_diversified_by_supplier_within_tier"
@@ -773,7 +815,7 @@ def invoice_search_page(
         },
         "summary": {
             **summary(totals["reliable"] if mode == "on" else totals["all"]),
-            "supplier_count": len(suppliers_reliable) if mode == "on" else len(suppliers),
+            "supplier_count": breakdown_count(totals["reliable"]) if mode == "on" else breakdown_count(totals["all"]),
         },
         "summary_all": summary(totals["all"]),
         "summary_reliable": summary(totals["reliable"]),
@@ -782,33 +824,117 @@ def invoice_search_page(
         "summary_would_include": preview_summary("would_include", preview_would_include),
         "summary_would_include_preview": preview_summary("would_include", preview_would_include),
         "summary_would_be_reliable_preview": preview_summary("would_be", preview_would_be),
-        "identity_preview_results": preview_records[:limit],
+        "identity_preview_results": (
+            preview_records[preview_offset:] if unlimited
+            else preview_records[preview_offset:preview_offset + page_size]
+        ),
         "identity_preview_total": len(preview_records),
-        "identity_preview_returned": min(len(preview_records), limit),
+        "identity_preview_returned": (
+            len(preview_records[preview_offset:]) if unlimited
+            else len(preview_records[preview_offset:preview_offset + page_size])
+        ),
+        "identity_preview_offset": preview_offset,
+        "identity_preview_limit": page_size,
+        "identity_preview_has_more": bool(
+            preview_offset + (
+                len(preview_records[preview_offset:]) if unlimited
+                else len(preview_records[preview_offset:preview_offset + page_size])
+            ) < len(preview_records)
+        ),
+        "identity_preview_has_more_known": bool(
+            preview_offset + (
+                len(preview_records[preview_offset:]) if unlimited
+                else len(preview_records[preview_offset:preview_offset + page_size])
+            ) < len(preview_records)
+        ),
+        "identity_preview_has_more_unknown": bool(
+            not (
+                preview_offset + (
+                    len(preview_records[preview_offset:]) if unlimited
+                    else len(preview_records[preview_offset:preview_offset + page_size])
+                ) < len(preview_records)
+            )
+            and (
+                identity_meta.get("identity_candidate_rows_truncated")
+                or identity_meta.get("identity_candidates_truncated")
+                or identity_meta.get("identity_candidate_scan_truncated")
+            )
+        ),
+        "identity_preview_next_offset": (
+            preview_offset + len(preview_records[preview_offset:preview_offset + page_size])
+            if not unlimited
+            and preview_offset + len(preview_records[preview_offset:preview_offset + page_size]) < len(preview_records)
+            else None
+        ),
+        "identity_preview_offset_beyond_pool": bool(
+            preview_offset >= len(preview_records)
+            and (preview_records or preview_offset)
+        ),
         "identity_preview_truncated": bool(
-            len(preview_records) > limit
+            (not unlimited and len(preview_records) > preview_offset + page_size)
             or identity_meta.get("identity_candidate_rows_truncated")
             or identity_meta.get("identity_candidates_truncated")
             or identity_meta.get("identity_candidate_scan_truncated")
         ),
+        "identity_preview_suppliers_would_include": preview_breakdown(preview_would_include),
+        "identity_preview_supplier_count_would_include": len({
+            supplier_occurrence_key(r.get("supplier")) or "—"
+            for r in preview_would_include
+        }),
+        "identity_preview_suppliers_would_be_reliable": preview_breakdown(preview_would_be),
+        "identity_preview_supplier_count_would_be_reliable": len({
+            supplier_occurrence_key(r.get("supplier")) or "—"
+            for r in preview_would_be
+        }),
+        "suppliers_would_include_preview": merged_breakdown("would_include", preview_would_include),
+        "suppliers_would_be_reliable_preview": merged_breakdown("would_be", preview_would_be),
         "suppliers_reliable": suppliers_reliable,
         "suppliers_unverified": breakdown(totals["unverified"]),
-        "suppliers_would_be_reliable": breakdown(totals["would_be"]),
-        "suppliers_would_include": breakdown(totals["would_include"]),
+        # Compatibilità: top-level would-* = unione legacy+preview
+        # (come summary_would_include); campi identity_preview_* e
+        # *_preview dichiarano separatamente preview/unione.
+        "suppliers_would_be_reliable": merged_breakdown("would_be", preview_would_be),
+        "suppliers_would_include": merged_breakdown("would_include", preview_would_include),
         "preview_only_rows": len(preview_records),
         "results": page,
         "count": len(page),
         "total": len(records),
+        "pool_total": len(records),
         "offset": offset,
-        "limit": limit,
+        "limit": page_size,
+        "unlimited": unlimited,
+        "has_more": bool(offset + len(page) < len(records)),
+        "has_more_known": bool(offset + len(page) < len(records)),
+        # Cap candidati/righe identità esattamente raggiunto e oltre:
+        # a fine pool noto resta incertezza dichiarata, non has_more.
+        "has_more_unknown": bool(
+            offset + len(page) >= len(records)
+            and (
+                identity_meta.get("identity_candidate_rows_truncated")
+                or identity_meta.get("identity_candidates_truncated")
+                or identity_meta.get("identity_candidate_scan_truncated")
+            )
+        ),
+        "next_offset": offset + len(page) if offset + len(page) < len(records) else None,
+        "offset_beyond_pool": bool(offset >= len(records) and (records or offset)),
+        "truncated": bool(
+            identity_meta.get("identity_candidate_rows_truncated")
+            or identity_meta.get("identity_candidates_truncated")
+            or identity_meta.get("identity_candidate_scan_truncated")
+        ),
+        "counts_basis": "full_archive_match_set_plus_identity_preview_union_top_level_preview_separate_fields",
         "suppliers": suppliers,
+        "suppliers_total": breakdown_count(totals["all"]),
+        "suppliers_truncated": breakdown_count(totals["all"]) > 100,
         # In ``on`` il conteggio principale segue summary affidabile.
-        "supplier_count": len(suppliers_reliable) if mode == "on" else len(suppliers),
-        "supplier_count_all": len(suppliers),
-        "supplier_count_reliable": len(suppliers_reliable),
-        "supplier_count_unverified": len(breakdown(totals["unverified"])),
+        "supplier_count": breakdown_count(totals["reliable"]) if mode == "on" else breakdown_count(totals["all"]),
+        "supplier_count_all": breakdown_count(totals["all"]),
+        "supplier_count_reliable": breakdown_count(totals["reliable"]),
+        "supplier_count_unverified": breakdown_count(totals["unverified"]),
         "supplier_count_would_be_reliable": len(set(totals["would_be"]["suppliers"]) | {supplier_occurrence_key(r.get("supplier")) or "—" for r in preview_would_be}),
         "supplier_count_would_include": len(set(totals["would_include"]["suppliers"]) | {supplier_occurrence_key(r.get("supplier")) or "—" for r in preview_would_include}),
+        "supplier_count_would_be_reliable_preview": len(set(totals["would_be"]["suppliers"]) | {supplier_occurrence_key(r.get("supplier")) or "—" for r in preview_would_be}),
+        "supplier_count_would_include_preview": len(set(totals["would_include"]["suppliers"]) | {supplier_occurrence_key(r.get("supplier")) or "—" for r in preview_would_include}),
         "engine": "fts5+rapidfuzz",
         "scope": "full-archive-unlimited-legacy-plus-identity-candidate-caps-declared",
         "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,

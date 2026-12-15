@@ -474,11 +474,16 @@ def _order_identity(row: dict, invoice: dict, mode: str) -> dict | None:
         and not reliable
         and not (mode == "shadow" and result.get("would_include_in_on"))
     )
-    # Liste extra autodichiarate cappate con metadata (payload).
+    # Liste/dict extra autodichiarati cappati con metadata (payload).
     for field in list(result):
         value = result[field]
         if isinstance(value, list) and len(value) > LIST_CAP:
             result.update(_capped_fields(field, value))
+        elif isinstance(value, dict) and len(value) > LIST_CAP:
+            keys = sorted(value, key=lambda k: str(k))[:LIST_CAP]
+            result[field] = {key: value[key] for key in keys}
+            result[f"{field}_total"] = len(value)
+            result[f"{field}_truncated"] = True
     return result
 
 
@@ -584,6 +589,7 @@ _IDENTITY_LABELS = {
     "superseded": "Collegamento sostituito · da verificare",
     "expired": "Alias scaduto · da verificare",
     "future": "Alias non ancora valido · da verificare",
+    "other": "Altra identità · da verificare",
 }
 
 
@@ -603,7 +609,9 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
     proposed_keys_set: set[str] = set()
     proposed_uuids: set[str] = set()
     total_spend = included_spend = would_spend = 0.0
+    would_be_spend = suggested_spend = other_spend = 0.0
     included_rows = would_rows = confirmed_rows = auto_rows = 0
+    would_be_rows = suggested_rows = other_rows = 0
     confirmed_spend = auto_spend = 0.0
     excluded: dict[str, dict] = {}
     needs_review_rows = 0
@@ -620,7 +628,12 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
     for item in items:
         identity = item.get("identity") or {}
         state = str(identity.get("state") or "unknown")
-        states[state] = states.get(state, 0) + 1
+        # Stati forgiati/ignoti in un unico bucket ``other``: il dict
+        # states non cresce col pool e suggested resta distinto.
+        counted_state = state if state in _IDENTITY_LABELS or state in {
+            "not_yet_valid", "identity_mixed", "identity_suggested",
+        } else "other"
+        states[counted_state] = states.get(counted_state, 0) + 1
         if identity.get("identity_state"):
             identity_states.add(str(identity["identity_state"]))
         if item.get("code"):
@@ -668,6 +681,15 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         if would:
             would_rows += 1
             would_spend += spend
+        if identity.get("would_be_reliable") or reliable:
+            would_be_rows += 1
+            would_be_spend += spend
+        if state == "suggested":
+            suggested_rows += 1
+            suggested_spend += spend
+        elif not reliable and not would:
+            other_rows += 1
+            other_spend += spend
         # Incluse economiche in on; in shadow le would-include sono
         # l'anteprima coerente di ciò che entrerebbe in on.
         included = reliable if mode == "on" else would
@@ -711,10 +733,26 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         mixed = len(states) > 1 or len(uuids) > 1 or len(would_uuids) > 1
         state = "mixed" if mixed else next(iter(states), "unknown")
     proposed_keys = sorted(proposed_keys_set)
+    # Ragioni esclusione cappate: le più frequenti restano, il resto
+    # confluisce in un bucket ``other`` con righe/spesa sommate, così
+    # i totali esclusi restano esatti senza payload O(pool).
+    excluded_sorted = sorted(
+        excluded.values(), key=lambda b: (-b["rows"], b["reason"])
+    )
+    excluded_reasons_total = len(excluded_sorted)
+    if excluded_reasons_total > LIST_CAP:
+        kept, rest = excluded_sorted[:LIST_CAP - 1], excluded_sorted[LIST_CAP - 1:]
+        excluded_sorted = kept + [{
+            "reason": "other",
+            "rows": sum(b["rows"] for b in rest),
+            "spend_eur": sum(b["spend_eur"] for b in rest),
+            "absolute_spend_eur": sum(b["absolute_spend_eur"] for b in rest),
+            "reasons_merged": len(rest),
+        }]
     excluded_list = [
         {**bucket, "spend_eur": round(bucket["spend_eur"], 2),
          "absolute_spend_eur": round(bucket["absolute_spend_eur"], 2)}
-        for bucket in sorted(excluded.values(), key=lambda b: (-b["rows"], b["reason"]))
+        for bucket in excluded_sorted
     ]
     def pct(part, total):
         return round(part * 100 / total, 2) if total else 0.0
@@ -730,6 +768,12 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         "included_absolute_spend_eur": round(included_spend, 2),
         "would_include_rows": would_rows,
         "would_include_absolute_spend_eur": round(would_spend, 2),
+        "would_be_rows": would_be_rows,
+        "would_be_absolute_spend_eur": round(would_be_spend, 2),
+        "suggested_rows": suggested_rows,
+        "suggested_absolute_spend_eur": round(suggested_spend, 2),
+        "other_rows": other_rows,
+        "other_absolute_spend_eur": round(other_spend, 2),
         "confirmed_rows": confirmed_rows,
         "confirmed_absolute_spend_eur": round(confirmed_spend, 2),
         "auto_high_rows": auto_rows,
@@ -741,6 +785,9 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         "excluded_rows": len(items) - included_rows,
         "excluded_absolute_spend_eur": round(total_spend - included_spend, 2),
         "excluded": excluded_list,
+        "excluded_reasons_total": excluded_reasons_total,
+        "excluded_reasons_returned": len(excluded_list),
+        "excluded_reasons_truncated": excluded_reasons_total > len(excluded_list),
         "excluded_are_preview": mode == "shadow",
         "state": state,
         "states": states,
@@ -855,6 +902,7 @@ def build_supplier_orders(
     )
     article_key_cache: dict[str, str] = {}
     identity_cache: dict[tuple, dict | None] = {}
+    normalized_cache: dict[tuple, tuple] = {}
     movements: list[dict] = []
     register: list[dict] = []
     for invoice in invoices:
@@ -894,11 +942,32 @@ def build_supplier_orders(
             quantity = _num(row.get("quantity"))
             if credit_note and quantity > 0 and total < 0:
                 quantity = -quantity
-            item = fill_normalized_price({
-                "unit_price": row.get("unit_price"), "quantity": row.get("quantity"),
-                "original_unit": row.get("original_unit"), "original_description": description,
-                "normalized_price": row.get("normalized_price"), "normalized_unit": row.get("normalized_unit"),
-            })
+            # Normalizzazione prezzo memoizzata sugli input esatti:
+            # righe ripetute dello stesso articolo non riparsano pack/
+            # unità a ogni occorrenza (costruzione resta O(pool) per
+            # totali/checks, ma con costante ridotta).
+            normalized_key = (
+                description, row.get("original_unit"), row.get("unit_price"),
+                row.get("quantity"), row.get("normalized_price"),
+                row.get("normalized_unit"),
+            )
+            try:
+                hash(normalized_key)
+            except TypeError:
+                normalized_key = tuple(repr(v) for v in normalized_key)
+            if normalized_key not in normalized_cache:
+                filled = fill_normalized_price({
+                    "unit_price": row.get("unit_price"), "quantity": row.get("quantity"),
+                    "original_unit": row.get("original_unit"), "original_description": description,
+                    "normalized_price": row.get("normalized_price"), "normalized_unit": row.get("normalized_unit"),
+                })
+                normalized_cache[normalized_key] = (
+                    filled.get("normalized_price"), filled.get("normalized_unit"),
+                )
+            item = {
+                "normalized_price": normalized_cache[normalized_key][0],
+                "normalized_unit": normalized_cache[normalized_key][1],
+            }
             if mode == "off":
                 identity = None
             else:
@@ -1108,25 +1177,39 @@ def build_supplier_orders(
                     top[f"{field}_truncated"] = True
         return top
 
+    def _descriptor_lists(d: dict) -> tuple[list, list]:
+        # Descrizioni/codici sorgente calcolati una volta per gruppo e
+        # riusati da riepilogo/prezzi/consegne (niente 3 scansioni).
+        if "_source_descriptions" not in d:
+            d["_source_descriptions"] = sorted({m["article"] for m in d["items"]})
+            d["_supplier_codes"] = sorted(
+                {m.get("code") for m in d["items"] if m.get("code")}
+            )
+        return d["_source_descriptions"], d["_supplier_codes"]
+
+    def _unit_label(units: list) -> str:
+        label = ", ".join(units[:LIST_CAP])
+        if len(units) > LIST_CAP:
+            label += f" … (+{len(units) - LIST_CAP})"
+        return label
+
     def enrich_summary(d: dict) -> dict:
         items = d["items"]
         identity = group_identity((d["key"], d["unit_key"]))
-        supplier_codes = sorted({m.get("code") for m in items if m.get("code")})
+        source_descriptions, supplier_codes = _descriptor_lists(d)
         return {
             "article": d["name"],
             **_identity_top(identity),
-            **_capped_fields(
-                "source_descriptions", sorted({m["article"] for m in items})
-            ),
+            **_capped_fields("source_descriptions", source_descriptions),
             "code": supplier_codes[0] if supplier_codes else None,
             **_capped_fields("supplier_codes", supplier_codes),
             "key": d["key"], "stable_key": d["key"],
             "group_key": items[0].get("group_key"),
             **_proposed_aggregate(items),
             "identity": identity,
-            "unit": ", ".join(d["units"]),
+            "unit": _unit_label(d["units"]),
             "original_unit": d["units"][0] if len(d["units"]) == 1 else None,
-            "original_units": d["units"],
+            **_capped_fields("original_units", d["units"]),
             "normalized_unit": (
                 items[0].get("normalized_unit")
                 if len(d["normalized_units"]) == 1 else None
@@ -1142,36 +1225,44 @@ def build_supplier_orders(
     def enrich_price(d: dict) -> dict:
         items = d["items"]
         identity = group_identity((d["key"], d["unit_key"]))
-        supplier_codes = sorted({m.get("code") for m in items if m.get("code")})
-        dated = sorted(
-            (m for m in items if m["date"] and m["unit_price"] > 0),
-            key=lambda m: m["date"],
-        )
-        total_history = len(dated)
-        if history_limit is None:
-            start = history_offset or 0
-            window = dated[start:]
-        elif history_offset is not None:
-            start = min(history_offset, total_history)
-            window = dated[start:start + history_limit]
+        source_descriptions, supplier_codes = _descriptor_lists(d)
+        total_history = d["dated_count"]
+        if history_limit == 0:
+            # UI limit200/history0: nessuna history richiesta, niente
+            # sort delle osservazioni; totali/metadata restano esatti.
+            start = history_offset if history_offset is not None else total_history
+            window = []
         else:
-            # Default: ultime N osservazioni, ordine cronologico.
-            start = max(0, total_history - history_limit)
-            window = dated[start:]
+            dated = sorted(
+                (m for m in items if m["date"] and m["unit_price"] > 0),
+                key=lambda m: (
+                    m["date"], str(m.get("invoice_number") or ""),
+                    str(m.get("code") or ""), m["unit_price"],
+                ),
+            )
+            if history_limit is None:
+                start = history_offset or 0
+                window = dated[start:]
+            elif history_offset is not None:
+                start = history_offset
+                window = dated[start:start + history_limit]
+            else:
+                # Default: ultime N osservazioni, ordine cronologico.
+                start = max(0, total_history - history_limit)
+                window = dated[start:]
         last = d["last_dated"]
         return {
             "article": d["name"],
             **_identity_top(identity),
-            **_capped_fields(
-                "source_descriptions", sorted({m["article"] for m in items})
-            ),
+            **_capped_fields("source_descriptions", source_descriptions),
             "code": supplier_codes[0] if supplier_codes else None,
             **_capped_fields("supplier_codes", supplier_codes),
             "key": d["key"], "stable_key": d["key"],
             "group_key": items[0].get("group_key"),
             **_proposed_aggregate(items),
             "identity": identity,
-            "unit": ", ".join(d["units"]), "original_units": d["units"],
+            "unit": _unit_label(d["units"]),
+            **_capped_fields("original_units", d["units"]),
             "group_unit": d["unit_key"],
             "rows": total_history,
             "last_date": last["date"], "last_price": last["unit_price"],
@@ -1190,10 +1281,19 @@ def build_supplier_orders(
             "history_offset": start,
             "history_has_more": bool(start + len(window) < total_history),
             "history_next_offset": (
-                start + len(window) if start + len(window) < total_history else None
+                start + len(window)
+                if start + len(window) < total_history and history_limit != 0
+                else None
             ),
+            "history_has_previous": bool(start > 0 and history_limit != 0),
+            "history_previous_offset": (
+                max(0, start - history_limit)
+                if start > 0 and history_limit else None
+            ),
+            "history_limit_zero": history_limit == 0,
             "history_offset_beyond_total": bool(
                 start > 0 and start >= total_history
+                and not (history_limit == 0 and history_offset is None)
             ),
         }
 
@@ -1233,7 +1333,7 @@ def build_supplier_orders(
             "article": dd["name"],
             **_identity_top(identity),
             **_capped_fields(
-                "source_descriptions", sorted({m["article"] for m in items})
+                "source_descriptions", _descriptor_lists(d)[0]
             ),
             "code": next((m.get("code") for m in items if m.get("code")), None),
             "key": d["key"], "stable_key": d["key"],
@@ -1266,8 +1366,15 @@ def build_supplier_orders(
             **row,
         }
 
-    movements.sort(key=lambda m: (m["date"] or "", m["article"].lower()))
+    # Tie deterministici dichiarati (pagine stabili): data, articolo,
+    # chiave, fattura, codice, unità, quantità, prezzo.
+    movements.sort(key=lambda m: (
+        m["date"] or "", m["article"].lower(), m["key"],
+        str(m.get("invoice_number") or ""), str(m.get("code") or ""),
+        str(m.get("unit") or ""), m["quantity"], m["unit_price"],
+    ))
     undated = sum(1 for m in movements if not m["date"])
+    checks_identity = _group_identity(movements, mode)
     checks = {
         "distinct_articles": len({key for key, _unit in groups}),
         "distinct_article_units": len(groups),
@@ -1280,14 +1387,25 @@ def build_supplier_orders(
         "invoices_with_difference": sum(1 for r in register if r["outcome"] == "Differenza"),
         "invoices_without_data": sum(1 for r in register if r["outcome"] == "Dati insufficienti"),
         "not_available": ["numero ordine", "data ordine", "DDT", "controlli XML"] + ([] if any(m.get("code") for m in movements) else ["codice articolo"]),
-        "identity": _group_identity(movements, mode),
+        "identity": checks_identity,
+        # Conteggi preview fornitore (righe, non articoli): would-include
+        # shadow distinto da suggested/other, intero pool anche paginato.
+        "identity_row_states": (checks_identity or {}).get("states", {}),
+        "identity_would_include_rows": (checks_identity or {}).get("would_include_rows", 0),
+        "identity_would_be_rows": (checks_identity or {}).get("would_be_rows", 0),
+        "identity_suggested_rows": (checks_identity or {}).get("suggested_rows", 0),
+        "identity_other_rows": (checks_identity or {}).get("other_rows", 0),
+        "identity_counts_scope": "supplier_movements_full_pool_rows",
         "identity_scope": "movements_with_description_only_register_covers_all_product_rows",
         "identity_register_review_invoices": sum(
             1 for row in register if row.get("identity_to_review")
         ),
         "identity_mode": mode,
     }
-    register.sort(key=lambda r: (r["invoice_date"] or "", r["invoice_number"] or ""))
+    register.sort(key=lambda r: (
+        r["invoice_date"] or "", r["invoice_number"] or "",
+        r["type"], r["total"], r["product_rows"],
+    ))
     totals = {
         "movements": len(movements), "summary": len(descriptors),
         "deliveries": len(delivery_list), "prices": len(price_descriptors),
@@ -1323,10 +1441,27 @@ def build_supplier_orders(
         ),
         "truncated": any(p["history_truncated"] for p in paged_prices),
         "has_more": any(p["history_has_more"] for p in paged_prices),
+        "has_previous": any(p["history_has_previous"] for p in paged_prices),
+        "limit_zero": history_limit == 0,
+        "can_progress": bool(history_limit),
         "offset_beyond_total": bool(
             paged_prices and all(
                 p["history_offset_beyond_total"] for p in paged_prices
             )
+        ),
+    }
+    pagination["sort"] = {
+        "movements": "date,article,key,invoice_number,code,unit,quantity,unit_price",
+        "summary": "article,key,group_unit",
+        "deliveries": "article,key,group_unit",
+        "prices": "article,key,group_unit;history:date,invoice_number,code,unit_price",
+        "invoices": "invoice_date,invoice_number,type,total,product_rows",
+        "default_limit": None,
+        "ui_limit": 200,
+        "ui_history_limit": 0,
+        "construction_scope": (
+            "full_pool_scan_for_totals_checks_sort;page_only_aggregates"
+            if limit is not None else "full_pool"
         ),
     }
     checks["pagination"] = pagination
@@ -1391,6 +1526,10 @@ def paginate_history_detail(
         "truncated": any(meta["truncated"] for meta in lists.values()),
         "has_more": any(meta["has_more"] for meta in lists.values()),
         "next_offset": main.get("next_offset"),
+        "has_previous": any(meta["has_previous"] for meta in lists.values()),
+        "previous_offset": main.get("previous_offset"),
+        "limit_zero": history_limit == 0,
+        "can_progress": bool(history_limit),
         "offset_beyond_total": bool(
             lists and all(meta["offset_beyond_total"] for meta in lists.values())
         ),

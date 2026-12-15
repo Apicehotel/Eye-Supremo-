@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { eyeApi, eyeBlob, euro, shortDate } from "../../lib/api";
 import { Empty, Loading, Status } from "../../components/UI";
 import { csvOf } from "../../lib/csv";
-import { exportLimitText, exportScopeText, identityCsvHeaders, identityCsvValues, identityModeLabel, identityScopeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, invoiceIdentityToReview, isIdentityPreview, isIdentityReviewState, isIdentityToReview, isIdentityVisible, nextListIndex, nextVisibleLimit, orderRowKey, supplierIdentityCheckboxVisible, visiblePage, fullDayLabel, payloadLimitText, supplierCodesInlineText, identityDetailText, identityStateCountLabel, identityStatesCountText, proposedKeyText, isMultiProductPreview, isMultiProductReliable, supplierOrdersPageUrl, supplierOrdersExportUrl, mergeSupplierOrdersPage, SUPPLIER_ORDERS_PAGE_LIMIT, identityCanonicalText, identityUuidText, registerEscapeHandler, restoreFocus } from "../../lib/productIdentity";
+import { exportLimitText, exportScopeText, identityCsvHeaders, identityCsvValues, identityModeLabel, identityScopeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, invoiceIdentityToReview, isIdentityPreview, isIdentityReviewState, isIdentityToReview, isIdentityVisible, nextListIndex, nextVisibleLimit, orderRowKey, supplierIdentityCheckboxVisible, visiblePage, fullDayLabel, payloadLimitText, supplierCodesInlineText, identityDetailText, identityStateCountLabel, identityStatesCountText, proposedKeyText, isMultiProductPreview, isMultiProductReliable, supplierOrdersPageUrl, supplierOrdersExportUrl, SUPPLIER_ORDERS_PAGE_LIMIT, identityCanonicalText, identityUuidText, registerEscapeHandler, restoreFocus } from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 
 type Row = (string | number | null | undefined)[];
@@ -13,9 +13,93 @@ const TABS: [Tab, string][] = [
 ];
 const MONTHS = ["GENNAIO", "FEBBRAIO", "MARZO", "APRILE", "MAGGIO", "GIUGNO", "LUGLIO", "AGOSTO", "SETTEMBRE", "OTTOBRE", "NOVEMBRE", "DICEMBRE"];
 
+// CSV ordini/foglio: csvOf neutralizza spazi ASCII, ma NBSP/BOM/ZW/VT/FF
+// iniziali prima di un carattere formula possono essere ignorati dai
+// fogli di calcolo. Qui si forza a testo con apostrofo, valore invariato
+// a parte il prefisso; stringhe numeriche pure restano numeriche.
+const CSV_LEADING = /^[ \t\r\n\x0b\x0c\u00a0\u1680\u2000-\u200d\u2060\u202f\u205f\u3000\ufeff]*/;
+const CSV_NUMERIC = /^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?$/;
+export function csvSafeCell(value: string | number | null | undefined) {
+  if (typeof value !== "string") return value;
+  const rest = value.replace(CSV_LEADING, "");
+  if (/^[\t\r\x0b\x0c]/.test(value)) return `'${value}`;
+  if (rest && "=+-@|%".includes(rest[0]) && !CSV_NUMERIC.test(value.trim())) return `'${value}`;
+  return value;
+}
 function download(name: string, rows: Row[]) {
-  const url = URL.createObjectURL(new Blob(["﻿" + csvOf(rows)], { type: "text/csv;charset=utf-8" }));
+  const safeRows = rows.map((row) => row.map(csvSafeCell));
+  const url = URL.createObjectURL(new Blob(["﻿" + csvOf(safeRows)], { type: "text/csv;charset=utf-8" }));
   const a = document.createElement("a"); a.href = url; a.download = name; a.click(); URL.revokeObjectURL(url);
+}
+
+// Accumulo pagine multi-vista: l'offset backend è unico per tutte le
+// viste, ma ogni vista ha totale/lunghezza propri. Il merge è
+// posizionale (overlap = righe già caricate oltre l'offset richiesto):
+// una pagina rifetchata non duplica, righe legittime identiche in
+// pagine diverse restano. Lo scope accumulato dichiara caricate/totali
+// per vista e il prossimo offset backend, non l'ultimo offset grezzo.
+export function mergeOrdersPageAccumulated(previous: any, next: any, requestedOffset: number): any {
+  if (!previous) return next;
+  if (!next) return previous;
+  const gaps: string[] = [];
+  const mergeList = (view: string, before: any, after: any) => {
+    const prev = Array.isArray(before) ? before : [];
+    const incoming = Array.isArray(after) ? after : [];
+    const total = next?.pagination?.totals?.[view] ?? next?.checks?.pagination?.totals?.[view];
+    if (requestedOffset > prev.length && incoming.length && (total == null || prev.length < total)) gaps.push(view);
+    const overlap = Math.max(0, prev.length - requestedOffset);
+    return [...prev, ...incoming.slice(overlap)];
+  };
+  const movements = mergeList("movements", previous.movements, next.movements);
+  const summary = mergeList("summary", previous.summary, next.summary);
+  const prices = mergeList("prices", previous.prices, next.prices);
+  const invoices = mergeList("invoices", previous.invoices, next.invoices);
+  const xmlChecks = mergeList("xml_checks", previous.xml_checks, next.xml_checks);
+  const deliveryRows = mergeList("deliveries", previous.deliveries?.rows, next.deliveries?.rows);
+  const verifyRows = mergeList("verify_rows", previous.checks?.verify_rows, next.checks?.verify_rows);
+  const loaded: Record<string, number> = {
+    movements: movements.length, summary: summary.length, prices: prices.length,
+    invoices: invoices.length, xml_checks: xmlChecks.length,
+    deliveries: deliveryRows.length, verify_rows: verifyRows.length,
+  };
+  const backendPagination = next.pagination || next.checks?.pagination || {};
+  const totals: Record<string, number> = backendPagination.totals || {};
+  const sections: Record<string, any> = {};
+  for (const [view, total] of Object.entries(totals)) {
+    const returned = loaded[view] ?? 0;
+    sections[view] = {
+      total, returned,
+      has_more: returned < Number(total),
+      next_offset: returned < Number(total) ? (backendPagination.next_offset ?? requestedOffset + SUPPLIER_ORDERS_PAGE_LIMIT) : null,
+      offset_beyond_total: false,
+      truncated: returned < Number(total),
+    };
+  }
+  const hasMore = Object.values(sections).some((section: any) => section.has_more);
+  const pagination = {
+    ...backendPagination,
+    limit: SUPPLIER_ORDERS_PAGE_LIMIT,
+    offset: 0,
+    totals,
+    returned: loaded,
+    sections,
+    has_more: hasMore,
+    next_offset: hasMore ? (backendPagination.next_offset ?? requestedOffset + SUPPLIER_ORDERS_PAGE_LIMIT) : null,
+    backend_next_offset: backendPagination.next_offset ?? null,
+    accumulated_until_offset: requestedOffset + SUPPLIER_ORDERS_PAGE_LIMIT,
+    accumulated: true,
+    gap_views: gaps,
+    truncated: hasMore,
+    scope: "accumulated_pages_checks_full_pool_filter_csv_loaded_rows",
+  };
+  return {
+    ...next,
+    movements, summary, prices, invoices,
+    xml_checks: xmlChecks,
+    deliveries: { ...(next.deliveries || {}), rows: deliveryRows },
+    checks: { ...(next.checks || {}), verify_rows: verifyRows, pagination },
+    pagination,
+  };
 }
 const qty = (n: number) => Number.isInteger(n) ? String(n) : n.toLocaleString("it-IT", { maximumFractionDigits: 3 });
 const day = (iso: string) => shortDate(iso);
@@ -29,6 +113,8 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   const [filter, setFilter] = useState("");
   const [onlyIdentityReview, setOnlyIdentityReview] = useState(false);
   const [article, setArticle] = useState<any>();
+  const [articleRequest, setArticleRequest] = useState<{ code: string; unit?: string; keyType?: string }>();
+  const [articleLoading, setArticleLoading] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(200);
   const [articleLimit, setArticleLimit] = useState(200);
   const [message, setMessage] = useState("");
@@ -39,6 +125,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   const articleHeading = useRef<HTMLHeadingElement>(null);
   const articleOpener = useRef<HTMLElement | null>(null);
   const loadToken = useRef(0);
+  const loadingMoreRef = useRef(false);
   useEffect(() => { if (article) articleHeading.current?.focus(); }, [article]);
   useEffect(() => {
     if (!article) return;
@@ -56,26 +143,35 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
     // viste a pagine da 200 (history prezzi non richiesta: la UI non
     // la mostra, history_limit=0 se il backend lo espone).
     return eyeApi<any>(supplierOrdersPageUrl(supplier, { year, limit: SUPPLIER_ORDERS_PAGE_LIMIT, offset: 0 }), { signal })
-      .then((result) => { if (loadToken.current === token) setData(result); })
+      .then((result) => {
+        if (loadToken.current !== token) return;
+        setData(result);
+        const next = result?.pagination?.next_offset ?? result?.checks?.pagination?.next_offset;
+        setNextOffset(typeof next === "number" && next > 0 ? next : SUPPLIER_ORDERS_PAGE_LIMIT);
+      })
       .catch((e) => { if (!signal?.aborted && loadToken.current === token) setError(String(e?.message || e)); });
   }, [supplier, year]);
   useEffect(() => { const c = new AbortController(); setData(undefined); setArticle(undefined); load(c.signal); return () => c.abort(); }, [load]);
   async function loadMore() {
-    if (supabaseOnline || loadingMore) return;
+    if (supabaseOnline || loadingMoreRef.current) return;
     const token = loadToken.current;
     const offset = nextOffset;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
       const result = await eyeApi<any>(supplierOrdersPageUrl(supplier, {
         year: data?.deliveries?.year || year, limit: SUPPLIER_ORDERS_PAGE_LIMIT, offset,
       }));
       if (loadToken.current !== token) return;
-      setData((current: any) => mergeSupplierOrdersPage(current, result));
-      setNextOffset(offset + SUPPLIER_ORDERS_PAGE_LIMIT);
-      setVisibleLimit((value) => value + SUPPLIER_ORDERS_PAGE_LIMIT);
+      setData((current: any) => mergeOrdersPageAccumulated(current, result, offset));
+      const next = result?.pagination?.next_offset ?? result?.checks?.pagination?.next_offset;
+      setNextOffset(typeof next === "number" && next > offset ? next : offset + SUPPLIER_ORDERS_PAGE_LIMIT);
+      // Rendering resta cappato a blocchi: le righe accumulate si
+      // mostrano con «Mostra altre», non tutte in una volta.
     } catch (e: any) {
       if (loadToken.current === token) setMessage(String(e?.message || e));
     } finally {
+      loadingMoreRef.current = false;
       if (loadToken.current === token) setLoadingMore(false);
     }
   }
@@ -103,14 +199,22 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
       a.href = url; a.download = `Ordini_${supplier.replace(/[^A-Za-z0-9._-]+/g, "_")}.xlsx`; a.click(); URL.revokeObjectURL(url);
     } catch (e: any) { setMessage(String(e?.message || e)); }
   }
-  async function openArticle(code: string, unit?: string, keyType?: string) {
+  async function openArticle(code: string, unit?: string, keyType?: string, historyOffset?: number) {
     if (supabaseOnline) { setMessage("Dettaglio articolo ordini non disponibile nella versione online: usa l’app locale."); return; }
     const active = document.activeElement as HTMLElement | null;
-    if (active && active !== document.body) articleOpener.current = active;
+    if (active && active !== document.body && historyOffset == null) articleOpener.current = active;
+    setArticleRequest({ code, unit, keyType });
+    setArticleLoading(true);
     try {
       setArticleLimit(200);
-      setArticle(await eyeApi<any>(`/central/supplier-orders/article?supplier=${encodeURIComponent(supplier)}&code=${encodeURIComponent(code)}${unit ? `&unit=${encodeURIComponent(unit)}` : ""}${keyType ? `&key_type=${encodeURIComponent(keyType)}` : ""}`));
+      // History articolo: default backend ultime 500; offset esplicito
+      // cronologico per raggiungere le più vecchie (previous_offset).
+      const history = historyOffset == null
+        ? "&history_limit=500"
+        : `&history_limit=500&history_offset=${Math.max(0, historyOffset)}`;
+      setArticle(await eyeApi<any>(`/central/supplier-orders/article?supplier=${encodeURIComponent(supplier)}&code=${encodeURIComponent(code)}${unit ? `&unit=${encodeURIComponent(unit)}` : ""}${keyType ? `&key_type=${encodeURIComponent(keyType)}` : ""}${history}`));
     } catch (e: any) { setMessage(String(e?.message || e)); }
+    finally { setArticleLoading(false); }
   }
 
   const sheet = data?.source === "sheet";
@@ -155,14 +259,17 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
     const reviewOf = (item: any) => isIdentityToReview(
       item?.identity ? { ...item.identity, mode: item.identity.mode || identityMode } : null,
     );
-    return {
-      deliveries: (data?.deliveries?.rows || []).map((r: any) => entry(r, r.article || "", reviewOf(r))),
-      movements: (data?.movements || []).map((m: any) => entry(m, `${m.article || ""} ${m.invoice_number || ""} ${m.code || ""}`, reviewOf(m))),
-      summary: (data?.summary || []).map((r: any) => entry(r, `${r.article || ""} ${r.code || ""}`, reviewOf(r))),
-      prices: (data?.prices || []).map((price: any) => entry(price, sheet ? `${price.description || ""} ${price.invoice_number || ""} ${price.code || ""}` : price.article || "", reviewOf(price))),
-      invoices: (data?.invoices || []).map((i: any) => entry(i, `${i.invoice_number || ""}`, invoiceIdentityToReview(i, identityMode))),
-    };
-  }, [data, identityMode, sheet]);
+    // Solo tab attiva: con pagine accumulate non si costruiscono
+    // haystack per tutte le viste a ogni caricamento.
+    switch (tab) {
+      case "deliveries": return { deliveries: (data?.deliveries?.rows || []).map((r: any) => entry(r, r.article || "", reviewOf(r))) };
+      case "movements": return { movements: (data?.movements || []).map((m: any) => entry(m, `${m.article || ""} ${m.invoice_number || ""} ${m.code || ""}`, reviewOf(m))) };
+      case "summary": return { summary: (data?.summary || []).map((r: any) => entry(r, `${r.article || ""} ${r.code || ""}`, reviewOf(r))) };
+      case "prices": return { prices: (data?.prices || []).map((price: any) => entry(price, sheet ? `${price.description || ""} ${price.invoice_number || ""} ${price.code || ""}` : price.article || "", reviewOf(price))) };
+      case "invoices": return { invoices: (data?.invoices || []).map((i: any) => entry(i, `${i.invoice_number || ""}`, invoiceIdentityToReview(i, identityMode))) };
+      default: return {};
+    }
+  }, [data, identityMode, sheet, tab]);
   const filteredActive = useMemo(() => {
     const rows = (searchIndex as any)[tab] as Array<{ item: any; haystack: string; review: boolean }> | undefined;
     if (!rows) return [];
@@ -176,7 +283,10 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   const filteredSummary = tab === "summary" ? filteredActive : [];
   const filteredPrices = tab === "prices" ? filteredActive : [];
   const filteredInvoices = tab === "invoices" ? filteredActive : [];
-  const scopeFor = (scope: string) => exportScopeText(`${scope} · ${exportLimitText(data)} · CSV sulle righe filtrate delle pagine backend caricate, limite rendering UI non applicato`, [
+  const accumulatedText = data?.pagination?.accumulated
+    ? `pagine accumulate fino a offset ${data.pagination.accumulated_until_offset}: ${Object.entries(data.pagination.totals || {}).map(([view, total]: any) => `${view} ${data.pagination.returned?.[view] ?? 0}/${total}`).join(", ")}${data.pagination.gap_views?.length ? `; viste con salto dichiarato: ${data.pagination.gap_views.join(", ")}` : ""}`
+    : `prima pagina backend limit ${SUPPLIER_ORDERS_PAGE_LIMIT}/history prezzi 0`;
+  const scopeFor = (scope: string) => exportScopeText(`${scope} · ${accumulatedText} · ${exportLimitText(data)} · CSV sulle righe filtrate delle pagine backend caricate, limite rendering UI non applicato`, [
     filter.trim() ? `testo “${filter.trim()}”` : null,
     effectiveOnlyIdentityReview ? "solo identità da verificare" : null,
   ]);
@@ -300,7 +410,8 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
       <div className="panel-title"><h3>Ordini · {supplier}</h3></div>
       {uploader}
       {!sheet && c.invoices_without_rows > 0 && <p className="muted" role="status">{c.invoices_without_rows} fatture non hanno ancora le righe scaricate dal centrale: riapri la pagina tra poco per completare i dati.</p>}
-      <p className="muted">{sheet ? `Foglio: ${data.filename || "caricato"} · data di riferimento: data ordine; se mancante, data fattura.` : "Calcolato dalle fatture in cache (data fattura). Per numero ordine, DDT e codici carica il foglio ordini."} Payload: {payloadLimitText(data)}; rendering a blocchi da 200 righe, filtro/CSV sulle pagine backend caricate.</p>
+      <p className="muted">{sheet ? `Foglio: ${data.filename || "caricato"} · data di riferimento: data ordine; se mancante, data fattura.` : "Calcolato dalle fatture in cache (data fattura). Per numero ordine, DDT e codici carica il foglio ordini."} Payload: {payloadLimitText(data)}; {accumulatedText}; rendering a blocchi da 200 righe, filtro/CSV sulle pagine backend caricate, checks/totali sull’intero pool.</p>
+      {(data?.pagination?.has_more || data?.checks?.pagination?.has_more) && <p role="status"><small>Altre righe nel pool in almeno una vista (pagine backend da {SUPPLIER_ORDERS_PAGE_LIMIT}, history prezzi 0): {Object.entries(viewTotals).map(([view, total]) => `${view} ${viewLoaded[view] ?? 0}/${total}`).join(" · ")}.</small>{" "}<button type="button" className="secondary-btn" disabled={loadingMore} onClick={loadMore}>{loadingMore ? "Caricamento…" : "Carica altre righe dal backend (tutte le viste)"}</button></p>}
       <div className="button-row" role="tablist" aria-label="Viste ordini fornitore">
         {visibleTabs.map(([key, label], index) => <button key={key} id={`supplier-orders-tab-${key}`} type="button" role="tab" aria-selected={tab === key} aria-controls={panelId} tabIndex={tab === key ? 0 : -1} className={tab === key ? "primary-btn" : "secondary-btn"} onClick={() => { setTab(key); setArticle(undefined); }} onKeyDown={(event) => onTabKeyDown(event, index)}>{label}</button>)}
       </div>
@@ -310,10 +421,14 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
 
       {article && <article className="panel detail-panel">
         <div className="panel-title"><h3 ref={articleHeading} tabIndex={-1}>↩ {article.article}</h3><button className="secondary-btn" aria-label={`Chiudi dettaglio articolo ${article.article} e torna alle consegne`} onClick={() => { setArticle(undefined); window.setTimeout(() => restoreFocus(articleOpener.current, "supplier-orders-tab-deliveries"), 0); }}>Torna alle consegne</button></div>
-        <p><b>Codice:</b> {article.code} · <b>Unità:</b> {article.unit} · <b>Quantità netta:</b> {article.net_quantity == null ? "— (unità miste, vedi sotto)" : qty(article.net_quantity)} · <b>Resi:</b> {article.credited_quantity == null ? "—" : qty(article.credited_quantity)} · <b>Movimenti:</b> {article.movements.length} · <b>Senza data ordine:</b> {article.without_order_date} · <b>Chiave:</b> {article.original_key || article.code} ({article.original_key_type === "code" ? "codice" : "descrizione"})</p>
+        {article.ambiguous && <p role="status">Chiave articolo ambigua ({(article.candidates || []).join(", ")}): codice e descrizione omonimi non vengono fusi; apri il dettaglio dalla riga con tipo chiave dichiarato.</p>}
+        <p><b>Codice:</b> {article.code} · <b>Unità:</b> {article.unit} · <b>Quantità netta:</b> {article.net_quantity == null ? "— (unità miste, vedi sotto)" : qty(article.net_quantity)} · <b>Resi:</b> {article.credited_quantity == null ? "—" : qty(article.credited_quantity)} · <b>Movimenti:</b> {article.movements_total ?? article.history_pagination?.total ?? article.movements.length} totali, {article.movements.length} in questa finestra · <b>Senza data ordine:</b> {article.without_order_date} · <b>Chiave:</b> {article.original_key || article.code} ({article.original_key_type === "code" ? "codice" : "descrizione"})</p>
         {article.mixed_units && article.quantities_by_unit && <p role="status"><small>Unità miste non sommate{identityMode === "on" ? "" : " nel dettaglio (totale legacy dichiarato a parte)"}: {Object.values(article.quantities_by_unit).map((bucket: any) => `${bucket.unit || "unità non dichiarata"}: netta ${qty(bucket.net_quantity)} · resi ${qty(bucket.credited_quantity)} · ${bucket.rows} righe`).join(" · ")}{article.legacy_net_quantity != null && identityMode !== "on" ? ` · totale legacy misto ${qty(article.legacy_net_quantity)}` : ""}</small></p>}
         {identityVisible && article.identity && <p role="status"><b>Identità:</b> {identityDetailText({ ...article.identity, mode: article.identity.mode || identityMode })}{identityCanonicalText(article, { ...article.identity, mode: article.identity.mode || identityMode }) ? ` · ${identityCanonicalText(article, { ...article.identity, mode: article.identity.mode || identityMode })}` : ""}{identityUuidText(article, { ...article.identity, mode: article.identity.mode || identityMode }) ? ` · ${identityUuidText(article, { ...article.identity, mode: article.identity.mode || identityMode })}` : ""}{proposedKeyText(article) && !identityDetailText({ ...article.identity, mode: article.identity.mode || identityMode }).includes(proposedKeyText(article)) ? ` · ${proposedKeyText(article)}` : ""} · chiave originale {article.original_key || article.code || article.article}</p>}
-        <p role="status"><small>Movimenti articolo: {article.movements.length} caricati, rendering a blocchi da 200. Payload dettaglio: {payloadLimitText(article)}.</small></p>
+        <p role="status"><small>Movimenti articolo: finestra {article.history_pagination ? `${(article.history_pagination.offset ?? 0) + (article.movements.length ? 1 : 0)}–${(article.history_pagination.offset ?? 0) + article.movements.length} di ${article.history_pagination.total ?? article.movements_total ?? article.movements.length} (limite history ${article.history_pagination.limit ?? 500}${article.history_pagination.truncated ? ", history troncata dal backend: usa Precedenti/Successivi per raggiungerla tutta" : ""})` : `${article.movements.length} caricati`}, rendering a blocchi da 200. Payload dettaglio: {payloadLimitText(article)}.{article.quantities_by_unit_truncated ? ` Bucket unità mostrati ${article.quantities_by_unit_returned} di ${article.quantities_by_unit_total} (totali sull’intero pool).` : ""}</small>{" "}
+          {article.history_pagination?.has_previous && articleRequest && <button type="button" className="secondary-btn" disabled={articleLoading} onClick={() => openArticle(articleRequest.code, articleRequest.unit, articleRequest.keyType, article.history_pagination.previous_offset ?? Math.max(0, (article.history_pagination.offset ?? 0) - 500))}>← Movimenti precedenti</button>}{" "}
+          {article.history_pagination?.has_more && articleRequest && <button type="button" className="secondary-btn" disabled={articleLoading} onClick={() => openArticle(articleRequest.code, articleRequest.unit, articleRequest.keyType, article.history_pagination.next_offset ?? undefined)}>Movimenti successivi →</button>}
+        </p>
         <div className="table-wrap"><table><thead><tr><th scope="col">Data</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Fattura</th><th scope="col">N. ordine</th>{identityVisible && article.movements.some((m: any) => m.identity) && <th scope="col">Identità</th>}</tr></thead>
           <tbody>{visiblePage(article.movements, articleLimit).map((m: any, i: number) => <tr key={`${orderRowKey(m, article.article)}|${m.invoice_number || ""}|${m.date || ""}|${i}`} style={m.credit ? { background: "#fde2e2" } : m.uses_invoice_date ? { background: "#fff6bf" } : undefined}><td>{m.date ? day(m.date) : "—"}</td><td>{qty(m.quantity)}</td><td>{m.unit_price != null ? euro(m.unit_price) : "—"}</td><td>{m.invoice_number}</td><td>{m.order_number}</td>{identityVisible && articleHasIdentity && <td>{m.identity ? identityDetailText({ ...m.identity, mode: m.identity.mode || identityMode }) : "—"}</td>}</tr>)}</tbody></table></div>
         {renderMore(article.movements.length, undefined, articleLimit, setArticleLimit)}<p><small>Giallo = data fattura (data ordine mancante) · Rosso = nota di credito / reso</small></p>
@@ -349,7 +464,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
           {identityVisible && c.identity && <><div><span>{isIdentityPreview(aggregateIdentity) ? "Righe che includerebbe se attivata" : "Righe identità affidabile incluse"}</span><b>{c.identity.included_rows ?? "—"}</b></div><div><span>{isIdentityPreview(aggregateIdentity) ? "Righe che escluderebbe se attivata" : "Righe escluse dai confronti affidabili"}</span><b>{c.identity.excluded_rows ?? "—"}</b></div></>}
           {identityVisible && c.identity_states && <><div><span>Articoli {identityStateCountLabel("confirmed", identityMode).toLowerCase()}</span><b>{c.identity_confirmed_articles ?? c.identity_states.confirmed ?? 0}</b></div><div><span>Articoli {identityStateCountLabel("auto_high", identityMode).toLowerCase()}</span><b>{c.identity_states.auto_high ?? 0}</b></div><div><span>Articoli suggeriti · da verificare</span><b>{(c.identity_states.suggested ?? 0) + (c.identity_states.identity_suggested ?? 0)}</b></div><div><span>Articoli automatici suggeriti · da verificare</span><b>{(c.identity_states.suggested_auto_high ?? 0) + (c.identity_states.identity_suggested_auto_high ?? 0)}</b></div>{identityMode === "on" && <div><span>Articoli confermati/automatici affidabili (anche più prodotti)</span><b>{(c.identity_states.mixed_reliable ?? 0) + (c.identity_states.multi_product_reliable ?? 0)}</b></div>}{identityMode === "shadow" && <div><span>Articoli in anteprima non applicati (anche più prodotti)</span><b>{(c.identity_states.mixed_preview ?? 0) + (c.identity_states.multi_product_preview ?? 0)}</b></div>}<div><span>Articoli provvisori/legacy non confermati</span><b>{(c.identity_states.provisional ?? 0) + (c.identity_states.legacy ?? 0)}</b></div><div><span>Articoli identità sconosciuta</span><b>{c.identity_states.unknown ?? 0}</b></div><div><span>Articoli identità mista/conflitto</span><b>{(c.identity_states.mixed ?? 0) + (c.identity_states.identity_mixed ?? 0) + (c.identity_conflict_articles ?? c.identity_states.conflict ?? 0) + (c.identity_states.identity_multiple_candidates ?? 0)}</b></div><div><span>Articoli rifiutati/sostituiti/scaduti/futuri</span><b>{(c.identity_states.rejected ?? 0) + (c.identity_states.superseded ?? 0) + (c.identity_states.expired ?? 0) + (c.identity_states.future ?? 0) + (c.identity_states.not_yet_valid ?? 0)}</b></div><div><span>Articoli archiviati</span><b>{(c.identity_states.archived ?? 0) + (c.identity_states.identity_archived ?? 0)}</b></div><div><span>Articoli da verificare</span><b>{Object.entries(c.identity_states).reduce((total, [state, count]) => total + (isIdentityReviewState(state) || (identityMode === "on" && (state === "mixed_preview" || state === "multi_product_preview")) || (identityMode === "shadow" && (state === "mixed_reliable" || state === "multi_product_reliable")) ? Number(count) || 0 : 0), 0)}</b></div></>}
         </div>
-        {identityVisible && <p role="status"><small>Ambito verifiche identità: {c.identity_scope ? identityScopeLabel(c.identity_scope) : "intero ambito fornitore/periodo caricato"}{c.identity_counts_scope || c.counts_scope ? ` · conteggi: ${identityScopeLabel(c.identity_counts_scope || c.counts_scope)}` : ""}{sheet ? " · articoli distinti per chiave interna nei movimenti" : ""}. KPI auto_high: {identityMode === "on" ? "automatici applicati affidabili, non proposti da verificare" : "automatici in anteprima non applicati"}; suggeriti conteggiati a parte.</small></p>}
+        {identityVisible && <p role="status"><small>Ambito verifiche identità: {c.identity_scope ? identityScopeLabel(c.identity_scope) : "intero ambito fornitore/periodo caricato"}{c.identity_counts_scope || c.counts_scope ? ` · conteggi: ${identityScopeLabel(c.identity_counts_scope || c.counts_scope)}` : ""}{sheet ? " · articoli distinti per chiave interna nei movimenti" : ""}. KPI auto_high: {identityMode === "on" ? "automatici applicati affidabili, non proposti da verificare" : "automatici in anteprima non applicati"}; suggeriti conteggiati a parte.{c.identity_would_include_rows != null ? ` Righe fornitore intero pool: would-include ${c.identity_would_include_rows}, would-be ${c.identity_would_be_rows ?? "—"}, suggerite ${c.identity_suggested_rows ?? "—"}, altre ${c.identity_other_rows ?? "—"}.` : ""}</small></p>}
         <p><small>Criterio: data ordine; in sua assenza, data fattura. I resi (note di credito) sono quantità negative.</small></p>
         {sheet && <div className="table-wrap"><table><thead><tr><th scope="col">Riga origine</th><th scope="col">Codice</th><th scope="col">Articolo</th><th scope="col">Quantità</th><th scope="col">UM</th><th scope="col">Data utilizzata</th><th scope="col">Tipo documento</th><th scope="col">Motivo verifica</th></tr></thead>
           <tbody>{visiblePage(c.verify_rows || [], visibleLimit).map((r: any) => <tr key={`${r.origin_row}|${orderRowKey(r)}`}><td>{r.origin_row}</td><td>{r.code}</td><td>{r.article}</td><td>{qty(r.quantity)}</td><td>{r.unit}</td><td>{r.date_used ? day(r.date_used) : "—"}</td><td>{r.document_type}</td><td>{r.reason}</td></tr>)}</tbody></table></div>}{sheet && renderMore((c.verify_rows || []).length, "verify_rows")}</>}
@@ -358,7 +473,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
         <button className="secondary-btn" onClick={exportPricesCsv}>Scarica CSV (filtri applicati)</button>
         <div className="table-wrap"><table><thead><tr><th scope="col">Data fattura</th><th scope="col">Numero</th><th scope="col">Data DDT</th><th scope="col">Tipo</th><th scope="col">Codice</th><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">UM</th><th scope="col">Prezzo unit. €</th><th scope="col">Totale riga €</th><th scope="col">IVA %</th></tr></thead>
           <tbody>{visiblePage(filteredPrices, visibleLimit).map((p: any, i: number) => <tr key={`${orderRowKey(p)}|${p.invoice_number || ""}|${p.invoice_date || ""}|${i}`}><td>{p.invoice_date ? day(p.invoice_date) : "—"}</td><td>{p.invoice_number}</td><td>{p.ddt_date ? day(p.ddt_date) : "—"}</td><td>{p.doc_type}</td><td>{p.code}</td><td>{p.description}{identityBadge(p)}</td><td>{qty(p.quantity)}</td><td>{p.unit}</td><td>{p.unit_price != null ? euro(p.unit_price) : "—"}</td><td>{p.line_total != null ? euro(p.line_total) : "—"}</td><td>{p.vat_rate ?? "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredPrices.length, "prices")}</> : <><button className="secondary-btn" onClick={exportPricesCsv}>Scarica CSV (filtri applicati)</button><div className="table-wrap"><table><thead><tr><th scope="col">Articolo</th><th scope="col">Ultima data</th><th scope="col">Ultimo prezzo</th><th scope="col">Minimo</th><th scope="col">Massimo</th><th scope="col">Normalizzato</th></tr></thead>
-          <tbody>{visiblePage(filteredPrices, visibleLimit).map((p: any) => <tr key={orderRowKey(p)}><td>{p.article}{identityBadge(p)}{p.history_total != null ? <small className="recognized-tag">history prezzi {p.history_returned ?? p.history?.length ?? 0} di {p.history_total}{p.history_limit != null ? ` (limite ${p.history_limit})` : ""}{p.history_truncated ? ", troncata dal backend" : ""}</small> : null}</td><td>{day(p.last_date)}</td><td>{euro(p.last_price)}</td><td>{euro(p.min_price)}</td><td>{euro(p.max_price)}</td><td>{p.last_normalized_price != null ? `${euro(Number(p.last_normalized_price))} / ${p.normalized_unit}` : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredPrices.length, "prices")}</>)}
+          <tbody>{visiblePage(filteredPrices, visibleLimit).map((p: any) => <tr key={orderRowKey(p)}><td>{p.article}{identityBadge(p)}{p.history_total != null ? <small className="recognized-tag">history prezzi {p.history_returned ?? p.history?.length ?? 0} di {p.history_total}{p.history_limit != null ? ` (limite ${p.history_limit})` : ""}{p.history_truncated ? ", troncata dal backend (UI chiede history 0; totale dichiarato, finestra raggiungibile via history_offset API)" : ""}{p.history_has_previous ? `, precedenti da offset ${p.history_previous_offset}` : ""}</small> : null}</td><td>{day(p.last_date)}</td><td>{euro(p.last_price)}</td><td>{euro(p.min_price)}</td><td>{euro(p.max_price)}</td><td>{p.last_normalized_price != null ? `${euro(Number(p.last_normalized_price))} / ${p.normalized_unit}` : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredPrices.length, "prices")}</>)}
 
       {!article && tab === "invoices" && <>
         <button className="secondary-btn" onClick={exportInvoicesCsv}>Scarica CSV (filtri applicati)</button>

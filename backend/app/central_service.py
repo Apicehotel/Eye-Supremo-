@@ -250,7 +250,7 @@ def _split_identity_preview(
 def _central_search_result(
     items_all: list[dict], *, cap: int, mode: str, query: str,
     offset: int = 0, preview_items: list[dict] | None = None,
-    extra: dict | None = None,
+    extra: dict | None = None, identity_preview_offset: int = 0,
 ) -> dict:
     """Ordina (tier affidabili prima solo in on), conta, poi pagina.
 
@@ -261,6 +261,7 @@ def _central_search_result(
     ha risultati/totali/conteggi separati.
     """
     offset = max(0, int(offset or 0))
+    preview_offset = max(0, int(identity_preview_offset or 0))
     cap = max(1, int(cap or 50))
     preview_items = preview_items or []
 
@@ -289,11 +290,13 @@ def _central_search_result(
     ordered_items = ordered(items_all)
     ordered_preview = ordered(preview_items)
     page = ordered_items[offset:offset + cap]
-    preview_page = ordered_preview[:cap]  # preview separata: offset main non la pagina
+    # Preview shadow paginabile a parte con identity_preview_offset:
+    # offset main non la sposta, i conteggi restano su tutto il pool.
+    preview_page = ordered_preview[preview_offset:preview_offset + cap]
     extra = dict(extra or {})
     fetched_truncated = bool(extra.get("fetched_truncated"))
     has_more_known = offset + len(page) < len(items_all)
-    preview_has_more = len(preview_page) < len(preview_items)
+    preview_has_more = preview_offset + len(preview_page) < len(preview_items)
     preview_meta = central_search_identity_meta(
         preview_items, consumer_mode=mode,
         counts_basis="fetched_identity_preview_before_offset_limit",
@@ -336,7 +339,7 @@ def _central_search_result(
         "identity_preview_results": preview_page,
         "identity_preview_total": len(preview_items),
         "identity_preview_returned": len(preview_page),
-        "identity_preview_offset": 0,
+        "identity_preview_offset": preview_offset,
         "identity_preview_limit": cap,
         "identity_preview_has_more": preview_has_more,
         "identity_preview_has_more_known": preview_has_more,
@@ -344,9 +347,12 @@ def _central_search_result(
             fetched_truncated and not preview_has_more
         ),
         "identity_preview_next_offset": (
-            len(preview_page) if preview_has_more else None
+            preview_offset + len(preview_page) if preview_has_more else None
         ),
-        "identity_preview_offset_beyond_pool": False,
+        "identity_preview_offset_beyond_pool": bool(
+            preview_offset >= len(preview_items)
+            and (preview_items or preview_offset)
+        ),
         "identity_preview_truncated": bool(
             fetched_truncated or len(preview_page) < len(preview_items)
         ),
@@ -365,7 +371,10 @@ def _central_search_result(
 
 def _central_search_empty(
     mode: str, *, enabled: bool, message: str, offset: int = 0, limit: int = 50,
+    identity_preview_offset: int = 0, fetch_partial: bool = False,
+    fetch_failed: bool = False, fetched_by_term: list[dict] | None = None,
 ) -> dict:
+    preview_offset = max(0, int(identity_preview_offset or 0))
     return {
         "enabled": enabled,
         "items": [],
@@ -374,14 +383,17 @@ def _central_search_empty(
         "pool_total": 0,
         "total_is_fetched_pool": True,
         "fetched_total": 0,
-        "fetched_truncated": False,
-        "truncated": False,
-        "scope": "fetched_pool_empty",
+        "fetched_truncated": bool(fetch_partial or fetch_failed),
+        "truncated": bool(fetch_partial or fetch_failed),
+        "fetch_partial": bool(fetch_partial),
+        "fetch_failed": bool(fetch_failed),
+        "fetched_by_term": fetched_by_term or [],
+        "scope": "fetched_pool_unavailable" if fetch_failed else "fetched_pool_empty",
         "offset": max(0, int(offset or 0)),
         "limit": max(1, min(int(limit or 50), 500)),
         "has_more": False,
         "has_more_known": False,
-        "has_more_unknown": False,
+        "has_more_unknown": bool(fetch_partial or fetch_failed),
         "next_offset": None,
         "offset_beyond_fetched_pool": bool(max(0, int(offset or 0))),
         "fetched_over_cap": False,
@@ -390,7 +402,7 @@ def _central_search_empty(
         "identity_preview_results": [],
         "identity_preview_total": 0,
         "identity_preview_returned": 0,
-        "identity_preview_offset": 0,
+        "identity_preview_offset": preview_offset,
         "identity_preview_limit": max(1, min(int(limit or 50), 500)),
         "identity_preview_has_more": False,
         "identity_preview_has_more_known": False,
@@ -408,14 +420,16 @@ def _central_search_empty(
 
 async def central_invoice_search(
     query: str = "", limit: int = 50, identity_mode: str | None = None,
-    offset: int = 0,
+    offset: int = 0, identity_preview_offset: int = 0,
 ) -> dict:
     mode = _identity_mode(identity_mode)
     offset = max(0, int(offset or 0))
+    preview_offset = max(0, int(identity_preview_offset or 0))
     if not configured():
         return _central_search_empty(
             mode, enabled=False, message="Supabase centrale non configurato",
             offset=offset, limit=limit,
+            identity_preview_offset=preview_offset,
         )
     from .product_taxonomy import extract_product_query, search_terms
 
@@ -573,12 +587,22 @@ async def central_invoice_search(
                     )],
                     mode,
                 )
+            else:
+                fetch_partial = True
+                fetched_truncated = True
+                fetched_by_term.append({
+                    "term": prefix, "fetched": 0, "total": None,
+                    "truncated": True, "over_cap": False,
+                    "total_incoherent": False, "error": True,
+                    "message": f"Retry centrale non riuscito ({broad.status_code})",
+                })
         main_items, preview_items = _split_identity_preview(
             items, mode=mode, needles=needles, product=product or query,
         )
         return _central_search_result(
             main_items, cap=cap, mode=mode, query=product or query,
             offset=offset, preview_items=preview_items,
+            identity_preview_offset=preview_offset,
             extra={
                 "fetched_truncated": fetched_truncated,
                 "fetch_partial": fetch_partial,
@@ -589,14 +613,30 @@ async def central_invoice_search(
                 "fetch_terms": min(len(needles), 12),
                 "fetch_terms_total": len(needles),
                 "scope": (
-                    "fetched_pool_capped_per_term"
+                    "fetched_pool_partial_terms_failed" if fetch_partial
+                    else "fetched_pool_capped_per_term"
                     if fetched_truncated else "fetched_pool_complete_for_terms"
                 ),
+                **({
+                    "message": (
+                        "Ricerca centrale parziale: alcuni termini non "
+                        "hanno risposto, totale remoto ignoto"
+                    ),
+                    "fetch_failed_terms": sum(
+                        1 for term in fetched_by_term if term.get("error")
+                    ),
+                } if fetch_partial else {}),
             },
         )
     except Exception as exc:
         return _central_search_empty(
             mode, enabled=True, message=str(exc), offset=offset, limit=limit,
+            identity_preview_offset=preview_offset,
+            fetch_partial=bool(fetched_by_term) and not all(
+                term.get("error") for term in fetched_by_term
+            ),
+            fetch_failed=True,
+            fetched_by_term=fetched_by_term,
         )
 
 
@@ -705,10 +745,15 @@ async def central_product_page(query: str = "", limit: int = 200) -> dict:
     effective_limit = max(1, min(int(limit or 200), CENTRAL_CATALOG_RPC_LIMIT))
     if not configured():
         return {
-            "enabled": False, "items": [], "total": 0,
+            "enabled": False, "items": [], "total": None,
             "fetch_limit": effective_limit,
             "fetch_limit_requested": limit,
             "rpc_limit": CENTRAL_CATALOG_RPC_LIMIT,
+            "fetched": 0, "fetched_raw": 0,
+            "fetched_over_cap": False, "total_incoherent": False,
+            "fetch_truncated": False, "truncated": False,
+            "fetch_partial": False, "fetch_failed": False,
+            "total_unknown": True,
             "message": "Supabase centrale non configurato",
         }
     url = settings.supabase_url.rstrip("/") + "/rest/v1/rpc/eye_central_product_page"
@@ -741,14 +786,44 @@ async def central_product_page(query: str = "", limit: int = 200) -> dict:
                 or (total is not None and total > len(items))
                 or (total is None and len(items) >= effective_limit)
             ),
+            "truncated": bool(
+                over_cap or total_incoherent
+                or (total is not None and total > len(items))
+                or (total is None and len(items) >= effective_limit)
+            ),
+            "fetch_partial": False,
+            "fetch_failed": False,
+            "total_unknown": total is None or total_incoherent,
         }
     except httpx.HTTPStatusError as exc:
         # A stale/missing RPC in Supabase must not turn a local report into a
         # 500. The caller can continue with the local archive and surface the
         # remote diagnostic separately.
-        return {"enabled": True, "items": [], "total": 0, "message": f"Catalogo centrale non disponibile ({exc.response.status_code})"}
+        return {
+            "enabled": True, "items": [], "total": None,
+            "fetch_limit": effective_limit,
+            "fetch_limit_requested": limit,
+            "rpc_limit": CENTRAL_CATALOG_RPC_LIMIT,
+            "fetched": 0, "fetched_raw": 0,
+            "fetched_over_cap": False, "total_incoherent": False,
+            "fetch_truncated": True, "truncated": True,
+            "fetch_partial": False, "fetch_failed": True,
+            "total_unknown": True,
+            "message": f"Catalogo centrale non disponibile ({exc.response.status_code})",
+        }
     except httpx.HTTPError as exc:
-        return {"enabled": True, "items": [], "total": 0, "message": f"Catalogo centrale non raggiungibile: {exc}"}
+        return {
+            "enabled": True, "items": [], "total": None,
+            "fetch_limit": effective_limit,
+            "fetch_limit_requested": limit,
+            "rpc_limit": CENTRAL_CATALOG_RPC_LIMIT,
+            "fetched": 0, "fetched_raw": 0,
+            "fetched_over_cap": False, "total_incoherent": False,
+            "fetch_truncated": True, "truncated": True,
+            "fetch_partial": False, "fetch_failed": True,
+            "total_unknown": True,
+            "message": f"Catalogo centrale non raggiungibile: {exc}",
+        }
 
 
 async def central_product_detail(canonical_name: str) -> dict:

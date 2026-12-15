@@ -29,6 +29,7 @@ from ..product_identity_integration import (
     product_identity_payloads,
     resolve_product_reference,
     row_identity_payload,
+    sanitize_canonical_names,
     tracking_payload,
 )
 from ..product_taxonomy import (
@@ -162,10 +163,13 @@ def _shape(items: list, q: str, db: Session | None = None, *, add_alias_candidat
                         # stabile non vengono riscritti dal riconoscimento.
                         if item.get("nome_canonico"):
                             shaped_item["nome_canonico"] = item["nome_canonico"]
-                        names = []
-                        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or []), *(shaped_item.get("canonical_names") or [])]:
-                            if name and name not in names:
-                                names.append(name)
+                        names = sanitize_canonical_names(
+                            [
+                                *sanitize_canonical_names(item.get("canonical_names")),
+                                *sanitize_canonical_names(shaped_item.get("canonical_names")),
+                            ],
+                            item.get("nome_canonico"),
+                        )
                         if names:
                             shaped_item["canonical_names"] = names
                         for field in ("catalog_key", "stable_key", "product_uuid", "uuid", "canonical_name_ambiguous", "alias_conflict", "identity_ambiguous", "secondary_name_ambiguous", "_identity_alias_conflict", "_identity_product_id"):
@@ -293,13 +297,13 @@ def _batch_local_products(db: Session, items: list) -> list:
     names_needed = {
         normalize_text(str(name))
         for item in items if isinstance(item, dict)
-        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
+        for name in [item.get("nome_canonico"), *sanitize_canonical_names(item.get("canonical_names"))]
         if name
     }
     raw_names = {
         str(name)
         for item in items if isinstance(item, dict)
-        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
+        for name in [item.get("nome_canonico"), *sanitize_canonical_names(item.get("canonical_names"))]
         if name
     }
     alias_rows: list[tuple[str, int, str]] = []
@@ -408,7 +412,7 @@ def _batch_local_products(db: Session, items: list) -> list:
             continue
         names = {
             normalize_text(str(name))
-            for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
+            for name in [item.get("nome_canonico"), *sanitize_canonical_names(item.get("canonical_names"))]
             if name
         }
         names.discard("")
@@ -572,10 +576,7 @@ def _merge_central_catalog_items(pages: list[dict], q: str, *, typo: bool = Fals
             # UUID/id sono identità: occorrenza irrilevante. Fingerprint:
             # l'occorrenza distingue omonimi indistinguibili nella pagina.
             key = (base_key[0], base_key[1], index if base_key[0] == "fingerprint" else 0)
-            names = []
-            for candidate in [name, *(item.get("canonical_names") or [])]:
-                if candidate and candidate not in names:
-                    names.append(candidate)
+            names = sanitize_canonical_names(item.get("canonical_names"), name)
             existing = merged.get(key)
             if existing is None:
                 item["canonical_names"] = names
@@ -583,9 +584,13 @@ def _merge_central_catalog_items(pages: list[dict], q: str, *, typo: bool = Fals
                 item["stable_key"] = item["catalog_key"]
                 merged[key] = item
             else:
-                for candidate in names:
-                    if candidate not in existing["canonical_names"]:
-                        existing["canonical_names"].append(candidate)
+                existing["canonical_names"] = sanitize_canonical_names(
+                    [
+                        *sanitize_canonical_names(existing.get("canonical_names")),
+                        *names,
+                    ],
+                    existing.get("nome_canonico"),
+                )
     return list(merged.values())
 
 
@@ -608,7 +613,7 @@ def _catalog_sort_key(item: dict, q: str, *, query_normalized: str | None = None
         or item.get("product_uuid") or item.get("uuid")
         or item.get("id") or ""
     )
-    return (rank, normalized, stable, tuple(item.get("canonical_names") or []))
+    return (rank, normalized, stable, tuple(sanitize_canonical_names(item.get("canonical_names"))))
 
 
 def _alias_catalog_items(
@@ -797,18 +802,29 @@ def _local_identity_stats(db: Session, product_ids: list[int]) -> dict[int, dict
             if dominant and units[unit]["purchases"] == units[dominant]["purchases"]
         ]
         stats = units.get(dominant, {}) if dominant else {}
+        capped_units = ranked_units[:50]
         out[pid] = {
             "purchases": int(stats.get("purchases") or 0),
             "purchases_all_units": sum(bucket["purchases"] for bucket in units.values()),
-            "purchases_by_unit": {unit: bucket["purchases"] for unit, bucket in sorted(units.items())},
+            "purchases_by_unit": {unit: units[unit]["purchases"] for unit in capped_units},
+            "purchases_by_unit_total": len(units),
+            "purchases_by_unit_truncated": len(units) > 50,
+            "original_units": capped_units,
+            "original_units_total": len(units),
+            "original_units_truncated": len(units) > 50,
+            "quantities_by_unit": {unit: units[unit]["purchases"] for unit in capped_units},
             "price_unit": dominant,
             "dominant_unit": dominant,
-            "dominant_units": dominant_units,
+            "dominant_units": dominant_units[:50],
+            "dominant_units_total": len(dominant_units),
+            "dominant_units_truncated": len(dominant_units) > 50,
             "dominant_unit_tie": len(dominant_units) > 1,
             "min_price": stats.get("min_price"),
             "max_price": stats.get("max_price"),
             "avg_price": stats.get("avg_price"),
-            "stats_by_unit": units,
+            "stats_by_unit": {unit: units[unit] for unit in capped_units},
+            "stats_by_unit_total": len(units),
+            "stats_by_unit_truncated": len(units) > 50,
             "priced_purchases": int(stats.get("priced_purchases") or 0),
             "stats_excluded_reason": None if pid in active_requested else (
                 "identity_archived" if statuses.get(pid) == "archived"
@@ -848,10 +864,14 @@ def _dedupe_catalog_pool(db: Session, pool: list[dict]) -> list[dict]:
             deduped[key] = item
             order.append(key)
             continue
-        names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
-        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
-            if name and name not in names:
-                names.append(name)
+        names = sanitize_canonical_names(
+            [
+                *sanitize_canonical_names(existing.get("canonical_names")),
+                *sanitize_canonical_names(item.get("canonical_names")),
+            ],
+            existing.get("nome_canonico") or item.get("nome_canonico"),
+        )
+        existing["canonical_names"] = names
         for flag in ("_identity_alias_conflict", "alias_conflict", "canonical_name_ambiguous", "identity_ambiguous", "secondary_name_ambiguous"):
             if item.get(flag):
                 existing[flag] = True
@@ -994,10 +1014,14 @@ def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_cand
             if uuid and uuid in by_uuid:
                 # Stesso UUID da nomi canonici diversi: conserva tutti i nomi.
                 existing = by_uuid[uuid]
-                names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
-                for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
-                    if name and name not in names:
-                        names.append(name)
+                names = sanitize_canonical_names(
+                    [
+                        *sanitize_canonical_names(existing.get("canonical_names")),
+                        *sanitize_canonical_names(item.get("canonical_names")),
+                    ],
+                    existing.get("nome_canonico") or item.get("nome_canonico"),
+                )
+                existing["canonical_names"] = names
                 for flag in ("alias_conflict", "canonical_name_ambiguous", "identity_ambiguous", "secondary_name_ambiguous"):
                     if item.get(flag):
                         existing[flag] = True
@@ -1035,7 +1059,10 @@ async def products(
             alias_meta.get("identity_candidates_truncated")
             or alias_meta.get("identity_candidate_scan_truncated")
         )
-        truncated = bool(fetch_truncated or alias_truncated)
+        central_meta = central_meta or {}
+        fetch_partial = bool(central_meta.get("fetch_partial"))
+        fetch_failed = bool(central_meta.get("fetch_failed"))
+        truncated = bool(fetch_truncated or alias_truncated or fetch_partial or fetch_failed)
         total = int(total)
         returned = len(items)
         # Lo shaping legacy può raggruppare la pagina: il pool consumato
@@ -1051,7 +1078,6 @@ async def products(
             + (alias_fetch_limit if mode == "on" and q.strip() else 0)
             if source.startswith("central") else None
         )
-        central_meta = central_meta or {}
         return {
             "items": items,
             # total = pool noto dopo dedupe/filtri, non necessariamente
@@ -1061,8 +1087,8 @@ async def products(
             "returned": returned,
             "skip": skip,
             "limit": limit,
-            "page_start": skip + 1 if returned else None,
-            "page_end": skip + consumed if returned else None,
+            "page_start": skip + 1 if consumed else None,
+            "page_end": skip + consumed if consumed else None,
             "pool_consumed": consumed,
             "offset_beyond_pool": bool(skip >= total and (total or skip)),
             "mode": mode,
@@ -1073,8 +1099,24 @@ async def products(
             "fetch_limit_per_term": fetch_limit,
             "fetch_limit_requested": fetch_limit_requested,
             "central_rpc_limit": CENTRAL_CATALOG_RPC_LIMIT,
-            "fetch_terms": max(1, int(fetch_terms or 1)) if source.startswith("central") else 0,
+            "fetch_terms": (
+                max(1, int(fetch_terms or 1))
+                if source.startswith("central") or fetch_partial or fetch_failed
+                else 0
+            ),
             "central_terms": central_meta.get("terms"),
+            "fetch_partial": fetch_partial,
+            "fetch_failed": fetch_failed,
+            "fetch_failed_terms": int(central_meta.get("fetch_failed_terms") or 0),
+            "message": central_meta.get("message"),
+            "central_message": central_meta.get("message"),
+            "central_total_unknown": bool(
+                central_total is None and (fetch_partial or fetch_failed)
+            ),
+            "central_total_coherent": bool(
+                central_total is None
+                or central_total >= int(central_meta.get("central_fetched") or 0)
+            ),
             "alias_fetch_limit": alias_fetch_limit if mode == "on" and q.strip() else None,
             "fetch_truncated": bool(fetch_truncated),
             "alias_candidates_truncated": alias_truncated,
@@ -1088,7 +1130,12 @@ async def products(
                 "pool_after_dedupe_before_page_shape" if mode == "on"
                 else "pool_before_legacy_page_grouping"
             ),
-            "has_more": has_more_known,
+            # has_more include incertezza da troncamento solo dentro
+            # il pool noto; oltre il pool resta has_more_unknown.
+            "has_more": bool(
+                has_more_known
+                or (has_more_unknown and consumed > 0 and skip < total)
+            ),
             "has_more_known": has_more_known,
             "has_more_unknown": has_more_unknown,
             "next_skip": skip + consumed if has_more_known else None,
@@ -1105,45 +1152,89 @@ async def products(
         totals = []
         incoherent = False
         truncated_any = False
+        failed_terms = 0
+        messages = []
+        central_fetched = 0
         for term, page in zip(term_list, page_list):
+            page = page if isinstance(page, dict) else {}
             raw_items = page.get("items") or []
             raw_fetched = len(raw_items) if isinstance(raw_items, list) else 0
+            central_fetched += min(raw_fetched, fetch_limit)
+            # Errore RPC: message/fetch_failed con enabled True. Centrale
+            # non configurato (enabled False) non è un fallimento fetch.
+            page_failed = bool(
+                page.get("fetch_failed")
+                or (page.get("enabled") and page.get("message"))
+            )
+            if page_failed:
+                failed_terms += 1
+                if page.get("message"):
+                    messages.append(str(page["message"]))
             page_total = page.get("total")
             page_total = page_total if type(page_total) is int and page_total >= 0 else None
+            if page_failed:
+                page_total = None
             over_cap = raw_fetched > fetch_limit or bool(page.get("fetched_over_cap"))
             page_incoherent = bool(page.get("total_incoherent")) or (
                 page_total is not None and page_total < raw_fetched
             )
             page_truncated = bool(
-                over_cap or page_incoherent
+                page_failed or over_cap or page_incoherent
+                or page.get("fetch_truncated") or page.get("truncated")
                 or (page_total is not None and page_total > raw_fetched)
                 or (page_total is None and raw_fetched >= fetch_limit)
             )
             incoherent = incoherent or page_incoherent
             truncated_any = truncated_any or page_truncated
-            if page_total is not None and not page_incoherent:
+            if page_total is not None and not page_incoherent and not page_failed:
                 totals.append(page_total)
             term_meta.append({
                 "term": term,
                 "fetched": min(raw_fetched, fetch_limit),
                 "fetched_raw": raw_fetched,
-                "total": None if page_incoherent else page_total,
+                "total": None if page_incoherent or page_failed else page_total,
                 "truncated": page_truncated,
                 "over_cap": over_cap,
                 "total_incoherent": page_incoherent,
+                "error": page_failed,
+                "message": str(page["message"]) if page_failed and page.get("message") else None,
             })
+        fetch_failed = bool(term_list) and failed_terms == len(term_list)
+        fetch_partial = bool(failed_terms and not fetch_failed)
+        message = None
+        if fetch_failed:
+            message = messages[0] if messages else "Catalogo centrale non disponibile"
+        elif fetch_partial:
+            message = (
+                "Catalogo centrale parziale: alcuni termini non hanno "
+                "risposto, totale centrale ignoto"
+            )
+        base_meta = {
+            "terms": term_meta,
+            "fetch_partial": fetch_partial,
+            "fetch_failed": fetch_failed,
+            "fetch_failed_terms": failed_terms,
+            "message": message,
+            "central_fetched": central_fetched,
+        }
+        if failed_terms:
+            # Termine fallito: central_total ignoto, mai max degli altri.
+            return True, None, {
+                **base_meta,
+                "basis": "term_failed_total_unknown_not_merged_pool",
+            }
         if incoherent:
             return truncated_any, None, {
-                "terms": term_meta, "basis": "term_total_incoherent_not_merged_pool",
+                **base_meta, "basis": "term_total_incoherent_not_merged_pool",
             }
         if not totals:
-            return truncated_any, None, {"terms": term_meta, "basis": None}
+            return truncated_any, None, {**base_meta, "basis": None}
         if len(term_list) == 1:
             return truncated_any, totals[0], {
-                "terms": term_meta, "basis": "single_term_total",
+                **base_meta, "basis": "single_term_total",
             }
         return truncated_any, max(totals), {
-            "terms": term_meta,
+            **base_meta,
             "basis": "max_term_total_not_merged_pool",
         }
 
@@ -1154,6 +1245,8 @@ async def products(
             for page in page_list
         ]
 
+    central_failure_meta: dict | None = None
+    central_failure_terms = 1
     # Paginazione stabile: filtro + candidati alias + ordinamento
     # deterministico prima di skip/limit.
     # Margine per filtri (archiviati/catalogo) prima di skip/limit.
@@ -1168,16 +1261,51 @@ async def products(
             if page.get("message"):
                 log.warning("Catalogo centrale (/products q=%r): %s", q, page["message"])
         central = pages[0] if pages else {"enabled": False, "items": []}
-        central_answered = any(not page.get("message") for page in pages)
+        _ft, _ct, _cm = page_meta(terms, pages)
+        if _cm.get("fetch_failed"):
+            central_failure_meta = _cm
+            central_failure_terms = len(terms)
+        central_answered = any(
+            page.get("enabled") and not page.get("message")
+            and not page.get("fetch_failed")
+            for page in pages
+        )
         if central.get("enabled") and central_answered and (any(page.get("items") for page in pages) or q.strip()):
             fetch_truncated, central_total, central_meta = page_meta(terms, pages)
             fetch_terms = len(terms)
             pool = _merge_central_catalog_items(capped_pages(pages), q)
             if not pool and len(q.strip()) >= 4:
+                original_central_meta = central_meta
                 typo_page = await central_product_page(q.strip()[:3], fetch_limit)
                 fetch_truncated, central_total, central_meta = page_meta(
                     (q.strip()[:3],), [typo_page],
                 )
+                if central_meta.get("fetch_failed"):
+                    # Termini originali hanno risposto vuoti: typo
+                    # fallito è partial, non all-fail.
+                    central_meta = {
+                        **central_meta,
+                        "fetch_failed": False,
+                        "fetch_partial": True,
+                        "message": (
+                            "Catalogo centrale parziale: ricerca typo "
+                            "non riuscita, totale centrale ignoto"
+                        ),
+                    }
+                    fetch_truncated = True
+                    central_total = None
+                elif original_central_meta.get("fetch_partial"):
+                    central_meta = {
+                        **central_meta,
+                        "fetch_partial": True,
+                        "fetch_failed_terms": int(
+                            original_central_meta.get("fetch_failed_terms") or 0
+                        ),
+                        "message": original_central_meta.get("message"),
+                        "basis": "term_failed_total_unknown_not_merged_pool",
+                    }
+                    fetch_truncated = True
+                    central_total = None
                 fetch_terms = 1
                 pool = _merge_central_catalog_items(
                     capped_pages([typo_page]), q, typo=True,
@@ -1212,13 +1340,22 @@ async def products(
             page_items = pool[skip:skip + limit]
             shaped = _shape(page_items, q, db, add_alias_candidates=False)
             return wrap(
-                shaped, total=len(pool), source="central",
+                shaped, total=len(pool),
+                source="central_partial" if central_meta.get("fetch_partial") else "central",
                 fetch_truncated=fetch_truncated, central_total=central_total,
                 alias_meta=alias_meta, fetch_terms=fetch_terms,
                 central_meta=central_meta,
             )
-    except Exception:  # noqa: BLE001 - si ripiega sull'archivio locale, ma lasciando traccia
+    except Exception as exc:  # noqa: BLE001 - si ripiega sull'archivio locale, ma lasciando traccia
         log.warning("Ricerca prodotti centrale fallita (q=%r), uso l'archivio locale", q, exc_info=True)
+        if central_failure_meta is None:
+            central_failure_meta = {
+                "terms": [], "fetch_partial": False, "fetch_failed": True,
+                "fetch_failed_terms": 1,
+                "message": f"Catalogo centrale non disponibile: {exc}",
+                "basis": "term_failed_total_unknown_not_merged_pool",
+                "central_fetched": 0,
+            }
     # Candidati locali leggeri (colonne indicizzate) per filtro/conteggio/
     # ordinamento su 20k voci; il Product completo si carica solo per la
     # pagina restituita. Niente tetto arbitrario prima del totale: il
@@ -1358,7 +1495,21 @@ async def products(
         # Anche pagina oltre la fine: fonte/totale restano locali, niente
         # salto incoerente al centrale solo perché skip è oltre il pool.
         shaped = _shape(result, q, db, add_alias_candidates=False) if result else []
-        return wrap(shaped, total=len(candidates), source="local", alias_meta=alias_meta)
+        return wrap(
+            shaped, total=len(candidates),
+            source="local_central_unavailable" if central_failure_meta else "local",
+            fetch_truncated=bool(central_failure_meta),
+            central_total=None, alias_meta=alias_meta,
+            fetch_terms=central_failure_terms,
+            central_meta=central_failure_meta,
+        )
+    if central_failure_meta:
+        return wrap(
+            [], total=0, source="central_unavailable",
+            fetch_truncated=True, central_total=None,
+            alias_meta=alias_meta, fetch_terms=central_failure_terms,
+            central_meta=central_failure_meta,
+        )
     try:
         central = await central_product_page(q, fetch_limit)
         fetch_truncated, central_total, central_meta = page_meta((q,), [central])
@@ -1380,14 +1531,31 @@ async def products(
         pool.sort(key=lambda item: _catalog_sort_key(item, q, query_normalized=normalize_text(q)))
         shaped = _shape(pool[skip:skip + limit], q, db, add_alias_candidates=False)
         return wrap(
-            shaped, total=len(pool), source="central_fallback",
+            shaped, total=len(pool),
+            source=(
+                "central_unavailable" if central_meta.get("fetch_failed")
+                else "central_partial" if central_meta.get("fetch_partial")
+                else "central_fallback" if central.get("enabled")
+                else "local"
+            ),
             fetch_truncated=fetch_truncated,
             central_total=central_total, fetch_terms=1,
             central_meta=central_meta,
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         log.warning("Ricerca prodotti: nessuna fonte disponibile (q=%r)", q, exc_info=True)
-        return wrap(result, total=len(candidates), source="local", alias_meta=alias_meta)
+        return wrap(
+            result, total=len(candidates), source="central_unavailable",
+            fetch_truncated=True, central_total=None, alias_meta=alias_meta,
+            fetch_terms=1,
+            central_meta={
+                "terms": [], "fetch_partial": False, "fetch_failed": True,
+                "fetch_failed_terms": 1,
+                "message": f"Catalogo centrale non disponibile: {exc}",
+                "basis": "term_failed_total_unknown_not_merged_pool",
+                "central_fetched": 0,
+            },
+        )
 
 
 @router.post("/products", response_model=ProductOut)
@@ -2022,6 +2190,48 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
         }
 
 
+def _fix_history_pagination_metadata(detail: dict, history_limit, history_offset) -> dict:
+    """limit=0: finestra vuota, totale noto, next all'offset richiesto."""
+    pagination = detail.get("history_pagination")
+    if not isinstance(pagination, dict) or history_limit != 0:
+        return detail
+    requested_offset = max(0, int(history_offset or 0))
+    lists = pagination.get("lists") if isinstance(pagination.get("lists"), dict) else {}
+    for meta in lists.values():
+        if not isinstance(meta, dict):
+            continue
+        total = meta.get("total") if type(meta.get("total")) is int else 0
+        meta.update({
+            "limit": 0, "offset": requested_offset, "returned": 0,
+            "truncated": total > 0,
+            "has_more": bool(requested_offset < total),
+            "has_more_known": bool(requested_offset < total),
+            "has_more_unknown": False,
+            "next_offset": None,
+            "limit_zero": True,
+            "can_progress": False,
+            "offset_beyond_total": bool(
+                requested_offset > total
+            ),
+        })
+    main = lists.get("history") or {}
+    pagination.update({
+        "limit": 0, "offset": history_offset, "returned": 0,
+        "truncated": any(
+            bool(meta.get("truncated")) for meta in lists.values()
+            if isinstance(meta, dict)
+        ),
+        "has_more": bool(main.get("has_more")),
+        "has_more_known": bool(main.get("has_more")),
+        "has_more_unknown": False,
+        "next_offset": None,
+        "limit_zero": True,
+        "can_progress": False,
+        "offset_beyond_total": bool(main.get("offset_beyond_total")),
+    })
+    return detail
+
+
 @router.get("/products/{product_id}")
 def product_detail(product_id: int, history_limit: int = Query(500, ge=0, le=20000), history_offset: int | None = Query(None, ge=0), db: Session = Depends(get_db)):
     product = db.get(Product, product_id)
@@ -2096,7 +2306,7 @@ def product_detail(product_id: int, history_limit: int = Query(500, ge=0, le=200
         reason = str((item.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
         excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
     from ..supplier_orders import paginate_history_detail
-    return paginate_history_detail({
+    return _fix_history_pagination_metadata(paginate_history_detail({
         "product": ProductOut.model_validate(active),
         "product_status": active.status,
         "canonical_name_ambiguous": canonical_ambiguous,
@@ -2116,12 +2326,14 @@ def product_detail(product_id: int, history_limit: int = Query(500, ge=0, le=200
         "history_excluded_preview": history_excluded_preview,
         "history_excluded_count": len(history_excluded),
         "history_excluded_preview_count": len(history_excluded_preview),
-        "history_excluded_reasons": excluded_reasons,
+        "history_excluded_reasons": dict(sorted(
+            excluded_reasons.items(), key=lambda item: (-item[1], item[0])
+        )[:50]),
         "history_excluded_are_preview": mode == "shadow",
         "stats": stats,
         "stats_preview": stats_preview,
         "stats_excluded_reason": (stats or {}).get("stats_excluded_reason") if mode == "on" else None,
-    }, history_limit, history_offset)
+    }, history_limit, history_offset), history_limit, history_offset)
 
 
 @router.get("/invoices")
@@ -2299,7 +2511,17 @@ def download_backup(filename: str):
 @router.get("/reports/spending.csv")
 def spending_csv(db: Session = Depends(get_db)):
     from fastapi.responses import Response
-    rows = db.execute(select(func.strftime("%Y-%m", Invoice.data), func.sum(Invoice.totale)).group_by(func.strftime("%Y-%m", Invoice.data))).all()
-    body = "mese;totale\n" + "\n".join(f"{m};{float(v):.2f}" for m, v in rows)
+    # Totali fattura mensili: identità prodotto non li filtra in nessun
+    # modo (off/shadow/on stesso numero), dichiarato nelle colonne.
+    mode = get_product_identity_mode(db)
+    rows = db.execute(
+        select(func.strftime("%Y-%m", Invoice.data), func.sum(Invoice.totale))
+        .group_by(func.strftime("%Y-%m", Invoice.data))
+        .order_by(func.strftime("%Y-%m", Invoice.data))
+    ).all()
+    body = "mese;totale;identity_mode;identity_basis\n" + "\n".join(
+        f"{m};{float(v or 0):.2f};{mode};invoice_totals_not_identity_filtered"
+        for m, v in rows
+    )
     return Response(body, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=spesa-mensile.csv"})
 

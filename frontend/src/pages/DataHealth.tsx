@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, Database, Download, HardDrive, RefreshCw }
 import { euro, eyeApi, eyeBlob } from "../lib/api";
 import { useLatestRequest } from "../hooks/useLatestRequest";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
-import { aliasValidityLabel, excludedSummaryText, identityExcludedHeading, identityModeLabel, identityStateCountLabel, identityStateLabel, identitySummaryText, identityTone, isIdentityPreview, isIdentityVisible, italianCodeLabel } from "../lib/productIdentity";
+import { aliasValidityLabel, excludedSummaryText, identityExcludedHeading, identityModeLabel, identityStateCountLabel, identityStateLabel, identitySummaryText, identityTone, isIdentityPreview, isIdentityVisible, italianCodeLabel, safeCount, isQualifiedWouldIncludeIdentity } from "../lib/productIdentity";
 import { supabaseOnline } from "../lib/supabaseDataService";
 
 type Health = {
@@ -234,8 +234,14 @@ type DuplicateGroup = {
   examples_truncated: boolean;
 };
 
-const number = (value: number) => value.toLocaleString("it-IT");
-const percent = (value: number) => `${value.toLocaleString("it-IT", { maximumFractionDigits: 2 })}%`;
+const number = (value: number) => {
+  const parsed = safeCount(value);
+  return parsed == null ? "— (conteggio incoerente)" : parsed.toLocaleString("it-IT");
+};
+const percent = (value: number) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? `${value.toLocaleString("it-IT", { maximumFractionDigits: 2 })}%`
+    : "— (percentuale incoerente)";
 
 const policyLabel = (status: string) => ({
   product: "Prodotto",
@@ -269,6 +275,11 @@ const confidenceLabel = (band: string) => ({
 const stateCountsText = (counts: Record<string, number> | undefined) =>
   Object.entries(counts || {})
     .map(([state, count]) => `${identityStateLabel(state)} ${number(count)}`)
+    .join(" · ") || "—";
+
+const scopeCountsText = (counts: Record<string, number> | undefined) =>
+  Object.entries(counts || {})
+    .map(([scope, count]) => `${scope === "supplier" ? "fornitore" : scope === "global" ? "globale" : italianCodeLabel(scope, "ambito dichiarato dal backend").toLowerCase()} ${number(count)}`)
     .join(" · ") || "—";
 
 const validityCountsText = (counts: Record<string, number> | undefined) =>
@@ -375,7 +386,17 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
   const coverage = quality?.product_identity_coverage;
   const coverageVisible = isIdentityVisible(coverage as any);
   const coverageOff = coverage?.mode === "off";
-  const coveragePreview = isIdentityPreview(coverage as any) || coverageOff;
+  const coveragePreview = coverage?.mode === "shadow" && isIdentityPreview(coverage as any);
+  const coverageQualified = Boolean(coveragePreview && coverage &&
+    isQualifiedWouldIncludeIdentity(coverage as any) &&
+    (coverage.would_include_rows == null ||
+      safeCount(coverage.confirmed_rows) == null ||
+      safeCount(coverage.auto_high_rows) == null ||
+      safeCount(coverage.would_include_rows) ===
+        Number(coverage.confirmed_rows) + Number(coverage.auto_high_rows)));
+  const coverageScopeText = coverage
+    ? `Ambito conteggi identità: intero archivio locale (stesso ambito export), non pagina/filtri. ${coverageOff ? "Modalità off: anteprima diagnostica dichiarata, numeri economici legacy invariati." : coveragePreview ? coverageQualified ? "Shadow: would-include qualificato confirmed/auto_high, non applicato." : "Shadow: would-include dichiarato ma non qualificato/coerente, da verificare e non applicato." : "Modalità attiva: solo confirmed/auto_high applicati sono inclusi."}`
+    : "";
 
   return <>
     <PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione">
@@ -414,7 +435,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
       {!quality && !qualityError && <Loading />}
       {quality && <>
         <section className="data-health-grid data-quality-kpis">
-          <article className="kpi"><div><span>{coverageVisible ? (coveragePreview ? "Identità che sarebbe affidabile" : "Identità affidabile inclusa") : "Righe con product_id · legacy"}</span><strong>{coverageVisible && coverage?.reliable_percent_rows != null ? percent(coverage.reliable_percent_rows) : percent(quality.product_identity.with_product_id.percent_rows)}</strong><small>{coverageVisible && coverage ? `${coveragePreview ? "includerebbe" : "incluse"} ${number(coveragePreview ? coverage.would_include_rows ?? coverage.included_rows : coverage.included_rows)} righe confermate/automatiche ${coveragePreview ? "in anteprima, non applicate" : "applicate"} · suggerite/proposte escluse · ${euro(coverage.included_absolute_spend_eur)} · ${identityModeLabel(coverage.mode)}` : `${number(quality.product_identity.with_product_id.rows)} su ${number(quality.product_identity.total_product_rows)} righe · comportamento legacy`}</small></div></article>
+          <article className="kpi"><div><span>{coverageVisible ? (coveragePreview ? coverageQualified ? "Identità che sarebbe affidabile" : "Anteprima identità dichiarata · da verificare" : "Identità affidabile inclusa") : "Righe con product_id · legacy"}</span><strong>{coverageVisible && coverage?.reliable_percent_rows != null ? percent(coverage.reliable_percent_rows) : percent(quality.product_identity.with_product_id.percent_rows)}</strong><small>{coverageVisible && coverage ? `${coveragePreview ? coverageQualified ? "includerebbe" : "would-include dichiarato" : "incluse"} ${number(coveragePreview ? coverage.would_include_rows ?? coverage.included_rows : coverage.included_rows)} righe confermate/automatiche ${coveragePreview ? "in anteprima, non applicate" : "applicate"} · suggerite/proposte escluse · ${euro(coverage.included_absolute_spend_eur)} · ${identityModeLabel(coverage.mode)}` : `${number(quality.product_identity.with_product_id.rows)} su ${number(quality.product_identity.total_product_rows)} righe · comportamento legacy`}</small></div></article>
           <article className="kpi"><div><span>Senza product_id</span><strong>{number(quality.product_identity.without_product_id.rows)}</strong><small>{percent(quality.product_identity.without_product_id.percent_rows)} delle righe · {euro(quality.product_identity.without_product_id.spend_eur)}</small></div></article>
           <article className="kpi"><div><span>Prezzo normalizzato presente</span><strong>{percent(quality.normalized_prices.stored_present.percent_rows)}</strong><small>{number(quality.normalized_prices.stored_present.rows)} righe · mancano {number(quality.normalized_prices.stored_missing_or_zero.rows)}</small></div></article>
           <article className="kpi"><div><span>Fatture da verificare</span><strong>{number(quality.invoices.attention.distinct_invoices_to_verify)}</strong><small>fatture distinte, senza doppi conteggi · dettaglio segnali: {number(reconciliationOutside)} quadrature fuori tolleranza · {number(duplicateGroups)} gruppi duplicati sospetti · {number(quality.invoices.without_rows)} senza righe</small></div></article>
@@ -422,7 +443,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
 
         <section className="dashboard-grid data-health-columns">
           <article className="panel">
-            <div className="panel-title"><h2>Identità prodotti</h2>{go&&coverageVisible&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={coverageVisible ? identityTone(coverage as any) : "ok"}>{coverage ? identityModeLabel(coverage.mode) : `${percent(quality.product_identity.with_product_id.percent_rows)} collegato`}</Status></div>{(coverageVisible || coverageOff) && <p className="health-note" role="status" aria-live="polite">{coverageOff ? "Identità disattivata: anteprima dichiarata se attivata, numeri economici legacy invariati. " : ""}{identitySummaryText(coverage as any)}{excludedSummaryText(coverage as any) ? ` · ${excludedSummaryText(coverage as any)}` : ""}</p>}
+            <div className="panel-title"><h2>Identità prodotti</h2>{go&&coverageVisible&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={coverageVisible ? identityTone(coverage as any) : "ok"}>{coverage ? identityModeLabel(coverage.mode) : `${percent(quality.product_identity.with_product_id.percent_rows)} collegato`}</Status></div>{(coverageVisible || coverageOff) && <p className="health-note" role="status" aria-live="polite">{coverageScopeText} {identitySummaryText(coverage as any)}{excludedSummaryText(coverage as any) ? ` · ${excludedSummaryText(coverage as any)}` : ""}</p>}
             <div className="health-list">
               <div><span>Righe prodotto</span><b>{number(quality.product_identity.total_product_rows)}</b></div>
               <div><span>Spesa righe prodotto</span><b>{euro(quality.product_identity.total_product_spend_eur)}</b></div>
@@ -435,16 +456,16 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
               <div><span>Alias non confermati</span><b>{number(quality.aliases.unconfirmed)}</b></div>
               <div><span>Prodotti senza alias</span><b>{number(quality.aliases.products_without_aliases)}</b></div>
               {(coverageVisible || coverageOff) && quality.product_identity_coverage && <>
-                <div><span>{coveragePreview ? "Righe confermate che includerebbe" : "Righe confermate incluse"}</span><b>{number(quality.product_identity_coverage.confirmed_rows)}</b></div>
-                <div><span>{coveragePreview ? "Righe automatiche applicate che includerebbe" : "Righe automatiche applicate incluse"}</span><b>{number(quality.product_identity_coverage.auto_high_rows)}</b></div>
+                <div><span>{coverageOff ? "Righe confermate in anteprima dichiarata (off, non applicate)" : coveragePreview ? coverageQualified ? "Righe confermate che includerebbe" : "Righe confermate dichiarate in anteprima · da verificare" : "Righe confermate incluse"}</span><b>{number(quality.product_identity_coverage.confirmed_rows)}</b></div>
+                <div><span>{coverageOff ? "Righe automatiche in anteprima dichiarata (off, non applicate)" : coveragePreview ? coverageQualified ? "Righe automatiche che includerebbe (non applicate)" : "Righe automatiche dichiarate in anteprima · da verificare" : "Righe automatiche applicate incluse"}</span><b>{number(quality.product_identity_coverage.auto_high_rows)}</b></div>
                 {(coverage?.suggested_rows ?? coverage?.proposed_rows ?? coverage?.suggested_auto_high_rows) != null && <div><span>Righe suggerite/proposte escluse</span><b>{number(coverage?.suggested_rows ?? coverage?.proposed_rows ?? coverage?.suggested_auto_high_rows ?? 0)}</b></div>}
-                {coveragePreview && coverage?.would_include_rows != null && <div><span>Righe che includerebbe se attivata (would-include, non applicate)</span><b>{number(coverage.would_include_rows)}</b></div>}
-                {coveragePreview && coverage?.would_exclude_rows != null && <div><span>Righe che escluderebbe se attivata (non applicate)</span><b>{number(coverage.would_exclude_rows)}</b></div>}
+                {(coveragePreview || coverageOff) && coverage?.would_include_rows != null && <div><span>{coverageQualified || coverageOff ? "Righe che includerebbe se attivata (would-include, non applicate)" : "Righe would-include dichiarate ma non qualificate (non applicate)"}</span><b>{number(coverage.would_include_rows)}</b></div>}
+                {(coveragePreview || coverageOff) && coverage?.would_exclude_rows != null && <div><span>Righe che escluderebbe se attivata (non applicate)</span><b>{number(coverage.would_exclude_rows)}</b></div>}
                 <div><span>{identityExcludedHeading(coverage as any)}</span><b>{number(coveragePreview ? quality.product_identity_coverage.would_exclude_rows ?? quality.product_identity_coverage.excluded_rows : quality.product_identity_coverage.excluded_rows)} · {euro(quality.product_identity_coverage.excluded_absolute_spend_eur)}</b></div>
                 {coverage?.coverage_basis && <div><span>Base copertura identità</span><b>{coverage.coverage_basis === "would_include_in_on" ? "anteprima would-include, numeri legacy invariati" : coverage.coverage_basis === "included_in_on" ? "incluse in modalità attiva" : coverage.coverage_basis === "preview_would_include_in_on_legacy_applied" ? "anteprima would-include dichiarata, numeri legacy applicati" : italianCodeLabel(coverage.coverage_basis, "base dichiarata dal backend").toLowerCase()}</b></div>}
-                {(quality.product_identity_coverage.by_state || []).map(item => <div key={item.state}><span>{identityStateCountLabel(item.state, coverage?.mode)}</span><b>{number(item.rows)} righe · {percent(item.percent_rows)} · {euro(item.absolute_spend_eur)}</b></div>)}
+                {(quality.product_identity_coverage.by_state || []).map(item => <div key={item.state}><span>{identityStateCountLabel(item.state, coverage?.mode)} · intero archivio</span><b>{number(item.rows)} righe · {percent(item.percent_rows)} · {euro(item.absolute_spend_eur)}</b></div>)}
                 {excludedSummaryText(quality.product_identity_coverage as any) && <div><span>{coveragePreview ? "Motivi per cui escluderebbe" : "Motivi esclusione"}</span><b>{excludedSummaryText(quality.product_identity_coverage as any)}</b></div>}
-                <div><span>Alias per ambito</span><b>{Object.entries(quality.product_identity_coverage.aliases?.by_scope || {}).map(([scope, count]) => `${scope === "supplier" ? "fornitore" : "globale"} ${number(count)}`).join(" · ") || "—"}</b></div>
+                <div><span>Alias per ambito</span><b>{scopeCountsText(quality.product_identity_coverage.aliases?.by_scope)}</b></div>
                 <div><span>Alias per stato</span><b>{stateCountsText(quality.product_identity_coverage.aliases?.by_status)}</b></div>
                 <div><span>Alias per validità</span><b>{validityCountsText(quality.product_identity_coverage.aliases?.by_validity || quality.product_identity_coverage.aliases?.validity || quality.product_identity_coverage.aliases?.by_validity_status || quality.product_identity_coverage.aliases?.by_validity_state || quality.product_identity_coverage.aliases?.validity_counts)}</b></div>
                 {quality.product_identity_coverage.aliases?.by_status_and_validity && <div><span>Alias per stato e validità</span><b>{statusValidityCountsText(quality.product_identity_coverage.aliases.by_status_and_validity)}</b></div>}

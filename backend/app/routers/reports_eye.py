@@ -26,6 +26,7 @@ from ..product_identity_integration import (
     occurrence_key,
     reliability_summary,
     resolve_product_reference,
+    sanitize_canonical_names,
     selector_totals,
     stable_product_configs,
     validate_central_identity_contract,
@@ -205,7 +206,10 @@ def _central_entries_for_mode(db: Session, entries: list[dict], *, product_name:
 
     valid = [item for item in prepared if item["_price"] is not None]
     verified_valid = [item for item in valid if item["_uuid"]]
-    uuids = sorted({item["_uuid"] for item in verified_valid})
+    # Multiplicità identità anche se un UUID ha solo prezzo 0/invalido:
+    # il selettore dichiara ambiguità, le righe prezzo0 restano
+    # invalid_price e non entrano nei totali selettore.
+    uuids = sorted({item["_uuid"] for item in prepared if item["_uuid"]})
     matches: list[dict] = []
     decisions: list[tuple[dict, bool, str | None]] = []
     excluded: list[dict] = []
@@ -451,6 +455,28 @@ async def history_product(
     if len(q.split()) > 1:
         report_terms.append(q.split()[0])
     pages = [await central_product_page(term, 2000) for term in dict.fromkeys(report_terms)]
+    _failed_pages = [
+        page for page in pages
+        if isinstance(page, dict) and (page.get("fetch_failed") or (page.get("enabled") and page.get("message")))
+    ]
+    central_catalog = {
+        "fetch_partial": bool(_failed_pages and len(_failed_pages) < len(pages)),
+        "fetch_failed": bool(pages and len(_failed_pages) == len(pages)),
+        "fetch_failed_terms": len(_failed_pages),
+        "terms": len(pages),
+        "central_total": None,
+        "central_total_basis": "term_failed_total_unknown" if _failed_pages else "not_merged_pool",
+        "message": (
+            "Catalogo centrale parziale: alcuni termini non hanno risposto, totale centrale ignoto"
+            if _failed_pages and len(_failed_pages) < len(pages)
+            else str(_failed_pages[0].get("message") or "Catalogo centrale non disponibile")
+            if _failed_pages else None
+        ),
+        "truncated": bool(_failed_pages),
+        "has_more_unknown": bool(_failed_pages),
+    }
+    if _failed_pages:
+        result = {**result, "central_catalog": central_catalog}
     merged = {}
     for page_item in pages:
         occurrence: dict[tuple, int] = {}
@@ -479,10 +505,13 @@ async def history_product(
                 if existing is None:
                     merged[key] = item
                 else:
-                    names = existing.setdefault("canonical_names", [existing.get("nome_canonico")])
-                    for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
-                        if name and name not in names:
-                            names.append(name)
+                    existing["canonical_names"] = sanitize_canonical_names(
+                        [
+                            *sanitize_canonical_names(existing.get("canonical_names")),
+                            *sanitize_canonical_names(item.get("canonical_names")),
+                        ],
+                        existing.get("nome_canonico") or item.get("nome_canonico"),
+                    )
     # The historical report has its own variant picker. Keep it aligned with
     # the product catalogue: equivalent descriptions with the same content
     # must appear as one product, while the source names remain available for
@@ -496,6 +525,15 @@ async def history_product(
         # mantenendo il filtro prodotto per evitare fornitori o descrizioni
         # casualmente simili.
         remote = await central_invoice_search(q, 500)
+        if remote.get("fetch_partial") or remote.get("fetch_failed"):
+            result = {**result, "central_catalog": {
+                **central_catalog,
+                "fetch_partial": bool(remote.get("fetch_partial")),
+                "fetch_failed": bool(remote.get("fetch_failed")),
+                "message": remote.get("message"),
+                "truncated": True,
+                "has_more_unknown": True,
+            }}
         rows = []
         for item in remote.get("items", []):
             description = str(item.get("original_description") or item.get("normalized_description") or "").strip()
@@ -535,7 +573,7 @@ async def history_product(
             return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta}
         built = report_from_entries(q, included, product=product_name, manufacturers=[], note="Storico centrale: in modalità identità attiva solo contratti validati e unico UUID.", identity=identity)
         if built:
-            return {**built, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta}
+            return {**built, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta, **({"central_catalog": result["central_catalog"]} if "central_catalog" in result else {})}
         return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta}
     matches = []
     for x in page.get("items", []):
@@ -545,7 +583,9 @@ async def history_product(
         unverified_stats = mode == "on" and not validated_uuid
         matches.append({
             "canonical_name": x.get("nome_canonico"),
-            "canonical_names": x.get("canonical_names") or [x.get("nome_canonico")],
+            "canonical_names": sanitize_canonical_names(
+                x.get("canonical_names"), x.get("nome_canonico")
+            ),
             "brand": x.get("marca"),
             "catalog_key": x.get("catalog_key") or (f"uuid:{validated_uuid}" if validated_uuid else None),
             "unit": x.get("price_unit") or x.get("unita_base"),
@@ -568,7 +608,9 @@ async def history_product(
     # product variant so older purchases cannot hide newer ones.
     if len(matches) > 1 and len(q.split()) == 1:
         return {**result, "matches": matches}
-    detail_names = product.get("canonical_names") or [product["nome_canonico"]]
+    detail_names = sanitize_canonical_names(
+        product.get("canonical_names"), product["nome_canonico"]
+    )
     details = await asyncio.gather(*(central_product_detail(name) for name in detail_names))
     history = []
     seen_history: set = set()
@@ -604,7 +646,7 @@ async def history_product(
         return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta}
     built = report_from_entries(q, included, product=product["nome_canonico"], manufacturer=product.get("marca"), note="Fallback centrale: in modalità identità attiva solo contratti validati e unico UUID; confronti solo stessa unità.", identity=identity)
     if built:
-        return {**built, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta}
+        return {**built, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta, **({"central_catalog": result["central_catalog"]} if "central_catalog" in result else {})}
     return {**result, "summary": None, "suppliers": [], "dates": [], "identity": identity, "matches": matches, "identity_matches": matches, "excluded_identity_points": capped_excluded, **excluded_meta}
 
 
@@ -614,20 +656,43 @@ def _product_configs(db: Session) -> dict:
 
 
 def _normalization_config(db: Session, names: list[str]) -> tuple[float | None, str]:
-    """Pezzi/unità da configurazione stabile per prodotto, poi fallback nome."""
+    """Pezzi/unità da configurazione stabile per prodotto, poi fallback nome.
+
+    In ``on`` nome ambiguo (omonimi, alias globale in conflitto o nomi
+    che risolvono a prodotti diversi) non ricade sulla config per nome:
+    solo prodotto risolto univoco + chiave stabile/nome pulito. In
+    off/shadow resta il fallback legacy per nome.
+    """
     configs = _product_configs(db)
     mode = get_product_identity_mode(db)
-    for name in names:
-        product = resolve_product_reference(db, source_name=name)
-        if mode != "on":
-            # Legacy: precedenza canonico esatto come nel percorso storico.
-            config = config_for_product_or_row(
-                db, configs, product=product, description=name, allow_stable=False
-            )
-        else:
+    clean_names = sanitize_canonical_names(names)
+    if mode == "on":
+        resolved = {}
+        for name in clean_names:
+            product = resolve_product_reference(db, source_name=name)
+            if product is not None:
+                resolved[product.id] = product
+        if len(resolved) != 1:
+            return None, "pz"
+        product = next(iter(resolved.values()))
+        for name in clean_names:
+            # Nome che non risolve a questo prodotto (ambiguo/conflitto/
+            # altro) non viene usato come chiave descrizione.
+            named = resolve_product_reference(db, source_name=name)
+            if named is None or named.id != product.id:
+                continue
             config = config_for_product_or_row(
                 db, configs, product=product, description=name, allow_stable=True
             )
+            value = finite_float(config.get("pieces_per_pack")) if isinstance(config, dict) else None
+            if value and value > 0:
+                return value, str(config.get("normalization_unit") or "pz")
+        return None, "pz"
+    for name in clean_names:
+        product = resolve_product_reference(db, source_name=name)
+        config = config_for_product_or_row(
+            db, configs, product=product, description=name, allow_stable=False
+        )
         value = finite_float(config.get("pieces_per_pack")) if isinstance(config, dict) else None
         if value and value > 0:
             return value, str(config.get("normalization_unit") or "pz")

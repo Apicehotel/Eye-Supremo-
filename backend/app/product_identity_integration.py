@@ -80,6 +80,36 @@ def canonical_uuid(value: Any) -> str | None:
     return value if str(parsed) == value else None
 
 
+CANONICAL_NAMES_LIMIT = 50
+
+
+def sanitize_canonical_names(
+    value: Any, fallback: Any = None, *, limit: int = CANONICAL_NAMES_LIMIT,
+) -> list[str]:
+    """``canonical_names`` sempre ``list[str]`` pulita e cappata.
+
+    Shape reale centrale/cache può portare stringa singola, dict, numeri
+    o ``None``: una stringa è un nome (mai iterata per carattere), gli
+    altri tipi non-stringa sono scartati. Dedupe preservando l'ordine,
+    fallback in testa se valido.
+    """
+    names: list[str] = []
+
+    def add(candidate: Any) -> None:
+        if isinstance(candidate, str):
+            cleaned = candidate.strip()
+            if cleaned and cleaned not in names and len(names) < max(0, limit):
+                names.append(cleaned)
+
+    add(fallback)
+    if isinstance(value, str):
+        add(value)
+    elif isinstance(value, (list, tuple)):
+        for candidate in value:
+            add(candidate)
+    return names
+
+
 def finite_float(value: Any) -> float | None:
     """Numero finito da JSON/DB: bool, inf e nan non sono prezzi/spese."""
     if value is None or isinstance(value, bool):
@@ -252,6 +282,8 @@ _LEGAL_TOKEN_SEQUENCES = (
     ("cooperativa", "sociale"),
     ("s", "a", "p", "a"),
     ("s", "r", "l", "s"),
+    ("s", "a", "r", "l"),
+    ("g", "m", "b", "h"),
     ("coop", "soc"),
     ("soc", "coop"),
     ("s", "r", "l"),
@@ -263,6 +295,9 @@ _LEGAL_TOKEN_SEQUENCES = (
 _LEGAL_TOKENS = {
     "srl", "spa", "sas", "snc", "srls", "sapa", "scarl", "ss",
     "unipersonale", "cooperativa",
+    # Forme estere frequenti in fattura: solo come suffisso finale.
+    "gmbh", "sarl", "eurl", "bv", "nv", "ltd", "limited", "inc",
+    "llc", "plc", "oy", "ab", "sa", "sl", "slu",
 }
 
 
@@ -279,7 +314,10 @@ def _legal_suffix_length(tokens: list[str]) -> int:
 
 @lru_cache(maxsize=4096)
 def _supplier_occurrence_key_cached(name: str) -> str:
-    normalized = normalize_text(name)
+    # ß/ẞ: normalize_text la scarterebbe («Weiß» -> «wei»); la forma
+    # tedesca equivale a «ss» per dedupe/conteggi fornitore.
+    folded = name.replace("ß", "ss").replace("ẞ", "ss")
+    normalized = normalize_text(folded)
     tokens = normalized.split()
     if len(tokens) <= 1:
         return normalized
@@ -1002,13 +1040,23 @@ def central_search_identity_meta(
     suppliers = _sorted(grouped_all)
     suppliers_reliable = _sorted(grouped_reliable)
     suppliers_would = _sorted(grouped_would)
+    # Liste cappate per payload: conteggi restano esatti su tutto il set.
+    supplier_list_limit = 100
     return {
-        "suppliers": suppliers,
+        "suppliers": suppliers[:supplier_list_limit],
+        "suppliers_total": len(suppliers),
+        "suppliers_truncated": len(suppliers) > supplier_list_limit,
         "supplier_count": len(suppliers),
-        "suppliers_reliable": suppliers_reliable,
+        "suppliers_reliable": suppliers_reliable[:supplier_list_limit],
+        "suppliers_reliable_total": len(suppliers_reliable),
+        "suppliers_reliable_truncated": len(suppliers_reliable) > supplier_list_limit,
         "supplier_count_reliable": len(suppliers_reliable),
-        "suppliers_would_include": suppliers_would,
+        "suppliers_would_include": suppliers_would[:supplier_list_limit],
+        "suppliers_would_include_total": len(suppliers_would),
+        "suppliers_would_include_truncated": len(suppliers_would) > supplier_list_limit,
         "supplier_count_would_include": len(suppliers_would),
+        "supplier_list_limit": supplier_list_limit,
+        "counts_basis": counts_basis,
         "identity": {
             **identity_mode_semantics(consumer_mode if consumer_known else "off"),
             **({} if consumer_known else {
@@ -1161,6 +1209,11 @@ def reliability_summary(entries: Iterable[dict[str, Any]], *, mode: str) -> dict
             proposed = identity_dict_reliable_shape(identity, mode=mode) if mode in {"shadow", "on"} else False
             if proposed:
                 reason = None
+            elif identity.get("exclusion_reason") in KNOWN_EXCLUSION_REASONS:
+                # Ragione specifica del gate finale (prezzo/unità/multi/
+                # altro prodotto) vince sul bucket generico di stato:
+                # suggested+invalid_price non è solo identity_suggested.
+                reason = str(identity["exclusion_reason"])
             elif reliability in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
                 reason = identity_state_reason(reliability)
             else:
@@ -1219,6 +1272,12 @@ def reliability_summary(entries: Iterable[dict[str, Any]], *, mode: str) -> dict
         "excluded_absolute_spend_eur": _money(excluded_spend) if mode != "off" else 0.0,
         "excluded": excluded if mode != "off" else [],
         "excluded_are_preview": mode == "shadow",
+        # total_rows/excluded contano le entry fornite (pre-dedupe
+        # occorrenze tra sorgenti); excluded_identity_points del
+        # report deduplica le copie e dichiara la propria basis.
+        "total_rows_basis": "identity_entries_before_occurrence_dedupe",
+        "excluded_rows_basis": "identity_entries_before_occurrence_dedupe",
+        "counts_basis": "identity_entries_before_occurrence_dedupe",
     }
 
 
@@ -1246,6 +1305,7 @@ def _alias_valid(alias: ProductAlias, on_date: date | None = None) -> bool:
 def _alias_payload(alias: ProductAlias, supplier_names: dict[int, str]) -> dict[str, Any]:
     return {
         "alias_id": alias.id,
+        "product_id": alias.product_id,
         "alias_uuid": alias.uuid,
         "description": alias.descrizione,
         "normalized": alias.normalized,
@@ -1296,18 +1356,6 @@ def product_identity_payloads(
             for pid in ids
         }
 
-    aliases = db.scalars(
-        select(ProductAlias).where(ProductAlias.product_id.in_(active_ids)).order_by(ProductAlias.id)
-    ).all()
-    supplier_ids = {alias.supplier_id for alias in aliases if alias.supplier_id}
-    supplier_names = {
-        supplier.id: supplier.ragione_sociale
-        for supplier in db.scalars(select(Supplier).where(Supplier.id.in_(supplier_ids or {0}))).all()
-    }
-    aliases_by_product: dict[int, list[ProductAlias]] = defaultdict(list)
-    for alias in aliases:
-        aliases_by_product[alias.product_id].append(alias)
-
     # Includi predecessori fusi e righe legacy con product_id ma senza match:
     # le prime risolvono al successore, le seconde sono ignote, non affidabili.
     # Grafo merged in una query su colonne leggere, niente resolve N+1.
@@ -1333,6 +1381,21 @@ def product_identity_payloads(
         if (active_id := _active_id(pid)) is not None
     }
     related_ids = sorted(set(active_ids) | set(predecessor_to_active))
+    # Alias anche dei predecessori merged: rejected/confirmed verso il
+    # predecessore è evidenza sul successore, non sparisce in diagnostica.
+    aliases = db.scalars(
+        select(ProductAlias).where(ProductAlias.product_id.in_(related_ids)).order_by(ProductAlias.id)
+    ).all()
+    supplier_ids = {alias.supplier_id for alias in aliases if alias.supplier_id}
+    supplier_names = {
+        supplier.id: supplier.ragione_sociale
+        for supplier in db.scalars(select(Supplier).where(Supplier.id.in_(supplier_ids or {0}))).all()
+    }
+    aliases_by_product: dict[int, list[ProductAlias]] = defaultdict(list)
+    for alias in aliases:
+        owner_id = predecessor_to_active.get(alias.product_id, alias.product_id)
+        if owner_id in active_ids:
+            aliases_by_product[owner_id].append(alias)
     # Aggregato SQL per prodotto/status/banda/segno: niente materializzazione
     # di tutte le righe di un prodotto con token comune.
     band_expr = func.json_extract(InvoiceRowMatch.evidence_json, "$.band")
@@ -1411,14 +1474,16 @@ def product_identity_payloads(
             review_counts[pid] += 1
             review_spend[pid] += Decimal(str(impact or 0))
 
-    configs = {
-        config.product_id: config
-        for config in db.scalars(select(ProductConfig).where(ProductConfig.product_id.in_(active_ids))).all()
-    }
-    tracking = {
-        item.product_id: item
-        for item in db.scalars(select(ProductTracking).where(ProductTracking.product_id.in_(active_ids))).all()
-    }
+    configs = {}
+    for config in db.scalars(select(ProductConfig).where(ProductConfig.product_id.in_(related_ids))).all():
+        owner_id = predecessor_to_active.get(config.product_id, config.product_id)
+        if owner_id in active_ids and (owner_id not in configs or config.product_id == owner_id):
+            configs[owner_id] = config
+    tracking = {}
+    for item in db.scalars(select(ProductTracking).where(ProductTracking.product_id.in_(related_ids))).all():
+        owner_id = predecessor_to_active.get(item.product_id, item.product_id)
+        if owner_id in active_ids and (owner_id not in tracking or item.product_id == owner_id):
+            tracking[owner_id] = item
 
     out: dict[int, dict[str, Any]] = {}
     for requested_id in ids:
@@ -1485,7 +1550,9 @@ def product_identity_payloads(
             "relationships": dict(relation_counts.get(product.id, {})),
             "variant_count": int(relation_counts.get(product.id, {}).get("variant_of", 0)),
             "not_same_count": int(relation_counts.get(product.id, {}).get("not_same", 0)),
-            "not_same_product_ids": sorted(not_same_by_product.get(product.id, set())),
+            "not_same_product_ids": sorted(not_same_by_product.get(product.id, set()))[:50],
+            "not_same_product_ids_total": len(not_same_by_product.get(product.id, set())),
+            "not_same_product_ids_truncated": len(not_same_by_product.get(product.id, set())) > 50,
             "open_review_cases": int(review_counts.get(product.id, 0)),
             "open_review_spend_eur": _money(review_spend.get(product.id, Decimal("0"))),
             "reliability": reliability_summary(entries_by_product.get(product.id, []), mode=mode),
@@ -1509,7 +1576,12 @@ def product_identity_payloads(
         })
         if include_aliases:
             payload["aliases"] = [
-                _alias_payload(alias, supplier_names) for alias in product_aliases[:200]
+                {
+                    **_alias_payload(alias, supplier_names),
+                    "resolved_product_id": product.id,
+                    "from_predecessor": alias.product_id != product.id,
+                }
+                for alias in product_aliases[:200]
             ]
             payload["aliases_total"] = len(product_aliases)
             payload["aliases_truncated"] = len(product_aliases) > 200
@@ -1684,7 +1756,21 @@ def identity_search_candidates_with_meta(
         if product is None:
             continue
         confirmed = alias.status == "confirmed"
+        # Scope/fornitore incoerenti non sono evidenza forte: alias
+        # supplier senza supplier_id, globale con supplier_id o scope
+        # ignoto non fanno trovare/restringere nulla.
+        if alias.scope == "supplier" and not alias.supplier_id:
+            continue
+        if alias.scope == "global" and alias.supplier_id:
+            continue
+        if alias.scope not in {"supplier", "global"}:
+            continue
         if code_query and alias.supplier_code_normalized == code_query:
+            # Codice articolo è sempre ambito fornitore: senza
+            # supplier_id sullo stesso codice di fornitori diversi non
+            # è un candidato forte né suggerito.
+            if not alias.supplier_id:
+                continue
             if supplier_id is not None and alias.supplier_id != supplier_id:
                 continue
             add(
@@ -2089,6 +2175,64 @@ def _pop_normalized_keys(out: dict[str, Any], index: dict[str, set[str]], normal
         out.pop(key, None)
 
 
+def _global_alias_conflict_checker(db: Session, index: dict[str, Any]):
+    """Checker batch conflitti alias globale (una query per snapshot).
+
+    Stessa semantica di :func:`global_alias_conflict`: confermato valido
+    verso altra identità (archiviata inclusa, predecessore risolto) o
+    rejected valido verso il candidato blocca la chiave-nome; senza
+    candidato, confermati multipli/archiviati o confermato+rejected
+    sulla stessa identità sono ambigui. La chiave stabile UUID resta.
+    """
+    today = date.today()
+    confirmed: dict[str, set[int]] = defaultdict(set)
+    confirmed_archived: dict[str, set[int]] = defaultdict(set)
+    rejected: dict[str, set[int]] = defaultdict(set)
+    for normalized, product_id, status, valid_from, valid_to in db.execute(
+        select(
+            ProductAlias.normalized, ProductAlias.product_id,
+            ProductAlias.status, ProductAlias.valid_from, ProductAlias.valid_to,
+        ).where(
+            ProductAlias.scope == "global",
+            ProductAlias.supplier_id.is_(None),
+            ProductAlias.status.in_(("confirmed", "rejected")),
+        )
+    ).all():
+        if (valid_from and valid_from > today) or (valid_to and valid_to < today):
+            continue
+        owner = index["resolved_by_id"].get(int(product_id))
+        if owner is None:
+            continue
+        if status == "rejected":
+            rejected[normalized].add(owner.id)
+        elif owner.status == "archived":
+            confirmed[normalized].add(owner.id)
+            confirmed_archived[normalized].add(owner.id)
+        elif owner.status == "active":
+            confirmed[normalized].add(owner.id)
+
+    def conflict(normalized: str, candidate_id: int | None = None) -> bool:
+        if not normalized:
+            return False
+        if candidate_id is not None:
+            return bool(
+                confirmed.get(normalized, set()) - {int(candidate_id)}
+                or int(candidate_id) in rejected.get(normalized, set())
+            )
+        return bool(
+            len(confirmed.get(normalized, set())) > 1
+            or confirmed_archived.get(normalized)
+            or (confirmed.get(normalized, set()) & rejected.get(normalized, set()))
+        )
+
+    def any_valid(normalized: str) -> bool:
+        """Nome già legato a un'identità da alias valido confirmed/rejected."""
+        return bool(confirmed.get(normalized) or rejected.get(normalized))
+
+    conflict.any_valid = any_valid  # type: ignore[attr-defined]
+    return conflict
+
+
 def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[str, dict[str, Any]]:
     """Config JSON legacy + chiavi stabili ``product:<uuid>`` dalla tabella.
 
@@ -2102,7 +2246,10 @@ def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[
     if include_stable:
         index = _product_name_index(db)
         active_by_id, canonical_counts = index["active_by_id"], index["canonical_counts"]
-        # Fallback legacy per nome solo se univoco su attivi+archiviati.
+        alias_conflict = _global_alias_conflict_checker(db, index)
+        # Fallback legacy per nome solo se univoco su attivi+archiviati
+        # e senza alias globale in conflitto: UUID stabile resta, la
+        # chiave-nome/name_key_unique sotto conflitto non si espone.
         # Riga con riferimento esplicito ignoto/archiviato/incoerente: mai
         # eredità sull'attivo omonimo.
         for key in list(out):
@@ -2111,6 +2258,18 @@ def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[
                 owner = index["resolved_by_uuid"].get(key.removeprefix("product:"))
                 if owner is None or owner.status != "active":
                     out.pop(key, None)
+                else:
+                    canonical_normalized = normalize_text(owner.nome_canonico or "")
+                    annotated = dict(value)
+                    annotated.update({
+                        "product_id": owner.id, "product_uuid": owner.uuid,
+                        "stable_key": f"product:{owner.uuid}",
+                        "name_key_unique": bool(
+                            canonical_counts.get(canonical_normalized, 0) == 1
+                            and not alias_conflict(canonical_normalized, owner.id)
+                        ),
+                    })
+                    out[key] = annotated
                 continue
             normalized_key = normalize_text(key)
             has_explicit, owner = _explicit_legacy_owner(value, index)
@@ -2136,14 +2295,23 @@ def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[
                     owner = None
             annotated = dict(value)
             if owner is not None:
+                name_usable = not alias_conflict(normalized_key, owner.id)
                 annotated.update({
                     "product_id": owner.id, "product_uuid": owner.uuid,
-                    "name_key_unique": True, "name_fallback": "legacy_unique",
+                    "name_key_unique": name_usable, "name_fallback": "legacy_unique",
                 })
-                out[key] = annotated
+                if name_usable:
+                    out[key] = annotated
+                else:
+                    out.pop(key, None)
                 stable_key = f"product:{owner.uuid}" if owner.uuid else None
                 if stable_key and stable_key not in out:
                     out[stable_key] = annotated
+            elif alias_conflict(normalized_key) or alias_conflict.any_valid(normalized_key):
+                # Legacy dichiarato sotto alias globale valido/ambiguo:
+                # il nome è legato a un'identità, nessuna chiave-nome
+                # legacy utilizzabile in on/preview.
+                out.pop(key, None)
             else:
                 annotated.update({"name_key_unique": False, "name_fallback": "legacy_declared"})
                 out[key] = annotated
@@ -2157,15 +2325,16 @@ def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[
         for _is_predecessor, config, product in sorted(rows, key=lambda item: not item[0]):
             payload = config_payload(config, product)
             payload["product_id"] = product.id
-            payload["name_key_unique"] = canonical_counts.get(
-                normalize_text(product.nome_canonico or ""), 0
-            ) == 1
-            out[payload["stable_key"]] = payload
             canonical_normalized = normalize_text(product.nome_canonico or "")
+            payload["name_key_unique"] = bool(
+                canonical_counts.get(canonical_normalized, 0) == 1
+                and not alias_conflict(canonical_normalized, product.id)
+            )
+            out[payload["stable_key"]] = payload
             source = config.source_name_legacy
             if source and normalize_text(source) != canonical_normalized:
                 _pop_normalized_keys(out, key_index, normalize_text(source))
-            if canonical_counts.get(canonical_normalized, 0) == 1:
+            if payload["name_key_unique"]:
                 out[product.nome_canonico] = payload
                 key_index[canonical_normalized] = {product.nome_canonico}
             else:
@@ -2190,13 +2359,25 @@ def stable_product_tracking(db: Session, *, include_stable: bool = True) -> dict
         return out
     index = _product_name_index(db)
     active_by_id, canonical_counts = index["active_by_id"], index["canonical_counts"]
+    alias_conflict = _global_alias_conflict_checker(db, index)
     for key in list(out):
         value = out[key]
         key = str(key)
+        enabled = bool(value.get("enabled")) if isinstance(value, dict) else bool(value)
         if key.startswith("product:"):
             owner = index["resolved_by_uuid"].get(key.removeprefix("product:"))
             if owner is None or owner.status != "active":
                 out.pop(key, None)
+            elif isinstance(value, dict):
+                canonical_normalized = normalize_text(owner.nome_canonico or "")
+                out[key] = {
+                    **value, "product_id": owner.id, "product_uuid": owner.uuid,
+                    "stable_key": f"product:{owner.uuid}",
+                    "name_key_unique": bool(
+                        canonical_counts.get(canonical_normalized, 0) == 1
+                        and not alias_conflict(canonical_normalized, owner.id)
+                    ),
+                }
             continue
         normalized_key = normalize_text(key)
         has_explicit, owner = _explicit_legacy_owner(value, index)
@@ -2207,11 +2388,35 @@ def stable_product_tracking(db: Session, *, include_stable: bool = True) -> dict
                 or set(index["name_products"].get(normalized_key, {})) != {owner.id}
             ):
                 out.pop(key, None)
+            elif alias_conflict(normalized_key, owner.id):
+                out.pop(key, None)
+                if enabled and owner.uuid:
+                    out.setdefault(f"product:{owner.uuid}", {
+                        "enabled": True, "product_id": owner.id,
+                        "product_uuid": owner.uuid,
+                        "stable_key": f"product:{owner.uuid}",
+                        "source_name": key, "name_fallback": "legacy_unique",
+                        "name_key_unique": False,
+                    })
             continue
         candidates = index["name_products"].get(normalized_key, {})
         if len(candidates) > 1:
             out.pop(key, None)
         elif len(candidates) == 1 and next(iter(candidates.values())).status != "active":
+            out.pop(key, None)
+        elif len(candidates) == 1:
+            owner = next(iter(candidates.values()))
+            if alias_conflict(normalized_key, owner.id):
+                out.pop(key, None)
+                if enabled and owner.uuid:
+                    out.setdefault(f"product:{owner.uuid}", {
+                        "enabled": True, "product_id": owner.id,
+                        "product_uuid": owner.uuid,
+                        "stable_key": f"product:{owner.uuid}",
+                        "source_name": key, "name_fallback": "legacy_unique",
+                        "name_key_unique": False,
+                    })
+        elif alias_conflict(normalized_key) or alias_conflict.any_valid(normalized_key):
             out.pop(key, None)
     rows = []
     for item in db.scalars(select(ProductTracking)).all():
@@ -2223,15 +2428,16 @@ def stable_product_tracking(db: Session, *, include_stable: bool = True) -> dict
     for _is_predecessor, item, product in sorted(rows, key=lambda item: not item[0]):
         payload = tracking_payload(item, product)
         payload["product_id"] = product.id
-        payload["name_key_unique"] = canonical_counts.get(
-            normalize_text(product.nome_canonico or ""), 0
-        ) == 1
-        out[payload["stable_key"]] = payload
         canonical_normalized = normalize_text(product.nome_canonico or "")
+        payload["name_key_unique"] = bool(
+            canonical_counts.get(canonical_normalized, 0) == 1
+            and not alias_conflict(canonical_normalized, product.id)
+        )
+        out[payload["stable_key"]] = payload
         source = item.source_name_legacy
         if source and normalize_text(source) != canonical_normalized:
             _pop_normalized_keys(out, key_index, normalize_text(source))
-        if canonical_counts.get(canonical_normalized, 0) == 1:
+        if payload["name_key_unique"]:
             if item.enabled:
                 out[product.nome_canonico] = True
                 key_index[canonical_normalized] = {product.nome_canonico}
@@ -2285,19 +2491,29 @@ def config_for_product_or_row(
                 continue
             if value.get("product_id") is not None and value.get("product_id") != active.id:
                 continue
-            if (
-                getattr(configs, "stable_included", False)
-                or value.get("name_key_unique")
-                or value.get("name_fallback") in {"legacy_unique", "legacy_declared"}
-                or value.get("product_uuid") == active.uuid
-                or value.get("product_id") == active.id
-            ):
+            if getattr(configs, "stable_included", False):
+                # Snapshot già potato da omonimi e alias globali in
+                # conflitto: la chiave-nome rimasta è utilizzabile.
                 return value
-            if db is not None and normalize_text(name) == normalize_text(active.nome_canonico or ""):
-                index = _product_name_index(db)
-                candidates = index["name_products"].get(normalize_text(name), {})
-                if set(candidates) == {active.id}:
-                    return {**value, "name_key_unique": True, "name_fallback": "legacy_unique"}
+            if db is None:
+                # Senza DB solo riferimento esplicito coerente, mai
+                # name_key_unique/name_fallback autodichiarati.
+                if value.get("product_uuid") == active.uuid or value.get("product_id") == active.id:
+                    return value
+                continue
+            # Dict manuale: verifica reale su DB. Nome canonico o
+            # descrizione con alias globale in conflitto, omonimi
+            # attivo/archiviato o canonico di altro prodotto: rifiutato
+            # anche con riferimento esplicito (resta solo UUID stabile).
+            normalized_name = normalize_text(name)
+            if global_alias_conflict(db, normalized_name, active.id):
+                continue
+            index = _product_name_index(db)
+            candidates = set(index["name_products"].get(normalized_name, {}))
+            if candidates == {active.id}:
+                return {**value, "name_key_unique": True, "name_fallback": "legacy_unique"}
+            if not candidates and normalized_name != normalize_text(active.nome_canonico or ""):
+                return {**value, "name_key_unique": False, "name_fallback": "legacy_declared"}
         return None
     names: list[str] = []
     if product is not None and product.nome_canonico:
@@ -2705,20 +2921,42 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
     # predecessore di un successore + altro attivo resta conflitto.
     alias_groups: dict[tuple, set[int]] = defaultdict(set)
     code_groups: dict[tuple, set[int]] = defaultdict(set)
-    for scope, supplier_id, normalized, code, alias_product_id in db.execute(
+    rejected_alias_groups: dict[tuple, set[int]] = defaultdict(set)
+    rejected_code_groups: dict[tuple, set[int]] = defaultdict(set)
+    # Rejected valido verso predecessore/successore: stessa identità
+    # risolta del confirmed, quindi conflitto diagnostico dichiarato.
+    rejected_alias = and_(
+        ProductAlias.status == "rejected",
+        or_(ProductAlias.valid_from.is_(None), ProductAlias.valid_from <= today),
+        or_(ProductAlias.valid_to.is_(None), ProductAlias.valid_to >= today),
+    )
+    for scope, supplier_id, normalized, code, alias_product_id, status in db.execute(
         select(
             ProductAlias.scope, ProductAlias.supplier_id,
             ProductAlias.normalized, ProductAlias.supplier_code_normalized,
-            ProductAlias.product_id,
-        ).where(valid_alias).distinct()
+            ProductAlias.product_id, ProductAlias.status,
+        ).where(or_(valid_alias, rejected_alias)).distinct()
     ).all():
         resolved = resolved_product(alias_product_id)
         resolved_id = resolved.id if resolved is not None else int(alias_product_id)
+        if status == "rejected":
+            rejected_alias_groups[(scope, supplier_id, normalized)].add(resolved_id)
+            if supplier_id is not None and code:
+                rejected_code_groups[(supplier_id, code)].add(resolved_id)
+            continue
         alias_groups[(scope, supplier_id, normalized)].add(resolved_id)
         if supplier_id is not None and code:
             code_groups[(supplier_id, code)].add(resolved_id)
-    alias_conflicts = sum(1 for ids in alias_groups.values() if len(ids) > 1)
-    code_conflicts = sum(1 for ids in code_groups.values() if len(ids) > 1)
+    alias_rejected_conflicts = sum(
+        1 for key, ids in alias_groups.items()
+        if ids & rejected_alias_groups.get(key, set())
+    )
+    code_rejected_conflicts = sum(
+        1 for key, ids in code_groups.items()
+        if ids & rejected_code_groups.get(key, set())
+    )
+    alias_conflicts = sum(1 for ids in alias_groups.values() if len(ids) > 1) + alias_rejected_conflicts
+    code_conflicts = sum(1 for ids in code_groups.values() if len(ids) > 1) + code_rejected_conflicts
 
     products_by_status = {
         str(status): int(count)
@@ -2810,7 +3048,9 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             "by_validity_state": alias_by_validity_state,
             "by_status_and_validity": alias_by_status_and_validity,
             "conflicts": alias_conflicts,
+            "rejected_conflicts": alias_rejected_conflicts,
             "supplier_code_conflicts": code_conflicts,
+            "supplier_code_rejected_conflicts": code_rejected_conflicts,
         },
         "products": {
             "total": sum(products_by_status.values()),

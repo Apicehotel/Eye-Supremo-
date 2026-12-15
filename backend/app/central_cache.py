@@ -36,8 +36,14 @@ def cache_status(db: Session) -> dict:
     return {"count": count, "state": state.value if state else "never", "local": True}
 
 
-def cached_search(db: Session, query: str, limit: int, offset: int = 0) -> dict:
-    stmt = select(CentralInvoiceCache).order_by(CentralInvoiceCache.invoice_date.desc()).offset(max(0, offset)).limit(limit)
+def cached_search(db: Session, query: str, limit: int | None, offset: int = 0,
+                  identity_preview_offset: int | None = None) -> dict:
+    unlimited = limit is None or int(limit) <= 0
+    offset = max(0, int(offset or 0))
+    preview_offset = offset if identity_preview_offset is None else max(0, int(identity_preview_offset or 0))
+    stmt = select(CentralInvoiceCache).order_by(CentralInvoiceCache.invoice_date.desc()).offset(offset)
+    if not unlimited:
+        stmt = stmt.limit(max(1, int(limit)))
     if query:
         needle = extract_product_query(query) or query.strip().lower()
         patterns = [f"%{normalize}%" for normalize in dict.fromkeys(
@@ -71,18 +77,24 @@ def cached_search(db: Session, query: str, limit: int, offset: int = 0) -> dict:
             ]))
     mode = get_product_identity_mode(db)
     total = int(db.scalar(total_stmt) or 0)
-    offset = max(0, int(offset or 0))
     has_more = offset + len(items) < total
     return {
         "enabled": True, "local": True, "items": items, "count": len(items),
         "total": total, "pool_total": total, "offset": offset,
-        "limit": limit,
+        "limit": None if unlimited else max(1, int(limit)),
+        "unlimited": unlimited,
+        "truncated": bool(has_more and not unlimited),
+        "fetched_truncated": False,
         "has_more": has_more, "has_more_known": has_more,
         "has_more_unknown": False,
         "next_offset": offset + len(items) if has_more else None,
         "offset_beyond_pool": bool(offset >= total and (total or offset)),
         "identity_preview_results": [], "identity_preview_total": 0,
-        "identity_preview_returned": 0, "identity_preview_offset": offset,
+        "identity_preview_returned": 0, "identity_preview_offset": preview_offset,
+        "identity_preview_limit": None if unlimited else max(1, int(limit)),
+        "identity_preview_has_more_known": False,
+        "identity_preview_has_more_unknown": False,
+        "identity_preview_offset_beyond_pool": bool(preview_offset),
         "identity_preview_next_offset": None,
         "identity_preview_has_more": False,
         "identity_preview_truncated": False,
@@ -113,11 +125,18 @@ def _query_tokens(query: str) -> list[str]:
     return [t for t in re.findall(r"[a-zàèéìòù0-9]+", (query or "").lower()) if len(t) >= 4 and t not in QUESTION_FILLERS]
 
 
-def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: int = 0) -> dict:
-    """Cerca righe fattura in TUTTA la cache SQLite locale (niente tetto nascosto)."""
+def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: int = 0,
+                      identity_preview_offset: int | None = None) -> dict:
+    """Cerca righe fattura in TUTTA la cache SQLite locale (niente tetto nascosto).
+
+    ``identity_preview_offset=None`` conserva la semantica storica
+    (preview segue offset main); un valore esplicito pagina la preview
+    shadow in modo indipendente, conteggi su tutto il match set.
+    """
     unlimited = limit is None or int(limit) <= 0
     page_size = None if unlimited else max(1, int(limit))
     offset = max(0, int(offset or 0))
+    preview_offset = offset if identity_preview_offset is None else max(0, int(identity_preview_offset or 0))
     tokens = _query_tokens(query)
     needle = (extract_product_query(query) or query or "").strip().lower()
     stem = product_stem(query)
@@ -369,16 +388,16 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
     total = len(items)
     preview_total = len(preview_items_all)
     if unlimited:
-        # Unlimited non ignora offset: restituisce dal offset in poi,
-        # sia per i risultati sia per la preview shadow.
+        # Unlimited (limit None/0) non ignora offset: restituisce dal
+        # offset in poi; preview dal suo offset. Non è troncamento.
         page = items[offset:]
-        preview_page = preview_items_all[offset:]
-        page_size = max(len(page), len(preview_page))
+        preview_page = preview_items_all[preview_offset:]
+        page_size = None
     else:
         page = items[offset: offset + page_size]
-        preview_page = preview_items_all[offset: offset + page_size]
+        preview_page = preview_items_all[preview_offset: preview_offset + page_size]
     has_more = offset + len(page) < total
-    preview_has_more = offset + len(preview_page) < preview_total
+    preview_has_more = preview_offset + len(preview_page) < preview_total
     preview_meta = central_search_identity_meta(
         preview_items_all, consumer_mode=identity_mode,
         counts_basis="full_cache_identity_preview_match_set",
@@ -396,21 +415,29 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         "has_more_unknown": False,
         "next_offset": offset + len(page) if has_more else None,
         "offset_beyond_pool": bool(offset >= total and (total or offset)),
+        "truncated": bool(not unlimited and has_more),
         "identity_preview_results": preview_page,
         "identity_preview_total": preview_total,
         "identity_preview_returned": len(preview_page),
-        "identity_preview_offset": offset,
+        "identity_preview_offset": preview_offset,
         "identity_preview_limit": page_size,
         "identity_preview_has_more": preview_has_more,
         "identity_preview_has_more_known": preview_has_more,
         "identity_preview_has_more_unknown": False,
         "identity_preview_next_offset": (
-            offset + len(preview_page) if preview_has_more else None
+            preview_offset + len(preview_page) if preview_has_more else None
         ),
         "identity_preview_offset_beyond_pool": bool(
-            offset >= preview_total and (preview_total or offset)
+            preview_offset >= preview_total and (preview_total or preview_offset)
         ),
-        "identity_preview_truncated": len(preview_page) < preview_total,
+        # Unlimited da offset: pagina completa dal offset, non troncata;
+        # limit esplicito: troncata se resta preview oltre la pagina o
+        # prima dell'offset richiesto.
+        "identity_preview_truncated": bool(
+            not unlimited
+            and (preview_has_more or preview_offset > 0)
+            and len(preview_page) < preview_total
+        ),
         "identity_preview_suppliers": preview_meta["suppliers"],
         "identity_preview_supplier_count": preview_meta["supplier_count"],
         "identity_preview_suppliers_would_include": preview_meta["suppliers_would_include"],
