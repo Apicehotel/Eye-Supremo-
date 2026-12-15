@@ -265,6 +265,15 @@ def identity_diagnostics(db: Session) -> dict[str, Any]:
                 )
                 or 0
             ),
+            "empty_canonical_name": int(
+                db.scalar(
+                    select(func.count()).select_from(Product).where(
+                        (Product.nome_canonico.is_(None))
+                        | (func.trim(Product.nome_canonico) == "")
+                    )
+                )
+                or 0
+            ),
         },
         "aliases": {
             "total": int(db.scalar(select(func.count()).select_from(ProductAlias)) or 0),

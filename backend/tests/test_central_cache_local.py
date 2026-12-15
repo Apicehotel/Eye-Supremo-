@@ -89,7 +89,7 @@ def test_live_search_accepts_large_page_size(client, db):
     assert response.status_code == 200
     payload = response.json()
     assert payload.get("engine") == "fts5+rapidfuzz"
-    assert payload.get("scope") == "full-archive-unlimited"
+    assert payload.get("scope") == "full-archive-unlimited-legacy-plus-identity-candidate-caps-declared"
 
 
 def test_live_search_has_no_hidden_archive_cap(client, db):

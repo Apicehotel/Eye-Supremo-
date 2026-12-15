@@ -17,6 +17,11 @@ export function compareValues(left: unknown, right: unknown, direction: SortDire
   return direction === "asc" ? result : -result;
 }
 
+export function ariaSort(sort: {key: SortKey; direction: SortDirection}, key: SortKey): "ascending" | "descending" | undefined {
+  return sort.key === key ? (sort.direction === "asc" ? "ascending" : "descending") : undefined;
+}
+
 export function SortHeader({label, sort, sortKey, onSort}: {label: string; sort: {key: SortKey; direction: SortDirection}; sortKey: SortKey; onSort: (key: SortKey) => void}) {
-  return <button type="button" className="table-sort-button" onClick={() => onSort(sortKey)}>{label}{sortIndicator(sort, sortKey)}</button>;
+  const active = sort.key === sortKey;
+  return <button type="button" className="table-sort-button" aria-label={`Ordina per ${label}${active ? (sort.direction === "asc" ? ", attualmente crescente, attiva per decrescente" : ", attualmente decrescente, attiva per crescente") : ", solo la pagina mostrata"}`} onClick={() => onSort(sortKey)}>{label}{sortIndicator(sort, sortKey)}</button>;
 }

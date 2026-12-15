@@ -101,10 +101,18 @@ async def local_auth_guard(request: Request, call_next):
     public_auth = path in {"/api/eye/auth/status", "/api/eye/auth/login-options", "/api/eye/auth/login",
                            "/api/eye/auth/bootstrap", "/api/eye/auth/me", "/api/eye/auth/logout"}
     eye_protected = path.startswith("/api/eye/") and not public_auth
-    legacy_admin = path.startswith(DEVELOPER_ONLY_PREFIXES)
+    legacy_admin = path.startswith(DEVELOPER_ONLY_PREFIXES) or (
+        path in {"/api/product-config", "/api/product-tracking"}
+        and request.method in {"GET", "PUT"}
+    )
+    # Letture catalogo/config: sessione richiesta solo se l'auth locale è
+    # configurata (o centrale attivo); il locale senza auth resta legacy.
+    legacy_read = request.method == "GET" and (
+        path == "/api/products" or path.startswith("/api/products/")
+    )
     central_protected = central_identity.enabled() and path.startswith("/api/") and not public_auth and path not in {"/api/health", "/api/docs", "/api/openapi.json"}
     identity_context = None
-    if eye_protected or legacy_admin or central_protected:
+    if eye_protected or legacy_admin or legacy_read or central_protected:
         db = SessionLocal()
         try:
             if central_identity.enabled() or auth_configured(db):

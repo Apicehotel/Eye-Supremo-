@@ -15,6 +15,8 @@ from ..central_service import central_invoice_upsert
 from ..eye_services import apply_row_policies, create_price_alerts, ensure_invoice_metadata
 from ..importers import parse_document
 from ..models import ImportJob, Invoice, InvoiceRow, Supplier
+from ..product_identity import get_product_identity_mode
+from ..product_identity_integration import central_identity_contract, load_row_identities
 from ..schemas import InvoiceIn
 from ..services import audit, create_invoice, duplicate_candidates
 
@@ -175,8 +177,34 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
     alerts = create_price_alerts(db, invoice)
     audit(db, "import.completed", f"Importata fattura {invoice.numero} nell'archivio centrale Apice", entity_type="invoice", entity_id=invoice.id)
     db.commit()
+    identity_mode = get_product_identity_mode(db)
+    row_identities = load_row_identities(db, [r.id for r in invoice.rows])
+    central_rows = []
+    for r in invoice.rows:
+        match, product = row_identities.get(r.id, (None, None))
+        central_rows.append({
+            "descrizione_originale": r.descrizione_originale,
+            "descrizione_normalizzata": r.descrizione_normalizzata,
+            "quantita": str(r.quantita),
+            "unita_originale": r.unita_originale,
+            "unita_normalizzata": r.unita_normalizzata,
+            "prezzo_unitario": str(r.prezzo_unitario),
+            "totale_riga": str(r.totale_riga),
+            "aliquota_iva": str(r.aliquota_iva) if r.aliquota_iva is not None else None,
+            "prezzo_normalizzato": str(r.prezzo_normalizzato) if r.prezzo_normalizzato is not None else None,
+            "confidence": float(r.confidence),
+            "codice_articolo_fornitore": r.codice_articolo_fornitore,
+            "codice_articolo_normalizzato": r.codice_articolo_normalizzato,
+            # Contratto PR 4 retrocompatibile: il gateway attuale ignora i
+            # campi extra e usa descrizione/nome come fallback finché una PR
+            # centrale separata non persiste UUID/stato. Nessuna migrazione
+            # Supabase viene applicata qui.
+            "product_identity": central_identity_contract(
+                mode=identity_mode, row=r, match=match, product=product, supplier=supplier
+            ),
+        })
     central = await central_invoice_upsert(source_hash=job.file_hash, source_filename=job.filename,
         supplier={"ragione_sociale": supplier.ragione_sociale, "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale},
         invoice={"numero": invoice.numero, "data": invoice.data.isoformat(), "imponibile": str(invoice.imponibile), "iva": str(invoice.iva), "totale": str(invoice.totale), "valuta": invoice.valuta},
-        rows=[{"descrizione_originale": r.descrizione_originale, "descrizione_normalizzata": r.descrizione_normalizzata, "quantita": str(r.quantita), "unita_originale": r.unita_originale, "unita_normalizzata": r.unita_normalizzata, "prezzo_unitario": str(r.prezzo_unitario), "totale_riga": str(r.totale_riga), "aliquota_iva": str(r.aliquota_iva) if r.aliquota_iva is not None else None, "prezzo_normalizzato": str(r.prezzo_normalizzato) if r.prezzo_normalizzato is not None else None, "confidence": float(r.confidence)} for r in invoice.rows])
+        rows=central_rows)
     return {"ok": True, "invoice_id": invoice.id, "alerts_created": len(alerts), "central_sync": central}

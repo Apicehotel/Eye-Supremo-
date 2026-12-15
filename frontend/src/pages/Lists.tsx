@@ -84,7 +84,7 @@ export function HistoryPage() {
 export function AlertsPage() {
   const [items, setItems] = useState<any[]>(),
     [unreadOnly, setUnreadOnly] = useState(false),
-    [tracking, setTracking] = useState<Record<string, boolean>>({}),
+    [tracking, setTracking] = useState<Record<string, any>>({}),
     [refreshing, setRefreshing] = useState(false),
     [error, setError] = useState(""),
     [permission, setPermission] = useState(
@@ -96,7 +96,7 @@ export function AlertsPage() {
   }
   useEffect(() => {
     load();
-    api<Record<string, boolean>>("/product-tracking").then(setTracking).catch(() => setTracking({}));
+    api<Record<string, any>>("/product-tracking").then(setTracking).catch(() => setTracking({}));
     const t = setInterval(load, 30000);
     return () => clearInterval(t);
   }, [unreadOnly]);
@@ -133,8 +133,8 @@ export function AlertsPage() {
         <div className="alert-header-actions"><button className="secondary-btn" onClick={refresh} disabled={refreshing}>{refreshing ? "Aggiorno…" : "Aggiorna"}</button><button className="primary-btn" onClick={enable}><Bell size={17} />{permission === "granted" ? "Notifiche attive" : "Attiva notifiche"}</button></div>
       </PageHeader>
       <section className="panel list-panel">
-        <div className="tracked-products"><div><h3>Prezzi monitorati</h3><p>Prodotti selezionati per controllare gli aggiornamenti di prezzo.</p></div><b>{Object.keys(tracking).length}</b></div>
-        {Object.keys(tracking).length > 0 && <div className="tracked-product-list">{Object.keys(tracking).map(name => <span key={name}>{name}</span>)}</div>}
+        <div className="tracked-products"><div><h3>Prezzi monitorati</h3><p>Prodotti selezionati per controllare gli aggiornamenti di prezzo.</p></div><b>{new Set(Object.entries(tracking).map(([key, value]: any) => value?.source_name || value?.product_uuid || key)).size}</b></div>
+        {Object.keys(tracking).length > 0 && <div className="tracked-product-list">{[...new Set(Object.entries(tracking).map(([key, value]: any) => value?.source_name || (key.startsWith("product:") ? value?.canonical_name || key : key)))].map(name => <span key={name}>{name}</span>)}</div>}
         <div className="alerts-toolbar"><div><b>{items?.length ?? 0}</b> alert caricati <span className="alert-unread">{items?.filter(a => !a.is_read && !a.resolved).length ?? 0} non letti</span></div><div className="review-filters"><button className={!unreadOnly ? "active" : ""} onClick={() => setUnreadOnly(false)}>Tutti</button><button className={unreadOnly ? "active" : ""} onClick={() => setUnreadOnly(true)}>Non letti</button></div></div>
         {error ? <div className="error alerts-error">{error}</div> : !items ? (
           <Loading />

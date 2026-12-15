@@ -29,6 +29,18 @@ from ..models import (
 )
 from ..normalization import normalize_text
 from ..product_identity import get_product_identity_mode, visible_products_clause
+from ..product_identity_integration import (
+    central_identity_badge,
+    central_search_identity_meta,
+    identity_mode_semantics,
+    load_row_identities,
+    product_identity_payloads,
+    resolve_product_reference,
+    row_identity_payload,
+    finite_float,
+    sanitize_canonical_names,
+    validate_central_identity_contract,
+)
 from ..review_importers import (clean_review_text, extract_category_scores, normalized_review_rating,
                                 normalized_source, parse_review_document, review_identity, split_review_blocks)
 from ..sync_service import push_to_supabase, sync_configuration
@@ -628,7 +640,9 @@ def central_status():
 
 
 @router.get("/central/invoices")
-async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), offset: int = Query(0, ge=0), background_tasks: BackgroundTasks = None, role: str = Depends(current_role)):
+async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), offset: int = Query(0, ge=0), identity_preview_offset: int = Query(0, ge=0), background_tasks: BackgroundTasks = None, role: str = Depends(current_role)):
+    # identity_preview_offset pagina solo la preview shadow, separata
+    # da offset/limit principali; conteggi su tutto il pool dichiarato.
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
     from ..database import SessionLocal
@@ -640,8 +654,11 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
             if background_tasks is not None and central_configured():
                 background_tasks.add_task(refresh_central_cache)
             if q.strip():
-                row_page = cached_row_search(db, q, limit=limit, offset=offset)
-                if row_page.get("total"):
+                row_page = cached_row_search(
+                    db, q, limit=limit, offset=offset,
+                    identity_preview_offset=identity_preview_offset,
+                )
+                if row_page.get("total") or row_page.get("identity_preview_total"):
                     return {
                         "enabled": True,
                         "local": True,
@@ -652,27 +669,184 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                         "limit": row_page["limit"],
                         "suppliers": row_page.get("suppliers") or [],
                         "supplier_count": row_page.get("supplier_count") or 0,
+                        # Identità/conteggi reliable/would-include su
+                        # tutto il match set cache, non solo la pagina.
+                        "suppliers_reliable": row_page.get("suppliers_reliable") or [],
+                        "supplier_count_reliable": row_page.get("supplier_count_reliable") or 0,
+                        "suppliers_would_include": row_page.get("suppliers_would_include") or [],
+                        "supplier_count_would_include": row_page.get("supplier_count_would_include") or 0,
+                        "identity": row_page.get("identity"),
+                        "counts_basis": row_page.get("counts_basis") or (row_page.get("identity") or {}).get("counts_basis"),
+                        "identity_preview_results": row_page.get("identity_preview_results") or [],
+                        "identity_preview_total": row_page.get("identity_preview_total") or 0,
+                        "identity_preview_returned": row_page.get("identity_preview_returned") or 0,
+                        "identity_preview_offset": row_page.get("identity_preview_offset", offset),
+                        "identity_preview_limit": row_page.get("identity_preview_limit", limit),
+                        "identity_preview_has_more": bool(row_page.get("identity_preview_has_more")),
+                        "identity_preview_has_more_known": bool(row_page.get("identity_preview_has_more_known")),
+                        "identity_preview_has_more_unknown": bool(row_page.get("identity_preview_has_more_unknown")),
+                        "identity_preview_next_offset": row_page.get("identity_preview_next_offset"),
+                        "identity_preview_offset_beyond_pool": bool(row_page.get("identity_preview_offset_beyond_pool")),
+                        "identity_preview_truncated": bool(row_page.get("identity_preview_truncated")),
+                        "identity_preview_suppliers": row_page.get("identity_preview_suppliers") or [],
+                        "identity_preview_supplier_count": row_page.get("identity_preview_supplier_count") or 0,
+                        "identity_preview_suppliers_would_include": row_page.get("identity_preview_suppliers_would_include") or [],
+                        "identity_preview_supplier_count_would_include": row_page.get("identity_preview_supplier_count_would_include") or 0,
+                        "fetched_total": row_page.get("fetched_total"),
+                        "fetched_truncated": bool(row_page.get("fetched_truncated")),
+                        "pool_total": row_page.get("pool_total", row_page["total"]),
+                        "unlimited": bool(row_page.get("unlimited")),
+                        "has_more": bool(row_page.get("has_more")),
+                        "has_more_known": bool(row_page.get("has_more_known")),
+                        "has_more_unknown": bool(row_page.get("has_more_unknown")),
+                        "next_offset": row_page.get("next_offset"),
+                        "offset_beyond_pool": bool(row_page.get("offset_beyond_pool")),
                         "source": "sqlite-cache",
-                        "scope": "full-cache",
+                        "scope": row_page.get("scope") or "full-cache",
                         "sync": status,
                     }
                 # Cache piena ma 0 match per questa query → prova Supabase
                 # (la cache può essere parziale/stale; non bloccare la ricerca).
             else:
-                cached = cached_search(db, q, limit, offset)
+                cached = cached_search(
+                    db, q, limit, offset,
+                    identity_preview_offset=identity_preview_offset,
+                )
                 return cached | {"source": "sqlite-cache", "sync": status}
     finally:
         db.close()
     # Cache vuota, oppure query senza match in cache: prova Supabase.
     if background_tasks is not None and central_configured():
         background_tasks.add_task(refresh_central_cache)
-    central = await central_invoice_search(q, limit)
-    if central.get("items") or not central.get("message"):
+    central = await central_invoice_search(
+        q, limit, offset=offset,
+        **({"identity_preview_offset": identity_preview_offset}
+           if identity_preview_offset else {}),
+    )
+    if central.get("items") or central.get("identity_preview_total") or not central.get("message"):
+        if not isinstance(central.get("identity"), dict):
+            # Compatibilità: risposta centrale senza meta identità.
+            # Badge da contratto validato e conteggi dichiarati sulla
+            # sola pagina ricevuta (il percorso reale conta prima
+            # del limit in central_service).
+            db = SessionLocal()
+            try:
+                mode = get_product_identity_mode(db)
+            finally:
+                db.close()
+            items = []
+            for item in central.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                copy = dict(item)
+                copy.pop("identity", None)
+                badge = central_identity_badge(
+                    copy.get("product_identity") if isinstance(copy.get("product_identity"), dict) else None,
+                    consumer_mode=mode,
+                    supplier_code=copy.get("supplier_code") or copy.get("codice_articolo_fornitore"),
+                )
+                if badge is not None:
+                    copy["identity"] = badge
+                items.append(copy)
+            effective_limit = max(1, min(int(limit or 50), 500))
+            raw_count = len(items)
+            items = items[:effective_limit]
+            producer_total = central.get("total")
+            producer_total = producer_total if type(producer_total) is int and producer_total >= 0 else None
+            total_incoherent = bool(
+                producer_total is not None and producer_total < offset + raw_count
+            ) or raw_count > effective_limit
+            pool_total = max(producer_total or 0, offset + len(items))
+            has_more_known = offset + len(items) < pool_total
+            has_more_unknown = bool(
+                not has_more_known
+                and (central.get("has_more") or central.get("has_more_unknown") or total_incoherent)
+            )
+            preview_total = central.get("identity_preview_total")
+            preview_total = preview_total if type(preview_total) is int and preview_total >= 0 else 0
+            preview_results_all = central.get("identity_preview_results") or []
+            if not isinstance(preview_results_all, list):
+                preview_results_all = []
+            # Shape compat senza meta: preview già pagina del produttore
+            # oppure pool intero; offset esplicito si applica solo se
+            # il pool restituito supera la pagina richiesta.
+            if len(preview_results_all) > effective_limit:
+                preview_results = preview_results_all[
+                    identity_preview_offset:identity_preview_offset + effective_limit
+                ]
+            else:
+                preview_results = preview_results_all[:effective_limit]
+            preview_returned = len(preview_results)
+            preview_has_more = identity_preview_offset + preview_returned < preview_total
+            central = {
+                **central,
+                "items": items,
+                "count": len(items),
+                "total": pool_total,
+                "offset": offset,
+                "pool_total": pool_total,
+                "total_is_fetched_pool": True,
+                "fetched_total": central.get("fetched_total", raw_count),
+                "fetched_truncated": bool(central.get("fetched_truncated") or total_incoherent),
+                "fetched_total_incoherent": total_incoherent,
+                "fetched_over_cap": raw_count > effective_limit,
+                "truncated": bool(central.get("truncated") or central.get("fetched_truncated") or total_incoherent),
+                "scope": central.get("scope") or "fetched_pool_page_items_only",
+                "has_more": has_more_known,
+                "has_more_known": has_more_known,
+                "has_more_unknown": has_more_unknown,
+                "next_offset": offset + len(items) if has_more_known else None,
+                "offset_beyond_pool": bool(offset >= pool_total and (pool_total or offset)),
+                "identity_preview_results": preview_results,
+                "identity_preview_total": preview_total,
+                "identity_preview_returned": preview_returned,
+                "identity_preview_offset": identity_preview_offset,
+                "identity_preview_limit": effective_limit,
+                "identity_preview_has_more": preview_has_more,
+                "identity_preview_has_more_known": preview_has_more,
+                "identity_preview_has_more_unknown": bool(not preview_has_more and total_incoherent),
+                "identity_preview_next_offset": (
+                    identity_preview_offset + preview_returned
+                    if preview_has_more else None
+                ),
+                "identity_preview_offset_beyond_pool": bool(
+                    identity_preview_offset >= preview_total
+                    and (preview_total or identity_preview_offset)
+                ),
+                "identity_preview_truncated": bool(central.get("identity_preview_truncated") or preview_returned < preview_total),
+                "limit": effective_limit,
+                "counts_basis": "page_items_only",
+                **central_search_identity_meta(
+                    items, consumer_mode=mode, counts_basis="page_items_only"
+                ),
+                **{
+                    f"identity_preview_{key}": value
+                    for key, value in central_search_identity_meta(
+                        [item for item in preview_results_all if isinstance(item, dict)],
+                        consumer_mode=mode,
+                        counts_basis="identity_preview_page_items_only",
+                    ).items()
+                    if key in {
+                        "suppliers", "supplier_count",
+                        "suppliers_would_include",
+                        "supplier_count_would_include",
+                    }
+                },
+            }
         return central | {"source": "supabase"}
     db = SessionLocal()
     try:
-        cached = cached_search(db, q, limit, offset)
-        return cached | {"source": "sqlite-cache-offline", "offline": True, "remote_message": central.get("message")}
+        cached = cached_search(
+            db, q, limit, offset,
+            identity_preview_offset=identity_preview_offset,
+        )
+        return cached | {
+            "source": "sqlite-cache-offline", "offline": True,
+            "remote_message": central.get("message"),
+            "fetch_partial": bool(central.get("fetch_partial")),
+            "fetch_failed": bool(central.get("fetch_failed") or central.get("message")),
+            "counts_basis": (cached.get("identity") or {}).get("counts_basis"),
+        }
     finally:
         db.close()
 
@@ -815,33 +989,594 @@ async def invoice_reference(ref: str, role: str = Depends(current_role), db: Ses
     raise HTTPException(404, "Fattura di riferimento non trovata")
 
 
+def _capped_reason_counts(reasons: dict[str, int], limit: int = 50) -> dict[str, int]:
+    """Ragioni escluse cappate/sanitizzate: chiavi note o identity_unknown."""
+    from ..product_identity_integration import KNOWN_EXCLUSION_REASONS
+    cleaned: dict[str, int] = {}
+    for reason, count in reasons.items():
+        key = reason if reason in KNOWN_EXCLUSION_REASONS | {
+            "analysis_status_not_product", "expected_product_uuid_required",
+            "expected_product_uuid_conflict",
+        } else "identity_unknown"
+        cleaned[key] = cleaned.get(key, 0) + int(count or 0)
+    return dict(sorted(cleaned.items(), key=lambda item: (-item[1], item[0]))[:limit])
+
+
+def _fix_history_pagination_metadata(detail: dict, history_limit, history_offset) -> dict:
+    """Metadata history coerenti per limit=0 (finestra vuota dichiarata).
+
+    paginate_history_detail (altro modulo) con limit 0 mette offset a
+    fine pool e has_more False: qui limit 0 significa nessuna riga
+    restituita, totale noto, has_more se esiste history e next_offset
+    all'offset richiesto (o 0), mai oltre il totale in silenzio.
+    """
+    pagination = detail.get("history_pagination")
+    if not isinstance(pagination, dict) or history_limit != 0:
+        return detail
+    requested_offset = max(0, int(history_offset or 0))
+    lists = pagination.get("lists") if isinstance(pagination.get("lists"), dict) else {}
+    for meta in lists.values():
+        if not isinstance(meta, dict):
+            continue
+        total = meta.get("total") if type(meta.get("total")) is int else 0
+        meta.update({
+            "limit": 0,
+            "offset": requested_offset,
+            "returned": 0,
+            "truncated": total > 0,
+            "has_more": bool(requested_offset < total),
+            "has_more_known": bool(requested_offset < total),
+            "has_more_unknown": False,
+            "next_offset": None,
+            "limit_zero": True,
+            "can_progress": False,
+            "offset_beyond_total": bool(requested_offset > total),
+            "window": "explicit_offset_chronological" if history_offset is not None else "latest",
+        })
+    main = lists.get("history") or {}
+    pagination.update({
+        "limit": 0,
+        "offset": history_offset,
+        "returned": 0,
+        "truncated": any(
+            bool(meta.get("truncated")) for meta in lists.values()
+            if isinstance(meta, dict)
+        ),
+        "has_more": bool(main.get("has_more")),
+        "has_more_known": bool(main.get("has_more")),
+        "has_more_unknown": False,
+        "next_offset": None,
+        "limit_zero": True,
+        "can_progress": False,
+        "offset_beyond_total": bool(main.get("offset_beyond_total")),
+    })
+    return detail
+
+
+def _validated_history_stats(rows: list[dict]) -> dict:
+    """Statistiche solo da righe validate, unità dominante deterministica."""
+    by_unit: dict[str, list[float]] = {}
+    counts: dict[str, int] = {}
+    for row in rows:
+        unit = str(row.get("normalized_unit") or row.get("unit") or "pz").strip().lower() or "pz"
+        counts[unit] = counts.get(unit, 0) + 1
+        price = row.get("normalized_price")
+        if price is None:
+            price = row.get("unit_price", row.get("price"))
+        price_value = finite_float(price)
+        if price_value is not None and price_value > 0:
+            by_unit.setdefault(unit, []).append(price_value)
+    dominant = sorted(counts, key=lambda unit: (-counts[unit], unit))[0] if counts else None
+    prices = by_unit.get(dominant, []) if dominant else []
+    stats_by_unit = {}
+    for unit in sorted(counts):
+        unit_prices = by_unit.get(unit, [])
+        stats_by_unit[unit] = {
+            "purchases": counts[unit],
+            # Prezzo 0 conta come acquisto, non nelle statistiche prezzo.
+            "priced_purchases": len(unit_prices),
+            "min_price": min(unit_prices) if unit_prices else None,
+            "max_price": max(unit_prices) if unit_prices else None,
+            "avg_price": round(sum(unit_prices) / len(unit_prices), 4) if unit_prices else None,
+        }
+    ranked_units = sorted(counts, key=lambda unit: (-counts[unit], unit))
+    capped_units = ranked_units[:50]
+    other_ranked = [unit for unit in ranked_units if unit != dominant]
+    return {
+        "purchases": counts.get(dominant, 0) if dominant else 0,
+        "priced_purchases": len(prices),
+        "purchases_all_units": sum(counts.values()),
+        "purchases_by_unit": {unit: counts[unit] for unit in capped_units},
+        "purchases_by_unit_total": len(counts),
+        "purchases_by_unit_truncated": len(counts) > 50,
+        "stats_by_unit": {unit: stats_by_unit[unit] for unit in capped_units},
+        "stats_by_unit_total": len(stats_by_unit),
+        "stats_by_unit_truncated": len(stats_by_unit) > 50,
+        "price_unit": dominant,
+        "dominant_unit": dominant,
+        "other_units": other_ranked[:50],
+        "other_units_total": len(other_ranked),
+        "other_units_truncated": len(other_ranked) > 50,
+        "original_units": capped_units,
+        "original_units_total": len(counts),
+        "original_units_truncated": len(counts) > 50,
+        "quantities_by_unit": {unit: counts[unit] for unit in capped_units},
+        "other_units_detail": [
+            {"unit": unit, "purchases": counts[unit],
+             "priced_purchases": len(by_unit.get(unit, []))}
+            for unit in other_ranked[:50]
+        ],
+        "min_price": min(prices) if prices else None,
+        "max_price": max(prices) if prices else None,
+        "avg_price": round(sum(prices) / len(prices), 4) if prices else None,
+        "stats_source": "validated_history",
+    }
+
+
 @router.get("/central/products/{canonical_name:path}")
-async def central_product_detail_route(canonical_name: str, role: str = Depends(current_role)):
+async def central_product_detail_route(
+    canonical_name: str,
+    product_uuid: str | None = None,
+    expected_product_uuid: str | None = None,
+    history_limit: int = Query(500, ge=0, le=20000),
+    history_offset: int | None = Query(None, ge=0),
+    role: str = Depends(current_role),
+):
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
+    requested_uuid = (product_uuid or expected_product_uuid or "").strip() or None
     try:
         detail = await central_product_detail(canonical_name)
         if detail.get("product"):
-            return detail
+            db = SessionLocal()
+            try:
+                mode = get_product_identity_mode(db)
+                central_product = dict(detail.get("product") or {})
+                central_uuid = central_product.get("product_uuid") or central_product.get("uuid")
+                central_status = str(
+                    central_product.get("product_status") or central_product.get("status") or ""
+                ).strip().lower() or None
+                # Prodotto locale: UUID richiesto esplicito oppure nome univoco.
+                # UUID predecessore merged risolve al successore: non è un
+                # conflitto con UUID successore/centrale successore.
+                local_product = None
+                local_archived = False
+                predecessor_uuids: set[str] = set()
+                resolved_from_merged = False
+                from ..product_identity import resolve_active_product
+                if requested_uuid:
+                    candidate = db.scalar(select(Product).where(Product.uuid == requested_uuid))
+                    if candidate is not None:
+                        resolved = resolve_active_product(db, candidate) or candidate
+                        local_archived = resolved.status == "archived"
+                        local_product = resolved if resolved.status == "active" else None
+                        if candidate.id != resolved.id:
+                            resolved_from_merged = True
+                            predecessor_uuids.add(str(requested_uuid))
+                else:
+                    local_product = resolve_product_reference(db, source_name=canonical_name)
+                if central_uuid and local_product is not None and str(central_uuid) != local_product.uuid:
+                    central_candidate = db.scalar(
+                        select(Product).where(Product.uuid == str(central_uuid))
+                    )
+                    if central_candidate is not None:
+                        central_resolved = resolve_active_product(db, central_candidate) or central_candidate
+                        if central_resolved.id == local_product.id:
+                            predecessor_uuids.add(str(central_uuid))
+                            resolved_from_merged = True
+                canonical_ambiguous = False
+                if local_product is not None:
+                    canonical_ambiguous = len(db.scalars(
+                        select(Product.id).where(
+                            Product.nome_normalizzato == local_product.nome_normalizzato,
+                            Product.status.in_(("active", "archived")),
+                        )
+                    ).all()) > 1
+                detail["requested_product_uuid"] = requested_uuid
+                detail["resolved_from_merged"] = resolved_from_merged
+                detail["predecessor_product_uuids"] = sorted(predecessor_uuids)
+                detail["canonical_name_ambiguous"] = canonical_ambiguous
+                if local_product is not None and mode != "off":
+                    identity = product_identity_payloads(db, [local_product.id], mode=mode, include_aliases=True).get(local_product.id)
+                    if isinstance(identity, dict):
+                        identity = {**identity, "canonical_name_ambiguous": canonical_ambiguous}
+                    detail["identity"] = identity
+                    detail["aliases"] = (identity or {}).get("aliases", [])
+                    detail["aliases_total"] = (identity or {}).get("aliases_total")
+                    detail["aliases_truncated"] = (identity or {}).get("aliases_truncated")
+                    detail["product"] = {
+                        **central_product,
+                        "product_id": local_product.id,
+                        "product_uuid": local_product.uuid,
+                        "identity_state": local_product.identity_state,
+                        "canonical_names": sanitize_canonical_names(
+                            [
+                                *sanitize_canonical_names(
+                                    central_product.get("canonical_names"),
+                                    central_product.get("nome_canonico"),
+                                ),
+                                local_product.nome_canonico,
+                            ],
+                            local_product.nome_canonico,
+                        ),
+                    }
+                else:
+                    detail["identity"] = {
+                        **identity_mode_semantics(mode),
+                        "applied": mode == "on",
+                        "state": "archived" if local_archived or central_status == "archived" else ("unknown" if mode != "off" else "legacy"),
+                        "source": "central_name",
+                        "fallback": "canonical_name",
+                        "product_uuid": central_uuid,
+                    }
+                    detail["product"] = central_product
+                if mode == "off":
+                    detail["history_total"] = len(detail.get("history") or [])
+                    detail["history_reliable"] = []
+                    detail["history_would_include"] = []
+                    detail["history_excluded"] = []
+                    detail["history_excluded_preview"] = []
+                    detail["history_excluded_count"] = 0
+                    detail["history_excluded_preview_count"] = 0
+                    detail["history_excluded_reasons"] = {}
+                    detail["history_excluded_are_preview"] = False
+                    detail["stats"] = None
+                if mode == "shadow":
+                    # Solo annotazioni: history/statistiche legacy invariate,
+                    # reliable economico False, would_include = preview on.
+                    expected_shadow = (
+                        local_product.uuid if local_product
+                        else requested_uuid or central_uuid
+                    )
+                    would_include = []
+                    excluded_preview = []
+                    for row in detail.get("history") or []:
+                        if not isinstance(row, dict):
+                            continue
+                        validated = validate_central_identity_contract(
+                            row.get("product_identity"),
+                            expected_product_uuid=expected_shadow,
+                        )
+                        if not validated["reliable"] and predecessor_uuids:
+                            for predecessor_uuid in predecessor_uuids:
+                                alt = validate_central_identity_contract(
+                                    row.get("product_identity"),
+                                    expected_product_uuid=predecessor_uuid,
+                                )
+                                if alt["reliable"]:
+                                    validated = {
+                                        **alt, "product_uuid": expected_shadow,
+                                        "predecessor_product_uuid": predecessor_uuid,
+                                    }
+                                    break
+                        would = bool(validated["reliable"])
+                        exclusion_reason = validated.get("exclusion_reason")
+                        if local_archived or central_status == "archived":
+                            would = False
+                            exclusion_reason = "identity_archived"
+                        elif local_product is not None and local_product.identity_state != "confirmed":
+                            would = False
+                            exclusion_reason = (
+                                "identity_provisional" if local_product.identity_state == "provisional"
+                                else "identity_legacy_not_confirmed"
+                            )
+                        elif (row.get("analysis_status") or "product") != "product":
+                            would = False
+                            exclusion_reason = "analysis_status_not_product"
+                        row["identity"] = {
+                            **validated,
+                            "mode": "shadow",
+                            "reliable": False,
+                            "applied": False,
+                            "would_be_reliable": bool(would or validated["would_be_reliable"]),
+                            "would_include_in_on": would,
+                            "exclusion_reason": None if would else exclusion_reason,
+                            "product_uuid": None,
+                            "candidate_product_uuid": validated["candidate_product_uuid"] or validated["product_uuid"],
+                        }
+                        (would_include if would else excluded_preview).append(row)
+                    detail["history_total"] = len(detail.get("history") or [])
+                    detail["history_reliable"] = []
+                    detail["history_would_include"] = would_include
+                    detail["history_excluded"] = []
+                    detail["history_excluded_preview"] = excluded_preview
+                    detail["history_excluded_count"] = 0
+                    detail["history_excluded_preview_count"] = len(excluded_preview)
+                    reasons: dict[str, int] = {}
+                    for row in excluded_preview:
+                        reason = str((row.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                    detail["history_excluded_reasons"] = _capped_reason_counts(reasons)
+                    detail["history_excluded_are_preview"] = True
+                    detail["stats"] = None
+                    detail["stats_preview"] = _validated_history_stats(would_include)
+                if mode == "on":
+                    # Expected UUID obbligatorio: richiesto, centrale o locale
+                    # univoco. Omonimi senza UUID non validano nulla.
+                    def normalize_expected(value):
+                        if not value:
+                            return None
+                        value = str(value)
+                        if value in predecessor_uuids and local_product is not None:
+                            return local_product.uuid
+                        return value
+                    expected_candidates = {
+                        value for value in (
+                            normalize_expected(requested_uuid),
+                            normalize_expected(central_uuid),
+                            local_product.uuid if local_product else None,
+                        ) if value
+                    }
+                    expected_uuid = next(iter(expected_candidates)) if len(expected_candidates) == 1 else None
+                    archived = local_archived or central_status == "archived"
+                    validated_history = []
+                    excluded_history = []
+                    for row in detail.get("history") or []:
+                        if not isinstance(row, dict):
+                            continue
+                        validated = validate_central_identity_contract(
+                            row.get("product_identity"), expected_product_uuid=expected_uuid
+                        )
+                        if not validated["reliable"] and expected_uuid and predecessor_uuids:
+                            for predecessor_uuid in predecessor_uuids:
+                                alt = validate_central_identity_contract(
+                                    row.get("product_identity"),
+                                    expected_product_uuid=predecessor_uuid,
+                                )
+                                if alt["reliable"]:
+                                    validated = {
+                                        **alt, "product_uuid": expected_uuid,
+                                        "predecessor_product_uuid": predecessor_uuid,
+                                    }
+                                    break
+                        if expected_uuid is None:
+                            validated = {
+                                **validated, "reliable": False, "applied": False,
+                                "would_include_in_on": False,
+                                "exclusion_reason": (
+                                    "identity_archived" if archived
+                                    else "expected_product_uuid_required"
+                                    if not expected_candidates
+                                    else "expected_product_uuid_conflict"
+                                ),
+                            }
+                        elif archived:
+                            validated = {
+                                **validated, "reliable": False, "applied": False,
+                                "would_include_in_on": False,
+                                "state": "archived", "exclusion_reason": "identity_archived",
+                            }
+                        elif local_product is not None and local_product.identity_state != "confirmed":
+                            validated = {
+                                **validated, "reliable": False, "applied": False,
+                                "would_include_in_on": False,
+                                "state": local_product.identity_state,
+                                "identity_state": local_product.identity_state,
+                                "exclusion_reason": (
+                                    "identity_provisional" if local_product.identity_state == "provisional"
+                                    else "identity_legacy_not_confirmed"
+                                ),
+                            }
+                        elif (row.get("analysis_status") or "product") != "product":
+                            validated = {
+                                **validated, "reliable": False, "applied": False,
+                                "would_include_in_on": False,
+                                "exclusion_reason": "analysis_status_not_product",
+                            }
+                        contract_uuid = (row.get("product_identity") or {}).get("product_uuid")
+                        if (
+                            not validated["reliable"] and expected_uuid and contract_uuid
+                            and contract_uuid != expected_uuid
+                            and contract_uuid not in predecessor_uuids
+                            and (row.get("product_identity") or {}).get("reliable")
+                        ):
+                            validated = {**validated, "exclusion_reason": "identity_other_product"}
+                        item = {**row, "identity": validated}
+                        if validated["reliable"]:
+                            validated_history.append(item)
+                        else:
+                            excluded_history.append(item)
+                    detail["history_total"] = len(validated_history) + len(excluded_history)
+                    detail["history_unverified"] = excluded_history
+                    detail["history"] = validated_history
+                    detail["history_reliable"] = validated_history
+                    detail["history_would_include"] = validated_history
+                    detail["history_excluded"] = excluded_history
+                    detail["history_excluded_preview"] = []
+                    detail["history_excluded_count"] = len(excluded_history)
+                    detail["history_excluded_preview_count"] = 0
+                    reasons = {}
+                    for row in excluded_history:
+                        reason = str((row.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                    detail["history_excluded_reasons"] = _capped_reason_counts(reasons)
+                    detail["history_excluded_are_preview"] = False
+                    product_detail = dict(detail.get("product") or {})
+                    for field in ("purchases", "min_price", "max_price", "avg_price"):
+                        if field in product_detail:
+                            product_detail[f"{field}_unverified"] = product_detail[field]
+                    stats = _validated_history_stats(validated_history)
+                    product_detail.update(stats)
+                    detail["stats"] = stats
+                    detail["expected_product_uuid"] = expected_uuid
+                    if archived:
+                        detail["identity"] = {
+                            **(detail.get("identity") or {}),
+                            "state": "archived", "archived": True,
+                            "exclusion_reason": "identity_archived",
+                        }
+                    elif expected_uuid is None:
+                        detail["identity"] = {
+                            **(detail.get("identity") or {}),
+                            "state": "unknown",
+                            "exclusion_reason": (
+                                "expected_product_uuid_required"
+                                if not expected_candidates
+                                else "expected_product_uuid_conflict"
+                            ),
+                        }
+                    detail["product"] = product_detail
+                detail["source"] = "central"
+            finally:
+                db.close()
+            from ..supplier_orders import paginate_history_detail
+            return _fix_history_pagination_metadata(
+                paginate_history_detail(detail, history_limit, history_offset),
+                history_limit, history_offset,
+            )
+    except HTTPException:
+        raise
     except Exception:
         pass
     db = SessionLocal()
     try:
-        candidates = db.scalars(
-            select(Product)
-            .where(Product.nome_canonico.ilike(canonical_name))
-            .order_by(Product.id)
-        ).all()
-        visible_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate.source not in {"legacy_group", "review_queue"} or get_product_identity_mode(db) == "on"
-        ]
-        product = visible_candidates[0] if visible_candidates else None
+        mode = get_product_identity_mode(db)
+        from ..product_identity import resolve_active_product
+        product = None
+        if requested_uuid:
+            candidate = db.scalar(select(Product).where(Product.uuid == requested_uuid))
+            if candidate is not None:
+                product = resolve_active_product(db, candidate) or candidate
+        else:
+            candidates = db.scalars(
+                select(Product)
+                .where(Product.nome_canonico.ilike(canonical_name))
+                .order_by(Product.id)
+            ).all()
+            visible_candidates = [
+                candidate
+                for candidate in candidates
+                if normalize_text(candidate.nome_canonico) == normalize_text(canonical_name)
+                and (candidate.source not in {"legacy_group", "review_queue"} or mode == "on")
+                and (mode != "on" or candidate.status == "active")
+            ]
+            product = visible_candidates[0] if len(visible_candidates) == 1 else resolve_product_reference(db, source_name=canonical_name)
+            if product is not None and product.source in {"legacy_group", "review_queue"} and mode != "on":
+                product = None
         if not product:
             raise HTTPException(404, "Prodotto non trovato nella cache locale")
-        history = db.execute(select(InvoiceRow, Invoice, Supplier).select_from(InvoiceRow).join(Invoice, InvoiceRow.invoice_id == Invoice.id).join(Supplier, Invoice.supplier_id == Supplier.id).where(InvoiceRow.product_id == product.id).order_by(Invoice.data)).all()
-        return {"offline": True, "product": {"nome_canonico": product.nome_canonico, "categoria": product.categoria, "marca": product.marca, "unita_base": product.unita_base}, "history": [{"date": i.data.isoformat(), "supplier": s.ragione_sociale, "quantity": float(r.quantita), "price": float(r.prezzo_unitario), "normalized_price": float(r.prezzo_normalizzato) if r.prezzo_normalizzato else None, "unit": r.unita_normalizzata, "invoice": i.numero, "invoice_id": i.id} for r, i, s in history]}
+        # Predecessori merged: history/stats sul successore, in batch.
+        edges = db.execute(
+            select(Product.id, Product.merged_into_id).where(
+                Product.status == "merged", Product.merged_into_id.is_not(None)
+            )
+        ).all()
+        reverse: dict[int, list[int]] = {}
+        for pid, target in edges:
+            if target:
+                reverse.setdefault(int(target), []).append(int(pid))
+        related_ids = {product.id}
+        stack = [product.id]
+        while stack:
+            current = stack.pop()
+            for predecessor in reverse.get(current, []):
+                if predecessor not in related_ids:
+                    related_ids.add(predecessor)
+                    stack.append(predecessor)
+        from ..models import InvoiceRowMatch, InvoiceRowPolicy
+        history = db.execute(
+            select(InvoiceRow, Invoice, Supplier, InvoiceRowPolicy.analysis_status)
+            .select_from(InvoiceRow)
+            .join(Invoice, InvoiceRow.invoice_id == Invoice.id)
+            .join(Supplier, Invoice.supplier_id == Supplier.id)
+            .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
+            .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
+            .where(InvoiceRow.product_id.in_(related_ids) | InvoiceRowMatch.product_id.in_(related_ids))
+            .order_by(Invoice.data, InvoiceRow.id)
+        ).all()
+        identities = load_row_identities(db, [r.id for r, _i, _s, _a in history]) if mode != "off" else {}
+        identity = product_identity_payloads(db, [product.id], mode=mode, include_aliases=True).get(product.id)
+        if product.status == "archived" and isinstance(identity, dict):
+            identity = {**identity, "state": "archived", "archived": True}
+        history_items = []
+        seen_rows: set[int] = set()
+        for r, i, s, analysis_status in history:
+            if r.id in seen_rows:
+                continue
+            seen_rows.add(r.id)
+            item = {"date": i.data.isoformat(), "invoice_date": i.data.isoformat(), "supplier": s.ragione_sociale, "supplier_name": s.ragione_sociale, "supplier_id": s.id, "description": r.descrizione_originale, "supplier_code": r.codice_articolo_fornitore, "quantity": finite_float(r.quantita), "price": finite_float(r.prezzo_unitario), "unit_price": finite_float(r.prezzo_unitario), "normalized_price": finite_float(r.prezzo_normalizzato), "unit": r.unita_normalizzata, "normalized_unit": r.unita_normalizzata, "invoice": i.numero, "invoice_number": i.numero, "invoice_id": i.id, "row_id": r.id, "analysis_status": analysis_status or "product"}
+            if mode != "off":
+                match, matched_product = identities.get(r.id, (None, None))
+                item["identity"] = row_identity_payload(mode=mode, row=r, match=match, product=matched_product, supplier=s)
+                if item["analysis_status"] != "product" or product.status == "archived":
+                    item["identity"] = {
+                        **item["identity"], "reliable": False, "would_include_in_on": False,
+                        "exclusion_reason": "identity_archived" if product.status == "archived" else "analysis_status_not_product",
+                    }
+                elif item["identity"].get("would_include_in_on") and item["identity"].get("product_uuid") != product.uuid:
+                    item["identity"] = {
+                        **item["identity"], "reliable": False, "would_include_in_on": False,
+                        "exclusion_reason": "identity_other_product", "label": "identity_other_product",
+                    }
+            history_items.append(item)
+        history_reliable = [
+            item for item in history_items
+            if (item.get("identity") or {}).get("reliable") and item.get("analysis_status") == "product"
+        ]
+        reliable_row_ids = {row["row_id"] for row in history_reliable}
+        history_would_include = [
+            item for item in history_items
+            if (item.get("identity") or {}).get("would_include_in_on")
+            and item.get("analysis_status") == "product"
+        ]
+        would_row_ids = {row["row_id"] for row in history_would_include}
+        history_excluded = [
+            item for item in history_items
+            if mode == "on" and item["row_id"] not in reliable_row_ids
+        ]
+        history_excluded_preview = [
+            item for item in history_items
+            if mode == "shadow" and item["row_id"] not in would_row_ids
+        ]
+        excluded_reasons: dict[str, int] = {}
+        for item in history_excluded or history_excluded_preview:
+            reason = str((item.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+        canonical_ambiguous = len(db.scalars(
+            select(Product.id).where(
+                Product.nome_normalizzato == product.nome_normalizzato,
+                Product.status.in_(("active", "archived")),
+            )
+        ).all()) > 1
+        if isinstance(identity, dict):
+            identity = {**identity, "canonical_name_ambiguous": canonical_ambiguous}
+        stats = _validated_history_stats(history_reliable) if mode == "on" else None
+        stats_preview = _validated_history_stats(history_would_include) if mode == "shadow" else None
+        product_payload = {
+            "nome_canonico": product.nome_canonico, "categoria": product.categoria,
+            "marca": product.marca, "unita_base": product.unita_base,
+            "product_id": product.id, "product_uuid": product.uuid,
+            "identity_state": product.identity_state, "status": product.status,
+        }
+        if stats is not None:
+            product_payload.update(stats)
+        detail = {
+            "offline": True, "source": "local", "identity": identity,
+            "aliases": (identity or {}).get("aliases", []),
+            "aliases_total": (identity or {}).get("aliases_total"),
+            "aliases_truncated": (identity or {}).get("aliases_truncated"),
+            "canonical_name_ambiguous": canonical_ambiguous,
+            "product_status": product.status,
+            "related_product_ids": sorted(related_ids),
+            "history_total": len(history_items),
+            "history_reliable": history_reliable,
+            "history_would_include": history_would_include,
+            "history_excluded": history_excluded,
+            "history_excluded_preview": history_excluded_preview,
+            "history_excluded_count": len(history_excluded),
+            "history_excluded_preview_count": len(history_excluded_preview),
+            "history_excluded_reasons": _capped_reason_counts(excluded_reasons),
+            "history_excluded_are_preview": mode == "shadow",
+            "stats": stats,
+            "stats_preview": stats_preview,
+            "stats_excluded_reason": "identity_archived" if mode == "on" and product.status == "archived" else None,
+            "product": product_payload, "history": history_items,
+        }
+        from ..supplier_orders import paginate_history_detail
+        return _fix_history_pagination_metadata(
+            paginate_history_detail(detail, history_limit, history_offset),
+            history_limit, history_offset,
+        )
     finally:
         db.close()
 
@@ -928,16 +1663,16 @@ async def _shared_sheet(db: Session, supplier: str) -> dict | None:
 
 
 @router.get("/central/supplier-orders")
-async def central_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def central_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, limit: int | None = Query(None, ge=0, le=20000), offset: int = Query(0, ge=0), history_limit: int = Query(200, ge=0, le=20000), history_offset: int | None = Query(None, ge=0), role: str = Depends(current_role), db: Session = Depends(get_db)):
     """Ordini del fornitore: dal foglio caricato se c'è, altrimenti dalle fatture in cache del PC."""
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
-    from ..supplier_orders import supplier_orders
+    from ..supplier_orders import sheet_identity_map, supplier_orders
     from ..supplier_order_sheet import build_sheet_views
     sheet = await _shared_sheet(db, supplier)
     if sheet:
-        return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year)}
-    return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year))}
+        return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), limit=limit, offset=offset)}
+    return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year, limit=limit, offset=offset, history_limit=history_limit, history_offset=history_offset))}
 
 
 @router.get("/central/supplier-extras")
@@ -972,29 +1707,33 @@ async def import_supplier_orders(supplier: str = Query(..., min_length=1), file:
 
 
 @router.get("/central/supplier-orders/export")
-async def export_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def export_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, max_rows_per_sheet: int | None = Query(None, ge=0, le=20000), role: str = Depends(current_role), db: Session = Depends(get_db)):
     """Excel con le stesse schede del foglio ordini caricato per il fornitore."""
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
     from fastapi.responses import Response
-    from ..supplier_order_sheet import build_sheet_views, build_workbook
+    from ..supplier_orders import sheet_identity_map
+    from ..supplier_order_sheet import build_workbook_from_sheet_data
     sheet = await _shared_sheet(db, supplier)
     if not sheet:
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
-    content = build_workbook(build_sheet_views(sheet["data"], year), supplier)
+    content = build_workbook_from_sheet_data(sheet["data"], supplier, year=year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), max_rows_per_sheet=max_rows_per_sheet)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", supplier).strip("_") or "fornitore"
     return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="Ordini_{safe}.xlsx"'})
 
 
 @router.get("/central/supplier-orders/article")
-async def central_supplier_order_article(supplier: str = Query(..., min_length=1), code: str = Query(..., min_length=1), role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def central_supplier_order_article(supplier: str = Query(..., min_length=1), code: str = Query(..., min_length=1), key_type: str | None = None, unit: str | None = None, history_limit: int = Query(500, ge=0, le=20000), history_offset: int | None = Query(None, ge=0), role: str = Depends(current_role), db: Session = Depends(get_db)):
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
+    from ..supplier_orders import sheet_identity_map
     from ..supplier_order_sheet import article_page
     sheet = await _shared_sheet(db, supplier)
     if not sheet:
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
-    return article_page(sheet["data"], code)
+    if key_type not in (None, "code", "description"):
+        raise HTTPException(400, "key_type non valido")
+    return article_page(sheet["data"], code, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), key_type=key_type, unit=unit, history_limit=history_limit, history_offset=history_offset)
 
 
 @router.get("/central/sync/status")
