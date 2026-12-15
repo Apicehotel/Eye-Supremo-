@@ -797,7 +797,10 @@ def _suspected_duplicates(db: Session) -> tuple[dict[str, Any], set[int]]:
 
 
 _AUTOMATIC_ACTORS = {"system", "migration", "matcher", "auto", "automatic"}
-_UNKNOWN_ACTORS = {"", "non_indicato", "unknown", "ai", "agent"}
+_UNKNOWN_ACTORS = {
+    "", "non_indicato", "non indicato", "unknown", "sconosciuto",
+    "ai", "agent", "n/a", "none", "null",
+}
 
 
 def _normalize_actor(value: Any) -> str:
@@ -805,23 +808,34 @@ def _normalize_actor(value: Any) -> str:
     actor = str(value or "").strip()
     folded = actor.casefold()
     if folded in _AUTOMATIC_ACTORS or folded in _UNKNOWN_ACTORS:
-        return folded or "non_indicato"
-    return actor
+        return "non_indicato" if folded in {"", "non indicato"} else folded
+    return folded
 
 
 def _normalized_decisions(db: Session, coverage: dict[str, Any]) -> dict[str, Any]:
-    """Ricalcola decisioni da DB con actor normalizzati (trim/case)."""
+    """Ricalcola decisioni da DB con actor normalizzati (trim/case).
+
+    Undo coerente con la definizione raw: ``action`` undo (trim/case)
+    oppure ``undo_of_id`` presente, anche con action diversa. Actor
+    automatici/ignoti noti (System/AI/matcher/agent/unknown, qualsiasi
+    case/spazi) non sono mai umani.
+    """
     by_actor: dict[str, int] = {}
     total = undo = undo_automatic = 0
-    for actor, action, count in db.execute(
-        select(ProductMatchDecision.actor, ProductMatchDecision.action, func.count())
-        .group_by(ProductMatchDecision.actor, ProductMatchDecision.action)
+    for actor, action, undo_of_id, count in db.execute(
+        select(
+            ProductMatchDecision.actor, ProductMatchDecision.action,
+            ProductMatchDecision.undo_of_id, func.count(),
+        ).group_by(
+            ProductMatchDecision.actor, ProductMatchDecision.action,
+            ProductMatchDecision.undo_of_id,
+        )
     ).all():
         normalized = _normalize_actor(actor)
         count = int(count or 0)
         by_actor[normalized] = by_actor.get(normalized, 0) + count
         total += count
-        if str(action or "").strip().casefold() == "undo":
+        if str(action or "").strip().casefold() == "undo" or undo_of_id is not None:
             undo += count
             if normalized in _AUTOMATIC_ACTORS:
                 undo_automatic += count
@@ -842,6 +856,7 @@ def _normalized_decisions(db: Session, coverage: dict[str, Any]) -> dict[str, An
         "undo_is_subset": True,
         "by_actor": dict(sorted(by_actor.items())),
         "actor_normalization": "trim_casefold_known_non_human",
+        "undo_definition": "action_undo_trim_case_or_undo_of_id_present",
     })
     return {**coverage, "decisions": decisions}
 

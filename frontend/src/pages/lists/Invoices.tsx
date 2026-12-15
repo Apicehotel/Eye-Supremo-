@@ -14,9 +14,9 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { HistoricalReportPage } from "../HistoricalReport";
 
 import {SortHeader, ariaSort, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
-import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, searchOrderingLabel} from "../../lib/productIdentity";
+import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, onlineSearchScopeText, searchOrderingLabel} from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
-function DetailPreview({ detail, loading, onClose }: { detail: any; loading: boolean; onClose: () => void }) {
+function DetailPreview({ detail, loading, onClose, consumerMode }: { detail: any; loading: boolean; onClose: () => void; consumerMode?: string | null }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (detail || loading) closeRef.current?.focus(); }, [detail, loading]);
   useEffect(() => {
@@ -31,7 +31,7 @@ function DetailPreview({ detail, loading, onClose }: { detail: any; loading: boo
       <div className="panel-title"><h2 id="invoice-preview-heading">Anteprima · Fattura {detail?.invoice_number || ""}</h2><button ref={closeRef} type="button" className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={onClose}>×</button></div>
       {loading && !detail ? <Loading label="Carico anteprima fattura…" /> : detail?.error ? <Empty title="Dettaglio non disponibile" text={detail.error} /> : detail ? <>
         <p><b>Fornitore:</b> {detail.supplier_name || "—"} · <b>Data:</b> {detail.invoice_date || "—"} · <b>Totale:</b> {euro(Number(detail.total))}</p>
-        {detail.rows?.length ? <div className="table-wrap"><table><caption className="sr-only">Righe della fattura in anteprima</caption><thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale riga</th></tr></thead><tbody>{detail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; const badge = identityBadgeText(row); return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{badge && <small className="recognized-tag">{badge}</small>}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>; })}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
+        {detail.rows?.length ? <div className="table-wrap"><table><caption className="sr-only">Righe della fattura in anteprima</caption><thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale riga</th></tr></thead><tbody>{detail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; const badge = identityBadgeText(row, consumerMode || detail.identity?.mode); return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{badge && <small className="recognized-tag">{badge}</small>}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>; })}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
       </> : null}
     </article>
   );
@@ -148,7 +148,7 @@ export function Invoices() {
             </select>
           </label>
           {(q.trim() ? searchTotal : (remote?.total ?? 0)) > pageSize && <div className="pagination header-pagination" aria-label="Paginazione fatture">
-            <span>{page * pageSize + 1}–{Math.min((page + 1) * pageSize, q.trim() ? searchTotal : remote.total)} di {remote?.truncated ? "almeno " : ""}{q.trim() ? searchTotal : remote.total}{remote?.truncated ? " (centrale online limitata alla pagina richiesta)" : ""}</span>
+            <span>{page * pageSize + 1}–{Math.min((page + 1) * pageSize, q.trim() ? searchTotal : remote.total)} di {remote?.truncated ? "almeno " : ""}{q.trim() ? searchTotal : remote.total}{remote?.truncated ? " (perimetro centrale online con cap dichiarato)" : ""}</span>
             <button disabled={page === 0} onClick={() => setPage(page - 1)}>← Precedenti</button>
             <button disabled={(page + 1) * pageSize >= (q.trim() ? searchTotal : remote.total)} onClick={() => setPage(page + 1)}>Successivi →</button>
           </div>}
@@ -242,12 +242,12 @@ export function Invoices() {
               <h2>Risultati cache / centrale</h2>
               {remote?.total != null ? (
                 <Status tone="ok">
-                  {remote.truncated ? "almeno " : ""}{remote.total} risultati{remote.truncated ? ` (pagina centrale online max ${remote.limit ?? pageSize}, totale archivio non dichiarato)` : ""}
+                  {supabaseOnline ? `${remote.fetched_count ?? remote.total} righe nel perimetro scaricato${remote.total_declared != null && remote.total_declared !== (remote.fetched_count ?? remote.total) ? ` · totale dichiarato ${remote.total_declared}` : ""}${remote.truncated ? ` (cap fetch ${remote.fetch_cap ?? remote.fetch_limit ?? 500}, altri possibili oltre il perimetro)` : ""}` : `${remote.truncated ? "almeno " : ""}${remote.total} risultati${remote.truncated ? ` (pagina centrale online max ${remote.limit ?? pageSize}, totale archivio non dichiarato)` : ""}`}
                   {remote.identity?.mode === "on" && remote.supplier_count_reliable != null
-                    ? ` · ${remote.supplier_count_reliable} fornitori affidabili${supabaseOnline ? " nella pagina restituita" : ""}${remote.supplier_count_all != null ? ` su ${remote.supplier_count_all} fornitori complessivi` : ""}`
+                    ? ` · ${remote.supplier_count_reliable} fornitori affidabili${supabaseOnline ? " nel perimetro scaricato" : ""}${remote.supplier_count_all != null ? ` su ${remote.supplier_count_all} fornitori complessivi` : ""}`
                     : remote.identity?.mode === "shadow" && remote.supplier_count_would_include != null
-                      ? ` · ${remote.supplier_count_all ?? remote.supplier_count ?? 0} fornitori legacy${supabaseOnline ? " nella pagina restituita" : ""} · anteprima includerebbe ${remote.supplier_count_would_include} fornitori (non applicati)`
-                      : remote.supplier_count != null ? ` · ${remote.supplier_count} fornitori${supabaseOnline ? " nella pagina restituita" : ""}` : ""}
+                      ? ` · ${remote.supplier_count_all ?? remote.supplier_count ?? 0} fornitori legacy${supabaseOnline ? " nel perimetro scaricato" : ""} · anteprima includerebbe ${remote.supplier_count_would_include} fornitori (non applicati)`
+                      : remote.supplier_count != null ? ` · ${remote.supplier_count} fornitori${supabaseOnline ? " nel perimetro scaricato" : ""}` : ""}
                 </Status>
               ) : remote?.count != null ? (
                 <Status tone="ok">{remote.count} righe</Status>
@@ -255,13 +255,13 @@ export function Invoices() {
             </div>
             <p className="muted" role="status" style={{ margin: "0 0 12px", fontSize: 13 }}>
               Ambito centrale: {supabaseOnline ? "online, sola lettura; badge identità dal contratto centrale validato in UI, senza risposta locale" : remote?.source === "sqlite-cache" ? "cache locale del centrale (intera cache scaricata)" : "archivio centrale Supabase"}; ordinamento {searchOrderingLabel(remote)}; cliccare una colonna ordina solo la pagina mostrata. Usa «Anteprima» da tastiera per il dettaglio riga.
-              {identitySearchCountsText(remote, {pageScope: supabaseOnline}) ? ` Conteggi identità propagati: ${identitySearchCountsText(remote, {pageScope: supabaseOnline})}.` : ""}
+              {identitySearchCountsText(remote) ? ` Conteggi identità: ${identitySearchCountsText(remote)}.` : ""}{onlineSearchScopeText(remote) ? ` Scope conteggi/gateway: ${onlineSearchScopeText(remote)}.` : ""}
               {identityCandidateCapText(remote) ? ` ${identityCandidateCapText(remote)}` : ""}
             </p>
             {remote?.suppliers?.length > 1 && (
               <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
                 {remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? "Fornitori affidabili: " : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? "Fornitori che includerebbe in anteprima (non applicati): " : "Fornitori (ambito centrale): "}{(remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? remote.suppliers_would_include : remote.suppliers).slice(0, 8).map((s: any) => `${s.supplier} (${s.rows})`).join(" · ")}
-                {remote.suppliers.length > 8 ? ` · +${remote.suppliers.length - 8} altri nell'ambito centrale` : ""}
+                {(() => { const scoped = remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? remote.suppliers_would_include : remote.suppliers; return scoped.length > 8 ? ` · +${scoped.length - 8} altri nell'ambito centrale` : ""; })()}
               </p>
             )}
             {remote?.items?.length ? (
@@ -284,7 +284,7 @@ export function Invoices() {
                         <td data-label="Descrizione">
                           <b>{r.original_description}</b>
                           {badge && <small className="recognized-tag">{badge}</small>}
-                          <button type="button" className="secondary-btn" aria-label={`Anteprima fattura ${r.invoice_number || ""} ${r.original_description || ""}`} onClick={(event) => { event.stopPropagation(); openDetail(r.source_hash || r.id); }}>Anteprima</button>
+                          <button type="button" className="secondary-btn" aria-label={`Anteprima fattura ${r.invoice_number || ""}, fornitore ${r.supplier_name || "non dichiarato"}, ${r.original_description || ""}${r.quantity != null ? `, quantità ${r.quantity}` : ""}${r.normalized_unit || r.original_unit ? ` ${r.normalized_unit || r.original_unit}` : ""}`} onClick={(event) => { event.stopPropagation(); openDetail(r.source_hash || r.id); }}>Anteprima</button>
                         </td>
                         <td data-label="Data">{shortDate(r.invoice_date)}</td>
                         <td data-label="Fornitore">{r.supplier_name}</td>
@@ -309,7 +309,7 @@ export function Invoices() {
               />
             )}
           </section>
-          <DetailPreview detail={detail} loading={detailLoading} onClose={closeDetail} />
+          <DetailPreview detail={detail} loading={detailLoading} onClose={closeDetail} consumerMode={remote?.identity?.mode || live?.identity?.mode} />
         </>
       ) : (
         <>
@@ -387,7 +387,7 @@ export function Invoices() {
                           <td data-label="Descrizione">
                             <b>{r.original_description}</b>
                             {badge && <small className="recognized-tag">{badge}</small>}
-                            <button type="button" className="secondary-btn" aria-label={`Anteprima fattura ${r.invoice_number || ""} ${r.original_description || ""}`} onClick={(event) => { event.stopPropagation(); openDetail(r.source_hash || r.id); }}>Anteprima</button>
+                            <button type="button" className="secondary-btn" aria-label={`Anteprima fattura ${r.invoice_number || ""}, fornitore ${r.supplier_name || "non dichiarato"}, ${r.original_description || ""}${r.quantity != null ? `, quantità ${r.quantity}` : ""}${r.normalized_unit || r.original_unit ? ` ${r.normalized_unit || r.original_unit}` : ""}`} onClick={(event) => { event.stopPropagation(); openDetail(r.source_hash || r.id); }}>Anteprima</button>
                           </td>
                           <td data-label="Data">{shortDate(r.invoice_date)}</td>
                           <td data-label="Fornitore">{r.supplier_name}</td>
@@ -432,7 +432,7 @@ export function Invoices() {
                     </tbody>
                   </table>
                 )}
-                <DetailPreview detail={detail} loading={detailLoading} onClose={closeDetail} />
+                <DetailPreview detail={detail} loading={detailLoading} onClose={closeDetail} consumerMode={remote?.identity?.mode || live?.identity?.mode} />
               </div>
             ) : (
               <Empty

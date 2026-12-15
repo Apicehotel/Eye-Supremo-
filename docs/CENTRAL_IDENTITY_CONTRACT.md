@@ -23,6 +23,7 @@ totale, IVA, prezzo normalizzato, confidence) e aggiunge:
   "product_identity": {
     "contract_version": "product-identity-v1",
     "mode": "on",
+    "state": "confirmed",
     "product_uuid": "00000000-0000-4000-8000-000000000000",
     "candidate_product_uuid": null,
     "canonical_name": "Prodotto inventato 100 g",
@@ -34,6 +35,10 @@ totale, IVA, prezzo normalizzato, confidence) e aggiunge:
     "match_method": "human",
     "match_score": 1.0,
     "reliable": true,
+    "applied": true,
+    "would_be_reliable": false,
+    "would_include_in_on": true,
+    "exclusion_reason": null,
     "supplier_id_local": 123,
     "supplier_code": "ABC123",
     "supplier_code_normalized": "ABC123"
@@ -59,7 +64,7 @@ fattura; codici uguali di fornitori diversi non sono la stessa identità.
     verso prodotto attivo risolto. Un match `suggested` con banda `auto_high`
     resta una proposta esclusa: banda alta non basta a renderlo affidabile.
 - `product_uuid`: UUID stabile solo se identità applicata e affidabile in `on`, altrimenti `null`; è l'unico UUID che una futura PR centrale potrà persistere come identità.
-- `candidate_product_uuid`: UUID candidato per suggeriti/conflitti/shadow, mai da persistere come identità confermata e mai da usare per confronti economici, configurazioni stabili o aggregazioni. Se differisce da `product_uuid`, il contratto non è affidabile.
+- `candidate_product_uuid`: UUID candidato solo per shadow con match applicato `confirmed`/`auto_high` (preview) o `suggested` verso prodotto attivo confermato; conflict/rejected/provisional/legacy/archived/unknown non espongono candidato nel contratto reale. Mai da persistere come identità confermata e mai da usare per confronti economici, configurazioni stabili o aggregazioni. Se differisce da `product_uuid`, il contratto non è affidabile.
 - `canonical_name`: nome canonico applicato se affidabile in `on`, altrimenti fallback descrizione originale.
 - `candidate_canonical_name`: nome canonico candidato quando `product_uuid` è `null`.
 - `fallback_name`: descrizione originale della riga; non va riscritta.
@@ -74,7 +79,11 @@ fattura; codici uguali di fornitori diversi non sono la stessa identità.
 - `match_method`, `match_score`: metodo e punteggio spiegabile del matcher o
   della decisione umana, se presenti.
 - `reliable`: `true` solo per identità applicata e affidabile in `on`; sempre `false` in `off`/`shadow` e per suggeriti (anche banda `auto_high`), proposte non applicate, identità miste/più candidati, conflitti, rifiuti, sostituiti, scaduti/futuri, archiviati/stale.
-- `would_be_reliable`: preview separata di ciò che sarebbe affidabile in `on` solo se il match diventasse applicato `confirmed`/`auto_high`; per `suggested` deve restare `false`/assente ai fini economici e non autorizza confronti in `shadow`.
+- `state`: stato derivato dal match applicato/identità (`legacy` in `off`, `suggested` anche con banda auto_high, `provisional`/`legacy`/`archived` quando il prodotto non è usabile); se presente deve coincidere con quello derivato dal validatore.
+- `applied`: `true` solo per identità affidabile applicata in `on`; in `shadow`/`off`/suggested è sempre `false`.
+- `would_include_in_on`: `true` per affidabile applicato `on` e per shadow `confirmed`/`auto_high` applicato (preview che `on` includerebbe); sempre `false` per `suggested`, anche banda auto_high.
+- `exclusion_reason`: `null` se `would_include_in_on` o `off`; altrimenti ragione specifica (`identity_suggested`, `identity_conflict`, `identity_rejected`, `identity_provisional`, `identity_legacy_not_confirmed`, `identity_archived`, `central_identity_unverified`).
+- `would_be_reliable`: preview separata solo per shadow `confirmed`/`auto_high` applicato o `suggested` con banda auto_high verso candidato attivo confermato; non autorizza confronti economici in `shadow` e per suggested resta escluso da would-include.
 - `product_status`: stato del prodotto risolto/candidato (`active`, `archived`, `merged`, oppure `null`); solo `active` può essere affidabile.
 - `supplier_code`, `supplier_code_normalized`: codice articolo fornitore
   originale e forma normalizzata derivata.
@@ -103,7 +112,7 @@ contratto `shadow` would-be `confirmed`/`auto_high` è preview
 `would_include_in_on` solo per un consumatore `shadow`, mai economico per un
 consumatore `on`; contratto `on` affidabile è economico in `on` e preview in
 `shadow` (`reliable=false`); `suggested`/`auto_high` would-be non è mai
-would-include. Il validatore è stretto su shape dei campi noti, score numerico
+would-include. Il validatore è fail-closed su flag dichiarati incoerenti (`reliable`/`applied`/`would_include_in_on`/`would_be_reliable`/`state`/`exclusion_reason`/candidato presenti devono coincidere con la forma derivata da mode+match+candidato; campi assenti restano compatibili ma non creano affidabilità), shape dei campi noti, score numerico
 (mai stringa/bool, finito in [0,1]), UUID canonici non nil, stato/ragione
 dichiarati dal match applicato e dall'identità (mai `confirmed` dalla sola
 banda; ragioni specifiche per suggested/conflict/rejected/provisional/legacy/

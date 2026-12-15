@@ -227,6 +227,10 @@ def identity_dict_reliable_shape(identity: Any, *, mode: str) -> bool:
             return False
     if identity.get("would_include_in_on") is not True:
         return False
+    if "applied" in identity and identity.get("applied") is not (mode == "on"):
+        return False
+    if "would_be_reliable" in identity and identity.get("would_be_reliable") is not True:
+        return False
     if identity.get("exclusion_reason") is not None:
         return False
     score = identity.get("match_score")
@@ -236,28 +240,41 @@ def identity_dict_reliable_shape(identity: Any, *, mode: str) -> bool:
 
 
 # Forme societarie: stessa semantica di ``supplier_match_key`` in
-# supplier_orders, replicata qui per evitare l'import circolare
+# supplier_orders (che delega qui), per evitare l'import circolare
 # (supplier_orders importa questo modulo). Le sequenze puntate
-# («S.R.L.» -> s r l) valgono solo come sequenza, mai lettere singole
-# sparse nel nome.
+# («S.R.L.» -> s r l) valgono solo come sequenza e solo come suffisso:
+# un token legale a inizio/interno nome è parte del marchio («SRL Rossi»,
+# «Rossi SRL Alimentari») e non viene rimosso.
 _LEGAL_TOKEN_SEQUENCES = (
+    ("societa", "cooperativa", "sociale"),
     ("s", "c", "a", "r", "l"),
+    ("societa", "cooperativa"),
+    ("cooperativa", "sociale"),
     ("s", "a", "p", "a"),
     ("s", "r", "l", "s"),
+    ("coop", "soc"),
+    ("soc", "coop"),
     ("s", "r", "l"),
     ("s", "p", "a"),
     ("s", "a", "s"),
     ("s", "n", "c"),
-    ("societa", "cooperativa", "sociale"),
-    ("societa", "cooperativa"),
-    ("cooperativa", "sociale"),
-    ("coop", "soc"),
-    ("soc", "coop"),
+    ("s", "s"),
 )
 _LEGAL_TOKENS = {
-    "srl", "spa", "sas", "snc", "srls", "sapa", "scarl",
-    "unipersonale",
+    "srl", "spa", "sas", "snc", "srls", "sapa", "scarl", "ss",
+    "unipersonale", "cooperativa",
 }
+
+
+def _legal_suffix_length(tokens: list[str]) -> int:
+    """Lunghezza del suffisso legale finale (0 se assente/solo nome)."""
+    for sequence in _LEGAL_TOKEN_SEQUENCES:
+        size = len(sequence)
+        if len(tokens) > size and tuple(tokens[-size:]) == sequence:
+            return size
+    if len(tokens) > 1 and tokens[-1] in _LEGAL_TOKENS:
+        return 1
+    return 0
 
 
 @lru_cache(maxsize=4096)
@@ -266,31 +283,31 @@ def _supplier_occurrence_key_cached(name: str) -> str:
     tokens = normalized.split()
     if len(tokens) <= 1:
         return normalized
-    kept: list[str] = []
-    index = 0
     removed_legal = False
-    while index < len(tokens):
-        sequence = next(
-            (seq for seq in _LEGAL_TOKEN_SEQUENCES
-             if tuple(tokens[index:index + len(seq)]) == seq),
-            None,
-        )
-        if sequence is not None:
+    while len(tokens) > 1:
+        size = _legal_suffix_length(tokens)
+        if size:
             removed_legal = True
-            index += len(sequence)
+            tokens = tokens[:-size]
             continue
-        if tokens[index] in _LEGAL_TOKENS or (
-            tokens[index] == "ss" and index == len(tokens) - 1
+        # «Rossi e C. S.n.c.» / «Rossi & C. SNC»: dopo la forma legale
+        # resta «e c»/«c», parte della ragione sociale, non del marchio.
+        if removed_legal and len(tokens) > 2 and tokens[-2:] == ["e", "c"]:
+            tokens = tokens[:-2]
+            continue
+        if removed_legal and len(tokens) > 1 and tokens[-1] == "c":
+            tokens = tokens[:-1]
+            continue
+        # «Rossi S.a.s. & C.»: la C segue la forma legale.
+        if (
+            not removed_legal and len(tokens) > 2 and tokens[-1] == "c"
+            and _legal_suffix_length(tokens[:-1])
         ):
             removed_legal = True
-            index += 1
+            tokens = tokens[:-1]
             continue
-        kept.append(tokens[index])
-        index += 1
-    # «… S.a.s. & C.» -> la C finale è parte della forma societaria.
-    if removed_legal and len(kept) > 1 and kept[-1] == "c":
-        kept.pop()
-    return " ".join(kept) or normalized
+        break
+    return " ".join(tokens) or normalized
 
 
 def supplier_occurrence_key(name: Any) -> str:
@@ -354,21 +371,38 @@ def occurrence_key(point: dict[str, Any]) -> tuple[Any, ...]:
 
     Ignora ``source``/``row_id`` (diversi per copia) e i campi che i
     produttori rappresentano in modo diverso (prezzo normalizzato/config,
-    quantità comparabile, codice presente solo da un lato). Usa fornitore,
-    fattura, data, descrizione e spesa: linee identiche distinte si
-    gestiscono contando le occorrenze, non collassandole.
+    codice presente solo da un lato). Usa fornitore (senza forma legale
+    suffisso), fattura, data, descrizione, spesa, quantità originale e
+    prezzo unitario originale: 2×5 e 1×10 con la stessa spesa sono
+    occorrenze distinte (media diversa), non una copia da collassare.
+    ``original_quantity``/``quantity_raw`` vincono sulla quantità
+    comparabile convertita; senza prezzo unitario esplicito si usa
+    ``price`` (punto report/selettore) così anche lì qty/prezzo
+    distinguono. Linee identiche distinte si gestiscono contando le
+    occorrenze, non collassandole.
     """
-    spend = None
-    for key in ("spend_eur", "row_total", "line_total", "totale_riga"):
-        if point.get(key) is not None:
-            spend = finite_float(point.get(key))
-            break
+    def _first(keys: tuple[str, ...]) -> float | None:
+        for key in keys:
+            if point.get(key) is not None:
+                value = finite_float(point.get(key))
+                return round(value, 6) if value is not None else None
+        return None
+
+    spend = _first(("spend_eur", "row_total", "line_total", "totale_riga"))
+    quantity = _first((
+        "original_quantity", "quantity_raw", "quantity", "quantita",
+    ))
+    unit_price = _first((
+        "unit_price", "prezzo_unitario", "original_unit_price", "price",
+    ))
     return (
         supplier_occurrence_key(point.get("supplier") or point.get("supplier_name") or ""),
         normalize_text(str(point.get("invoice") or point.get("invoice_number") or "")),
         str(point.get("date") or point.get("invoice_date") or "")[:10],
         normalize_text(str(point.get("description") or point.get("original_description") or "")),
         spend,
+        quantity,
+        unit_price,
     )
 
 
@@ -666,6 +700,12 @@ def validate_central_identity_contract(
         and (raw.get("would_be_reliable") is None or type(raw.get("would_be_reliable")) is bool)
         and (raw.get("would_include_in_on") is None or type(raw.get("would_include_in_on")) is bool)
         and (raw.get("applied") is None or type(raw.get("applied")) is bool)
+        and (raw.get("state") is None or isinstance(raw.get("state"), str))
+        and (raw.get("exclusion_reason") is None or isinstance(raw.get("exclusion_reason"), str))
+        and (raw.get("match_status") is None or isinstance(raw.get("match_status"), str))
+        and (raw.get("match_band") is None or isinstance(raw.get("match_band"), str))
+        and (raw.get("identity_state") is None or isinstance(raw.get("identity_state"), str))
+        and (raw.get("product_status") is None or isinstance(raw.get("product_status"), str))
         and (
             raw.get("supplier_codes") is None
             or (
@@ -678,14 +718,14 @@ def validate_central_identity_contract(
     score_value = valid_match_score(score)
     score_valid = score is None or score_value is not None
     mode = raw.get("mode") if raw.get("mode") in {"off", "shadow", "on"} else "unknown"
-    contract_valid = bool(
+    base_valid = bool(
         raw.get("contract_version") == CENTRAL_IDENTITY_CONTRACT_VERSION
         and shape_valid and supplier_id_valid and score_valid
     )
-    reliable = bool(
-        contract_valid
-        and mode == "on"
-        and raw.get("reliable") is True
+    # Forma economica/preview derivata dai fatti del contratto, prima dei
+    # flag dichiarati: i flag presenti devono coincidere esattamente.
+    reliable_shape = bool(
+        mode == "on"
         and product_uuid is not None
         and (raw.get("candidate_product_uuid") is None or candidate_uuid == product_uuid)
         and match_status in RELIABLE_MATCH_STATUSES
@@ -694,10 +734,11 @@ def validate_central_identity_contract(
         and product_status == "active"
         and bool(canonical_name and canonical_name.strip())
         and (candidate_name is None or bool(candidate_name.strip()))
-        and (expected_product_uuid is None or (expected_uuid is not None and product_uuid == expected_uuid))
     )
     # Stato dichiarato: decide lo status applicato, non la sola banda.
-    if product_status == "archived" and match_status in RELIABLE_MATCH_STATUSES | {"suggested"}:
+    if mode == "off":
+        state = "legacy"
+    elif product_status == "archived" and match_status in RELIABLE_MATCH_STATUSES | {"suggested"}:
         state = "archived"
     elif identity_state in UNCONFIRMED_IDENTITY_STATES and match_status in RELIABLE_MATCH_STATUSES | {"suggested"}:
         state = identity_state
@@ -710,36 +751,76 @@ def validate_central_identity_contract(
     else:
         state = "unknown"
     would_be_shape = bool(
-        (mode == "shadow" and match_status in RELIABLE_MATCH_STATUSES and match_band_value == match_status)
-        or (mode in {"shadow", "on"} and match_status == "suggested" and match_band_value == "auto_high")
-    )
-    would_be = bool(
-        not reliable
-        and contract_valid
-        and raw.get("reliable") in (None, False)
-        and raw.get("would_be_reliable") is True
-        and would_be_shape
+        not reliable_shape
+        and (
+            (mode == "shadow" and match_status in RELIABLE_MATCH_STATUSES and match_band_value == match_status)
+            or (mode in {"shadow", "on"} and match_status == "suggested" and match_band_value == "auto_high")
+        )
         and candidate_uuid is not None
         and (raw.get("product_uuid") is None or product_uuid == candidate_uuid)
         and product_status == "active"
         and identity_state == "confirmed"
         and bool(candidate_name and candidate_name.strip())
+    )
+    suggested_candidate_shape = bool(
+        state == "suggested"
+        and candidate_uuid is not None
+        and (raw.get("product_uuid") is None or product_uuid == candidate_uuid)
+        and product_status == "active"
+        and identity_state == "confirmed"
+        and bool(candidate_name and candidate_name.strip())
+    )
+    expected_would_include = bool(
+        reliable_shape
+        or (would_be_shape and mode == "shadow" and match_status in RELIABLE_MATCH_STATUSES)
+    )
+    if expected_would_include or mode == "off":
+        expected_reason = None
+    elif state in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
+        expected_reason = identity_state_reason(state)
+    else:
+        expected_reason = "central_identity_unverified"
+    # Fail-closed sui flag/stato/ragione/candidato dichiarati: un contratto
+    # che si dichiara applied/would-include/reliable in modo incoerente con
+    # mode+match+candidato non espone UUID economico né candidato. I campi
+    # assenti restano compatibili con i contratti storici, ma non creano
+    # affidabilità: reliable/would_be richiedono comunque il flag vero.
+    flags_coherent = bool(
+        (raw.get("reliable") is None or raw.get("reliable") is reliable_shape)
+        and (
+            raw.get("would_be_reliable") is None
+            or raw.get("would_be_reliable") is would_be_shape
+            or (reliable_shape and raw.get("would_be_reliable") is True)
+        )
+        and (raw.get("would_include_in_on") is None or raw.get("would_include_in_on") is expected_would_include)
+        and (raw.get("applied") is None or raw.get("applied") is reliable_shape)
+        and (raw.get("state") is None or raw.get("state") == state)
+        and ("exclusion_reason" not in raw or raw.get("exclusion_reason") == expected_reason)
+        and (
+            raw.get("candidate_product_uuid") is None
+            or reliable_shape or would_be_shape or suggested_candidate_shape
+        )
+        and (raw.get("candidate_canonical_name") is None or raw.get("candidate_product_uuid") is not None)
+        and (
+            raw.get("product_uuid") is None or reliable_shape
+            or ((would_be_shape or suggested_candidate_shape) and product_uuid == candidate_uuid)
+        )
+    )
+    contract_valid = bool(base_valid and flags_coherent)
+    reliable = bool(
+        contract_valid and reliable_shape and raw.get("reliable") is True
+        and (expected_product_uuid is None or (expected_uuid is not None and product_uuid == expected_uuid))
+    )
+    would_be = bool(
+        contract_valid and would_be_shape and raw.get("would_be_reliable") is True
         and (expected_product_uuid is None or (expected_uuid is not None and candidate_uuid == expected_uuid))
     )
     # Candidato dichiarato (badge) solo per suggested/would-be coerenti con
     # nome candidato: conflict/rejected/unknown/provisional/legacy/archived
     # non espongono un riferimento economico.
     declared_candidate = candidate_uuid if (
-        would_be
-        or (
-            state == "suggested"
-            and contract_valid
-            and candidate_uuid is not None
-            and product_status == "active"
-            and identity_state == "confirmed"
-            and bool(candidate_name and candidate_name.strip())
-            and (raw.get("product_uuid") is None or product_uuid == candidate_uuid)
-        )
+        contract_valid and (would_be or suggested_candidate_shape)
+        and (expected_product_uuid is None or (expected_uuid is not None and candidate_uuid == expected_uuid))
     ) else None
     # Preview would-be applicata in shadow: ``on`` la includerebbe, quindi
     # would_include e nessuna ragione di esclusione; resta non economica
@@ -749,7 +830,7 @@ def validate_central_identity_contract(
         reliable
         or (would_be and mode == "shadow" and match_status in RELIABLE_MATCH_STATUSES)
     )
-    if would_include:
+    if would_include or mode == "off":
         reason = None
     elif state in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
         reason = identity_state_reason(state)
@@ -2186,43 +2267,70 @@ def central_identity_contract(
         and payload.get("identity_state") == "confirmed"
         and str(payload.get("canonical_name") or "").strip()
     )
+    candidate_name = (
+        payload.get("candidate_canonical_name") or payload.get("canonical_name")
+    )
+    # Candidato dichiarato solo dove il validatore lo accetta: shadow con
+    # match applicato affidabile (preview) o suggested verso prodotto
+    # attivo confermato. Conflict/rejected/provisional/legacy/archived/
+    # unknown non espongono candidato nel contratto reale.
+    candidate_allowed = bool(
+        not applied
+        and payload.get("product_status") == "active"
+        and payload.get("identity_state") == "confirmed"
+        and str(candidate_name or "").strip()
+        and (
+            (mode == "shadow" and payload.get("state") in RELIABLE_MATCH_STATUSES)
+            or payload.get("state") == "suggested"
+        )
+    )
     candidate_uuid = (
         canonical_uuid(payload.get("candidate_product_uuid") or payload.get("product_uuid"))
-        if not applied and payload.get("product_status") == "active"
-        else None
+        if candidate_allowed else None
     )
+    if candidate_uuid is None:
+        candidate_name = None
+    would_be = bool(
+        candidate_uuid
+        and payload.get("would_be_reliable")
+        and (
+            (mode == "shadow" and payload.get("state") in RELIABLE_MATCH_STATUSES)
+            or (payload.get("match_status") == "suggested" and payload.get("band") == "auto_high")
+        )
+    )
+    would_include = bool(
+        applied
+        or (would_be and mode == "shadow" and payload.get("state") in RELIABLE_MATCH_STATUSES)
+    )
+    state = payload.get("state") or ("legacy" if mode == "off" else "unknown")
+    if would_include or mode == "off":
+        exclusion_reason = None
+    elif state in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
+        exclusion_reason = identity_state_reason(state)
+    else:
+        exclusion_reason = "central_identity_unverified"
     return {
         "contract_version": CENTRAL_IDENTITY_CONTRACT_VERSION,
         "mode": mode,
+        "state": state,
         # Solo identità applicata e affidabile in `on` può diventare chiave
         # centrale; suggeriti/shadow restano candidati dichiarati a parte.
         "product_uuid": payload.get("product_uuid") if applied else None,
         "candidate_product_uuid": candidate_uuid,
         "canonical_name": payload.get("canonical_name") if applied else row.descrizione_originale,
-        "candidate_canonical_name": (
-            payload.get("candidate_canonical_name") or payload.get("canonical_name")
-        ) if candidate_uuid else None,
+        "candidate_canonical_name": candidate_name,
         "fallback_name": row.descrizione_originale,
         "identity_state": payload.get("identity_state"),
         "product_status": payload.get("product_status"),
-        "match_status": payload.get("match_status"),
-        "match_band": payload.get("band"),
+        "match_status": payload.get("match_status") or "unmatched",
+        "match_band": payload.get("band") or "unmatched",
         "match_method": payload.get("match_method"),
         "match_score": payload.get("match_score"),
         "reliable": bool(applied),
-        # would-be coerente col validatore: solo shadow applicato o
-        # suggested/auto_high verso prodotto attivo confermato.
-        "would_be_reliable": bool(
-            not applied
-            and payload.get("would_be_reliable")
-            and payload.get("identity_state") == "confirmed"
-            and payload.get("product_status") == "active"
-            and str(payload.get("canonical_name") or "").strip()
-            and (
-                (mode == "shadow" and payload.get("state") in RELIABLE_MATCH_STATUSES)
-                or (payload.get("match_status") == "suggested" and payload.get("band") == "auto_high")
-            )
-        ),
+        "applied": bool(applied),
+        "would_be_reliable": would_be,
+        "would_include_in_on": would_include,
+        "exclusion_reason": exclusion_reason,
         "supplier_id_local": supplier.id if supplier else None,
         "supplier_code": row.codice_articolo_fornitore,
         "supplier_code_normalized": row.codice_articolo_normalizzato,
@@ -2534,34 +2642,46 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             func.coalesce(func.sum(ProductReviewItem.impact_spend_eur), 0),
         ).where(ProductReviewItem.status.in_(("open", "snoozed")))
     ).one()
-    decisions_by_actor = {
-        str(actor or "non_indicato"): int(count)
-        for actor, count in db.execute(
-            select(ProductMatchDecision.actor, func.count()).group_by(ProductMatchDecision.actor)
-        ).all()
+    # Actor normalizzati trim/case anche nella funzione diretta:
+    # System/AI/matcher/agent/unknown non sono mai umani. Undo è
+    # action undo (trim/case) oppure undo_of_id presente, come wrapper.
+    _automatic_actors = {"system", "migration", "matcher", "auto", "automatic"}
+    _unknown_actors = {
+        "", "non_indicato", "non indicato", "unknown", "sconosciuto",
+        "ai", "agent", "n/a", "none", "null",
     }
+    def _normalized_actor(value) -> str:
+        folded = str(value or "").strip().casefold()
+        return "non_indicato" if folded in {"", "non indicato"} else folded
+    decisions_by_actor: dict[str, int] = {}
+    decisions_undo = 0
+    decisions_undo_automatic = 0
+    for actor, action, undo_of_id, count in db.execute(
+        select(
+            ProductMatchDecision.actor, ProductMatchDecision.action,
+            ProductMatchDecision.undo_of_id, func.count(),
+        ).group_by(
+            ProductMatchDecision.actor, ProductMatchDecision.action,
+            ProductMatchDecision.undo_of_id,
+        )
+    ).all():
+        normalized = _normalized_actor(actor)
+        count = int(count or 0)
+        decisions_by_actor[normalized] = decisions_by_actor.get(normalized, 0) + count
+        if str(action or "").strip().casefold() == "undo" or undo_of_id is not None:
+            decisions_undo += count
+            if normalized in _automatic_actors:
+                decisions_undo_automatic += count
+    decisions_by_actor = dict(sorted(decisions_by_actor.items()))
     decisions_total = sum(decisions_by_actor.values())
     decisions_automatic = sum(
-        decisions_by_actor.get(actor, 0) for actor in ("system", "migration", "matcher", "auto", "automatic")
+        decisions_by_actor.get(actor, 0) for actor in _automatic_actors
     )
     decisions_unknown_actor = sum(
         count for actor, count in decisions_by_actor.items()
-        if actor in {"", "non_indicato", "unknown", "ai", "agent"}
+        if actor in _unknown_actors or actor == "non_indicato"
     )
     decisions_human = decisions_total - decisions_automatic - decisions_unknown_actor
-    undo_condition = or_(
-        ProductMatchDecision.action == "undo",
-        ProductMatchDecision.undo_of_id.is_not(None),
-    )
-    decisions_undo = int(db.scalar(
-        select(func.count()).select_from(ProductMatchDecision).where(undo_condition)
-    ) or 0)
-    decisions_undo_automatic = int(db.scalar(
-        select(func.count()).select_from(ProductMatchDecision).where(
-            undo_condition,
-            ProductMatchDecision.actor.in_(("system", "migration", "matcher", "auto", "automatic")),
-        )
-    ) or 0)
     config_count = int(db.scalar(select(func.count()).select_from(ProductConfig)) or 0)
     tracking_count = int(db.scalar(select(func.count()).select_from(ProductTracking)) or 0)
 
@@ -2619,6 +2739,8 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             "undo_automatic": decisions_undo_automatic,
             "undo_human_or_unknown": decisions_undo - decisions_undo_automatic,
             "undo_is_subset": True,
+            "actor_normalization": "trim_casefold_known_non_human",
+            "undo_definition": "action_undo_trim_case_or_undo_of_id_present",
         },
         "configs": config_count,
         "tracking": tracking_count,

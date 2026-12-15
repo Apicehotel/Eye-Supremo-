@@ -54,6 +54,57 @@ ASK_NUM_PREDICT = 260
 ASK_NUM_CTX = 3072
 ASK_CACHE_LIMIT = 5000
 
+UNIT_TIE_BREAK = "max_observations_then_unit_asc"
+
+
+def _dominant_unit(unit_counts: dict, *, preferred: list[str] | None = None) -> str | None:
+    """Unità dominante deterministica: max osservazioni, tie unità asc.
+
+    ``preferred`` (unità preview dichiarata da una sorgente) vale solo
+    a parità di conteggio massimo, mai contro un conteggio maggiore.
+    """
+    if not unit_counts:
+        return None
+    top = max(unit_counts.values())
+    candidates = sorted(unit for unit, count in unit_counts.items() if count == top)
+    for unit in preferred or []:
+        if unit in candidates:
+            return unit
+    return candidates[0]
+
+
+def _selector_identity_ok(match: dict[str, Any], product_uuid: str | None) -> bool:
+    """Gate stretto selettore Ask.
+
+    Solo identity presente con state confirmed/auto_high,
+    identity_state=confirmed, product_status=active, UUID coerente
+    (prodotto o candidato) e flag reliable/would-be/would-include.
+    Mixed, senza identity, suggested/provisional/legacy/archived/
+    unknown/conflict/rejected non vengono mai forzati a confirmed.
+    """
+    identity = match.get("identity") if isinstance(match.get("identity"), dict) else None
+    if not identity or not product_uuid:
+        return False
+    if identity.get("state") not in {"confirmed", "auto_high"}:
+        return False
+    if identity.get("identity_state") != "confirmed":
+        return False
+    if identity.get("product_status") != "active":
+        return False
+    uuids = {
+        canonical_uuid(identity.get("product_uuid")),
+        canonical_uuid(identity.get("candidate_product_uuid")),
+    } - {None}
+    if product_uuid not in uuids:
+        return False
+    if not (
+        identity.get("reliable") is True
+        or identity.get("would_include_in_on") is True
+        or identity.get("would_be_reliable") is True
+    ):
+        return False
+    return True
+
 
 def _diversify_by_supplier(records: list[dict], *, supplier_key: str = "supplier", limit: int | None = None) -> list[dict]:
     """Interleave per fornitore in O(n), senza pop(0) quadratico."""
@@ -494,6 +545,7 @@ def _slim_selector_matches(report: dict[str, Any]) -> list[dict[str, Any]]:
             or not isinstance(canonical_name, str) or not canonical_name.strip()
             or product_uuid is None
             or not isinstance(unit, str) or not unit.strip()
+            or not _selector_identity_ok(item, product_uuid)
         ):
             continue
         unit = unit.strip().lower()
@@ -598,15 +650,20 @@ def _slim_historical(report: dict[str, Any] | None) -> dict[str, Any] | None:
         })
     summary_unit = (report.get("summary") or {}).get("unit")
     comparable_suppliers = {
-        str(block.get("supplier") or "").strip().lower()
+        supplier_occurrence_key(block.get("supplier")) or "—"
         for block in (report.get("suppliers") or [])
         if not summary_unit or block.get("unit") == summary_unit
+    }
+    all_suppliers = {
+        supplier_occurrence_key(block.get("supplier")) or "—"
+        for block in (report.get("suppliers") or [])
     }
     return {
         "summary": report.get("summary"),
         "suppliers": suppliers,
         "supplier_count": len(comparable_suppliers),
-        "supplier_count_all_units": len(report.get("suppliers") or []),
+        # Fornitori distinti (forma legale unita), non blocchi unità.
+        "supplier_count_all_units": len(all_suppliers),
         "units": report.get("units") or [],
         "comparison_note": report.get("comparison_note"),
         "identity": report.get("identity"),
@@ -896,6 +953,9 @@ def _excluded_point(row: dict[str, Any], identity: dict[str, Any]) -> dict[str, 
         "date": row.get("date"),
         "supplier": row.get("supplier"),
         "description": row.get("description"),
+        "quantity": row.get("quantity"),
+        "original_quantity": row.get("original_quantity", row.get("quantity")),
+        "unit_price": row.get("unit_price"),
         "spend_eur": _row_spend(row),
         "source": row.get("source"),
         "identity": identity,
@@ -979,6 +1039,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
                 if not totals["purchases"] or totals["avg_price"] is None:
                     continue
                 identity = dict(values[0]["identity"])
+                identity["would_be_reliable"] = True
                 identity["would_include_in_on"] = label == "identity_preview"
                 identity["exclusion_reason"] = (
                     "identity_multiple_candidates" if label == "identity_multiple_candidates" else None
@@ -986,8 +1047,11 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
                 identity["label"] = label
                 name = (
                     identity.get("canonical_name") or identity.get("candidate_canonical_name")
-                    or values[0]["row"].get("description") or product_needle
                 )
+                if not name or not _selector_identity_ok(
+                    {"identity": identity}, uuid_value
+                ):
+                    continue
                 matches.append({
                     "canonical_name": name,
                     "canonical_names": [name],
@@ -1002,6 +1066,8 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
                     "label": label,
                     "occurrences": [
                         {"key": list(_row_key(item["row"])), "price": item["price"],
+                         "quantity": item["row"].get("quantity"),
+                         "unit_price": item["row"].get("unit_price"),
                          "spend_eur": item["spend_eur"]}
                         for item in values
                     ],
@@ -1053,7 +1119,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         preview_unit = None
         if preview_pool:
             counts = Counter(item["unit"] for item in preview_pool)
-            preview_unit = max(counts, key=lambda unit: counts[unit])
+            preview_unit = _dominant_unit(counts)
         matches = []
         if mode == "shadow" and preview_pool:
             matches = selector_matches(
@@ -1094,6 +1160,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             identity["preview_comparison_unit"] = (
                 preview_unit if len(preview_uuids) == 1 else None
             )
+            identity["preview_unit_tie_break"] = UNIT_TIE_BREAK
         return {
             "query": product_needle, "summary": None, "suppliers": [], "units": [], "dates": [],
             "identity": identity, "identity_matches": matches, "matches": matches,
@@ -1108,7 +1175,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
     unit_counts: dict[str, int] = {}
     for item in comparable_pool:
         unit_counts[item["unit"]] = unit_counts.get(item["unit"], 0) + 1
-    dominant_unit = max(unit_counts, key=lambda unit: unit_counts[unit])
+    dominant_unit = _dominant_unit(unit_counts)
 
     # Punti economici: on=solo affidabili stessa unità; off/shadow=legacy
     # (mai righe preview-only solo-alias nei numeri legacy shadow).
@@ -1127,7 +1194,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
     for item in preview_pool:
         preview_unit_counts[item["unit"]] = preview_unit_counts.get(item["unit"], 0) + 1
     preview_dominant_unit = (
-        max(preview_unit_counts, key=lambda unit: preview_unit_counts[unit])
+        _dominant_unit(preview_unit_counts)
         if preview_unit_counts else dominant_unit
     )
     declared_uuids = sorted({item["declared_uuid"] for item in preview_pool})
@@ -1182,6 +1249,8 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             "description": row.get("description"),
             "price": item["price"],
             "quantity": row.get("quantity"),
+            "original_quantity": row.get("original_quantity", row.get("quantity")),
+            "unit_price": row.get("unit_price"),
             "unit": item["unit"],
             "spend_eur": item["spend_eur"],
             "source": row.get("source") or "rows",
@@ -1230,6 +1299,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
     summary = {
         "product": product_needle or "prodotto",
         "unit": dominant_unit,
+        "unit_tie_break": UNIT_TIE_BREAK,
         "initial_price": dated_all[0]["price"],
         "initial_date": dated_all[0].get("date"),
         "average_price": round(sum(point["price"] for point in comparable_points) / len(comparable_points), 4),
@@ -1257,6 +1327,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             identity["preview_comparison_unit"] = (
                 preview_dominant_unit if len(declared_uuids) == 1 else None
             )
+            identity["preview_unit_tie_break"] = UNIT_TIE_BREAK
     return {
         "query": product_needle,
         "summary": summary,
@@ -1386,24 +1457,20 @@ def _selector_preview_entry_map(
                 or finite_float(match.get("total_spend_eur")) is None
                 or not isinstance(canonical_name, str) or not canonical_name.strip()
                 or not isinstance(unit_value, str) or not unit_value.strip()
-                or state in {
-                    "suggested", "conflict", "rejected", "archived",
-                    "legacy_unknown", "provisional", "legacy", "unknown",
-                }
-                or match_identity.get("identity_state") in {"provisional", "legacy"}
-                or match_identity.get("product_status") in {"archived", "merged"}
+                or not _selector_identity_ok(match, uuid_value)
             ):
                 continue
             unit_value = unit_value.strip().lower()
             preview_uuids.add(uuid_value)
             entry_identity = {
                 "mode": identity_mode,
-                "state": state if state in {"confirmed", "auto_high"} else "confirmed",
-                "band": state if state in {"confirmed", "auto_high"} else "confirmed",
-                "match_status": state if state in {"confirmed", "auto_high"} else "confirmed",
+                # Stato reale validato dal gate: mai forzato.
+                "state": state,
+                "band": match_identity.get("band") or state,
+                "match_status": match_identity.get("match_status") or state,
                 "match_score": valid_match_score(match_identity.get("match_score")),
-                "identity_state": "confirmed",
-                "product_status": "active",
+                "identity_state": match_identity.get("identity_state"),
+                "product_status": match_identity.get("product_status"),
                 "reliable": False,
                 "would_be_reliable": True,
                 "would_include_in_on": False,
@@ -1466,9 +1533,7 @@ def _selector_preview_entry_map(
             unit_counts[entry["identity"]["_selector_unit"]] += entry.get("rows_count", 1)
     dominant_unit = None
     if len(preview_uuids) == 1 and unit_counts:
-        dominant_unit = next(
-            (unit for unit in preferred_units if unit in unit_counts), None
-        ) or max(sorted(unit_counts), key=lambda unit: unit_counts[unit])
+        dominant_unit = _dominant_unit(unit_counts, preferred=preferred_units)
     for entries in union.values():
         for entry in entries:
             identity = entry["identity"]
@@ -1949,9 +2014,10 @@ def _merge_selector_reports(
     """Unisce selettori multi-UUID/unità a occorrenze, senza match vuoti.
 
     Match validi solo con UUID canonico, unità singola coerente,
-    purchases intero positivo, media finita positiva e canonico non
-    vuoto; identity provisional/legacy/archived/suggested/conflict/
-    rejected scartata. Con ``occurrences`` l'unione è a occorrenze
+    purchases intero positivo, media finita positiva, canonico non
+    vuoto e gate identity stretto (confirmed/auto_high, identity_state
+    confirmed, prodotto attivo; mixed/senza identity mai forzati).
+    Con ``occurrences`` l'unione è a occorrenze
     (stesso report non raddoppia); senza, match identici deduplicati e
     match diversi sommati solo se non identici (limite dichiarato).
     """
@@ -1979,17 +2045,10 @@ def _merge_selector_reports(
                 }
                 if normalized_units != {unit_value}:
                     continue
-            identity = match.get("identity") if isinstance(match.get("identity"), dict) else {}
-            if identity.get("state") in {
-                "suggested", "conflict", "rejected", "archived",
-                "legacy_unknown", "provisional", "legacy", "unknown",
-            }:
-                continue
-            if identity.get("identity_state") in {"provisional", "legacy"}:
-                continue
             if (
                 uuid_value is None or type(purchases) is not int or purchases <= 0
                 or avg is None or avg <= 0 or spend is None or not canonical_name
+                or not _selector_identity_ok(match, uuid_value)
             ):
                 continue
             grouped.setdefault((uuid_value, unit_value), []).append(match)
@@ -2015,6 +2074,8 @@ def _merge_selector_reports(
                 key = tuple(key_raw) if isinstance(key_raw, list) else (str(key_raw),)
                 per_match.setdefault(key, []).append({
                     "key": list(key), "price": price,
+                    "quantity": occurrence.get("quantity"),
+                    "unit_price": occurrence.get("unit_price"),
                     "spend_eur": finite_float(occurrence.get("spend_eur")) or 0,
                 })
             for key, values in per_match.items():
@@ -2067,6 +2128,7 @@ def _merge_selector_reports(
         identity["exclusion_reason"] = (
             "identity_multiple_candidates" if label == "identity_multiple_candidates" else None
         )
+        identity["would_be_reliable"] = True
         identity["would_include_in_on"] = label == "identity_preview"
         matches.append({
             "canonical_name": first.get("canonical_name"),
@@ -2109,6 +2171,13 @@ def _merge_selector_reports(
     )
     entries = [entry for values in entry_map.values() for entry in values]
     selector_uuids = sorted({uuid for uuid, _unit in grouped})
+    # Singolo UUID, più unità: preview unit dominante per purchases
+    # (tie unità asc dichiarato), non la prima unità alfabetica.
+    preview_unit_counts: Counter = Counter()
+    if len(selector_uuids) == 1:
+        for match in matches:
+            preview_unit_counts[match["unit"]] += match["purchases"]
+    preview_unit = _dominant_unit(preview_unit_counts)
     identity = {
         **(report.get("identity") or {}),
         **reliability_summary(entries, mode=mode),
@@ -2118,8 +2187,10 @@ def _merge_selector_reports(
         ),
         "preview_product_uuids": selector_uuids if mode == "shadow" else [],
         "preview_comparison_unit": (
-            matches[0]["unit"] if mode == "shadow" and len(selector_uuids) == 1 and matches else None
+            preview_unit if mode == "shadow" and len(selector_uuids) == 1 else None
         ),
+        "preview_unit_tie_break": UNIT_TIE_BREAK,
+        "preview_unit_counts": dict(sorted(preview_unit_counts.items())),
         "exclusion_reason": "identity_multiple_candidates" if len(selector_uuids) > 1 or mode == "on" else None,
         "label": "identity_multiple_candidates" if len(selector_uuids) > 1 or mode == "on" else "identity_preview",
         "excluded_points_total": meta["excluded_points_total"],
@@ -2214,6 +2285,12 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
         # 2) Sempre unisci la cache PC, con tetto dichiarato.
         cached_page = cached_row_search(db, search_query, limit=ASK_CACHE_LIMIT)
         cached_items = cached_page.get("items") if isinstance(cached_page, dict) else cached_page
+        external_preview_rows: list[dict[str, Any]] = []
+        if identity_mode == "shadow" and isinstance(cached_page, dict):
+            external_preview_rows.extend(
+                {**block_unusable_contract(_map_cache_item(item, source="sqlite-cache")), "preview_only": True}
+                for item in cached_page.get("identity_preview_results") or []
+            )
         cache_total = cached_page.get("total") if isinstance(cached_page, dict) else None
         cache_truncated = bool(isinstance(cache_total, int) and cache_total > len(cached_items or []))
         for item in cached_items or []:
@@ -2238,6 +2315,11 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
             if central.get("message") and not central.get("items"):
                 central_error = str(central["message"])
             central_seen: Counter = Counter(_row_key(r) for r in all_rows)
+            if identity_mode == "shadow":
+                external_preview_rows.extend(
+                    {**block_unusable_contract(_map_cache_item(item, source="supabase")), "preview_only": True}
+                    for item in central.get("identity_preview_results") or []
+                )
             for item in central.get("items") or []:
                 mapped = block_unusable_contract(_map_cache_item(item, source="supabase"))
                 key = _row_key(mapped)
@@ -2262,7 +2344,10 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
                 preview_rows, preview_meta = identity_preview_rows(db, search_query, role_name=role_name)
             except Exception:
                 preview_rows, preview_meta = [], {}
-            preview_rows = [mark_local_authoritative({**row, "preview_only": True}) for row in preview_rows]
+            preview_rows = [
+                *[mark_local_authoritative({**row, "preview_only": True}) for row in preview_rows],
+                *external_preview_rows,
+            ]
             known_counts: Counter = Counter(_row_key(row) for row in all_rows)
             deduped_preview = []
             for row in preview_rows:

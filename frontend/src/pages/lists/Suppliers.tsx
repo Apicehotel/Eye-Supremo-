@@ -68,6 +68,16 @@ export function Suppliers() {
     try {const result=await eyeApi<any>(`/central/suppliers/${encodeURIComponent(id)}`, {signal:request.signal}); if(request.current())setDetail(result);}
     catch(error:any){if(request.current())setDetail({error:error.message});}
   };
+  useEffect(() => {
+    if (!detail && !invoiceDetail) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (invoiceDetail) setInvoiceDetail(undefined);
+      else { setDetail(undefined); setSelectedSupplierId(undefined); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detail, invoiceDetail]);
   const openInvoiceDetail = async (sourceHash: string) => {
     const request=invoiceRequests.start();
     try {const result=await eyeApi<any>(`/central/invoices/${encodeURIComponent(sourceHash)}`, {signal:request.signal});if(request.current())setInvoiceDetail(result);}
@@ -114,7 +124,7 @@ export function Suppliers() {
                 {visibleItems.map((s) => (
                   <Fragment key={s.id}>
                     <tr onClick={() => openDetail(s.id)} style={{ cursor: "pointer" }} title="Apri dettaglio fornitore">
-                      <td data-label="Fornitore"><b>{s.ragione_sociale}</b></td>
+                      <td data-label="Fornitore"><button type="button" className="link-button" aria-label={`Apri dettaglio fornitore ${s.ragione_sociale}${s.partita_iva ? `, partita IVA ${s.partita_iva}` : ""}`} onClick={(event) => { event.stopPropagation(); openDetail(s.id); }}><b>{s.ragione_sociale}</b></button></td>
                       <td data-label="Partita IVA">{s.partita_iva || "—"}</td>
                       <td data-label="Codice fiscale">{s.codice_fiscale || "—"}</td>
                       <td data-label="Fatture">{s.invoice_count ?? "—"}</td>
@@ -138,7 +148,7 @@ export function Suppliers() {
                           <p><b>Sconti:</b> non presenti come campo strutturato nelle fatture importate. Le righe e i totali originali restano consultabili qui sotto.</p>
                           <details className="supplier-extras-details" open><summary><b>Costi extra</b> · carburante, accise, trasporto, sconti, resi, servizi, righe a 0 €</summary>{detail.supplier?.ragione_sociale && <SupplierExtras supplier={detail.supplier.ragione_sociale} />}</details>
                           <details className="supplier-orders-details"><summary><b>Ordini</b> · articoli, consegne, prezzi, fatture, verifiche</summary>{detail.supplier?.ragione_sociale && <SupplierOrders supplier={detail.supplier.ragione_sociale} />}</details>
-                          {detail.invoices?.length ? <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Destinazione</th><th>Imponibile</th><th>Totale</th></tr></thead><tbody>{detail.invoices.map((i: any) => <tr key={i.id} onClick={() => openInvoiceDetail(i.source_hash)} style={{ cursor: "pointer" }} title="Apri dettaglio fattura"><td>{shortDate(i.invoice_date)}</td><td><b>{i.invoice_number}</b></td><td>{i.destination_hotel || "—"}</td><td>{euro(Number(i.taxable || 0))}</td><td>{euro(Number(i.total || 0))}</td></tr>)}</tbody></table></div> : <p>Nessuna fattura collegata.</p>}
+                          {detail.invoices?.length ? <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Destinazione</th><th>Imponibile</th><th>Totale</th></tr></thead><tbody>{detail.invoices.map((i: any) => <tr key={i.id} onClick={() => openInvoiceDetail(i.source_hash)} style={{ cursor: "pointer" }} title="Apri dettaglio fattura"><td>{shortDate(i.invoice_date)}</td><td><button type="button" className="link-button" aria-label={`Apri dettaglio fattura ${i.invoice_number}, fornitore ${detail.supplier?.ragione_sociale || "non dichiarato"}`} onClick={(event) => { event.stopPropagation(); openInvoiceDetail(i.source_hash); }}><b>{i.invoice_number}</b></button></td><td>{i.destination_hotel || "—"}</td><td>{euro(Number(i.taxable || 0))}</td><td>{euro(Number(i.total || 0))}</td></tr>)}</tbody></table></div> : <p>Nessuna fattura collegata.</p>}
                           {invoiceDetail && <article className="panel detail-panel detail-preview-panel">
                             {invoiceDetail.error ? <Empty title="Dettaglio fattura non disponibile" text={invoiceDetail.error} /> : <>
                               <div className="panel-title"><h3>Anteprima · Fattura {invoiceDetail.invoice_number || ""}</h3><button className="secondary-btn preview-close" aria-label="Chiudi fattura" title="Chiudi fattura" onClick={() => setInvoiceDetail(undefined)}>×</button></div>

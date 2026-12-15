@@ -253,13 +253,13 @@ def test_ask_selector_uuid_unit_and_dedupe_and_cap_totals():
     assert merged_matches[(uuid_a, "pz")]["purchases"] == 1
     assert merged_matches[(uuid_a, "pz")]["avg_price"] == 10.0
     assert merged_matches[(uuid_a, "pz")]["total_spend_eur"] == 10.0
-    # Chiave occorrenza minima: rappresentazioni diverse della stessa riga
-    # (quantità/codice presenti solo da un lato) non duplicano; linee
-    # identiche distinte restano per conteggio occorrenze.
+    # Codice fornitore diverso non duplica; quantità/prezzo distinguono
+    # occorrenze a pari spesa (2x5 != 1x10), linee identiche per conteggio.
     base = {"supplier": "A", "invoice": "1", "date": "2026-01-01",
             "description": "Prodotto", "quantity": 1, "unit": "pz",
             "unit_price": 10, "row_total": 10, "supplier_code": "X1"}
-    assert _row_key(base) == _row_key({**base, "quantity": 2, "supplier_code": "X2"})
+    assert _row_key(base) == _row_key({**base, "supplier_code": "X2"})
+    assert _row_key(base) != _row_key({**base, "quantity": 2, "unit_price": 5})
     assert _row_key(base) != _row_key({**base, "row_total": 20})
     # Cap esclusi: totali reali oltre cap da sorgenti distinte.
     def selector_report(prefix, total):

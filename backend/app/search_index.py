@@ -14,6 +14,7 @@ from .product_identity_integration import (
     load_row_identities,
     mark_local_authoritative,
     row_identity_payload,
+    supplier_occurrence_key,
 )
 from .eye_services import role_exclusions, row_visible_to_role
 from .product_taxonomy import (
@@ -32,11 +33,15 @@ STOPWORDS = set(QUESTION_FILLERS) | {
 
 
 def _diversify_by_supplier(records: list[dict], *, supplier_key: str = "supplier") -> list[dict]:
-    """Interleave per fornitore in O(n), senza pop(0) quadratico."""
+    """Interleave per fornitore in O(n), senza pop(0) quadratico.
+
+    Chiave senza forma societaria suffisso: «Rossi SNC» e «Rossi e C.
+    S.n.c.» sono lo stesso blocco, non due fornitori diversificati.
+    """
     buckets: dict[str, deque] = {}
     order: list[str] = []
     for row in records:
-        key = str(row.get(supplier_key) or "—")
+        key = supplier_occurrence_key(row.get(supplier_key)) or "—"
         if key not in buckets:
             buckets[key] = deque()
             order.append(key)
@@ -686,7 +691,13 @@ def invoice_search_page(
             bucket["row_total"] += finite_float(record.get("row_total")) or 0
             bucket["quantity"] += finite_float(record.get("quantity")) or 0
             supplier = str(record.get("supplier") or "—")
-            bucket["suppliers"][supplier] = bucket["suppliers"].get(supplier, 0) + 1
+            # Conteggi/blocchi per fornitore senza forma legale suffisso;
+            # nome esposto = prima forma incontrata nel bucket.
+            skey = supplier_occurrence_key(supplier) or "—"
+            entry = bucket["suppliers"].setdefault(
+                skey, {"supplier": supplier, "rows": 0}
+            )
+            entry["rows"] += 1
 
     def summary(bucket: dict) -> dict:
         return {
@@ -697,10 +708,10 @@ def invoice_search_page(
         }
 
     def breakdown(bucket: dict) -> list[dict]:
-        return [
-            {"supplier": name, "rows": count}
-            for name, count in sorted(bucket["suppliers"].items(), key=lambda item: (-item[1], item[0].lower()))
-        ]
+        return sorted(
+            (dict(entry) for entry in bucket["suppliers"].values()),
+            key=lambda entry: (-entry["rows"], entry["supplier"].lower()),
+        )
 
     suppliers = breakdown(totals["all"])
     suppliers_reliable = breakdown(totals["reliable"])
@@ -796,8 +807,8 @@ def invoice_search_page(
         "supplier_count_all": len(suppliers),
         "supplier_count_reliable": len(suppliers_reliable),
         "supplier_count_unverified": len(breakdown(totals["unverified"])),
-        "supplier_count_would_be_reliable": len(set(totals["would_be"]["suppliers"]) | {str(r.get("supplier") or "—") for r in preview_would_be}),
-        "supplier_count_would_include": len(set(totals["would_include"]["suppliers"]) | {str(r.get("supplier") or "—") for r in preview_would_include}),
+        "supplier_count_would_be_reliable": len(set(totals["would_be"]["suppliers"]) | {supplier_occurrence_key(r.get("supplier")) or "—" for r in preview_would_be}),
+        "supplier_count_would_include": len(set(totals["would_include"]["suppliers"]) | {supplier_occurrence_key(r.get("supplier")) or "—" for r in preview_would_include}),
         "engine": "fts5+rapidfuzz",
         "scope": "full-archive-unlimited-legacy-plus-identity-candidate-caps-declared",
         "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,

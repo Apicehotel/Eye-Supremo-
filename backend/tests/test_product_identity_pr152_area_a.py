@@ -351,7 +351,7 @@ def test_router_central_online_propagates_identity_counts(db, client, monkeypatc
     set_product_identity_mode(db, "shadow")
     db.commit()
 
-    async def fake_central(query, limit=50):
+    async def fake_central(query, limit=50, offset=0):
         return {
             "enabled": True,
             "items": _online_items(product_uuid, producer_mode="shadow"),
@@ -544,6 +544,10 @@ def test_slim_selector_strict_gate_and_report_preview_only():
         "purchases": 1, "observations": 1, "avg_price": 10.0,
         "unit": "pz", "units": ["pz"], "total_spend_eur": 10.0,
         "absolute_spend_eur": 10.0, "label": "identity_preview",
+        "identity": {"state": "confirmed", "identity_state": "confirmed",
+                     "product_status": "active", "product_uuid": product_uuid,
+                     "reliable": True, "would_be_reliable": True,
+                     "would_include_in_on": True},
     }
     bogus = [
         {**valid, "canonical_name": "  "},

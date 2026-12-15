@@ -30,7 +30,11 @@ from ..product_identity_integration import (
     row_identity_payload,
     tracking_payload,
 )
-from ..product_taxonomy import is_catalog_product, is_product_search_match, merge_product_catalog, search_terms
+from ..product_taxonomy import (
+    FAMILY_EXCLUDED_TOKENS, MATERIALS, PRODUCT_FAMILY_ALIASES,
+    exact_phrases, is_catalog_product, is_non_product_query,
+    is_product_search_match, merge_product_catalog, search_terms,
+)
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api")
@@ -85,6 +89,48 @@ def suppliers(q: str = "", skip: int = 0, limit: int = Query(50, le=200), db: Se
 @router.post("/suppliers", response_model=SupplierOut)
 def add_supplier(payload: SupplierIn, db: Session = Depends(get_db)):
     item = Supplier(**payload.model_dump()); db.add(item); audit(db, "supplier.created", f"Fornitore {item.ragione_sociale} creato"); db.commit(); db.refresh(item); return item
+
+
+def _catalog_match_context(q: str):
+    """Contesto match catalogo calcolato una volta per pool/pagina.
+
+    Fast-path esatto: tutti i token query sono parole intere del nome e
+    la query non è frase esatta/materiale/famiglia speciale/servizio.
+    In quel caso ``is_product_search_match`` è certamente vero (salvo
+    esclusioni famiglia, replicate qui); tutto il resto ricade sulla
+    tassonomia completa. Evita di ri-estrarre la query 20.000 volte.
+    """
+    query_norm = normalize_text(q or "").strip()
+    tokens = tuple(query_norm.split())
+    excluded: list[set[str]] = []
+    for family, words in FAMILY_EXCLUDED_TOKENS.items():
+        if any(token in family for token in tokens):
+            excluded.append({
+                word for word in words
+                if not any(word[:6] == token[:6] for token in tokens)
+            })
+    fast = bool(
+        tokens
+        and not exact_phrases(q or "")
+        and not is_non_product_query(query_norm)
+        and query_norm not in PRODUCT_FAMILY_ALIASES
+        and query_norm not in MATERIALS
+        and query_norm != "conf extra"
+    )
+    return query_norm, tokens, excluded, fast
+
+
+def _catalog_name_matches(name: str, q: str, *, context=None, normalized_name: str | None = None) -> bool:
+    if not str(q or "").strip():
+        return True
+    query_norm, tokens, excluded, fast = context or _catalog_match_context(q)
+    if fast:
+        name_tokens = set((normalized_name or normalize_text(name or "")).split())
+        if all(token in name_tokens for token in tokens) and not any(
+            name_tokens & words for words in excluded
+        ):
+            return True
+    return is_product_search_match(name, q)
 
 
 def _typo_match(query: str, name: str) -> bool:
@@ -151,6 +197,57 @@ def _product_rows_by_id(db: Session) -> dict[int, SimpleNamespace]:
     }
 
 
+def _product_rows_targeted(
+    db: Session, *, ids=(), uuids=(), normalized_names=(), exact_names=(),
+) -> dict[int, SimpleNamespace]:
+    """Righe prodotto leggere solo per id/UUID/nomi richiesti (+ merged).
+
+    Il catalogo pagina 50 su 20.000 prodotti non deve materializzare
+    tutto il catalogo a ogni batch: gli indici su uuid/nome_normalizzato
+    e la chiusura merged a blocchi bastano per attribuzione/conflitti.
+    """
+    by_id: dict[int, SimpleNamespace] = {}
+    columns = (
+        Product.id, Product.uuid, Product.nome_canonico, Product.nome_normalizzato,
+        Product.status, Product.merged_into_id, Product.identity_state, Product.source,
+    )
+
+    def add_rows(rows):
+        for row in rows:
+            by_id[int(row.id)] = SimpleNamespace(
+                id=int(row.id), uuid=row.uuid, nome_canonico=row.nome_canonico,
+                nome_normalizzato=row.nome_normalizzato, status=row.status,
+                merged_into_id=row.merged_into_id, identity_state=row.identity_state,
+                source=row.source,
+            )
+
+    def fetch(column, values):
+        unique = list(dict.fromkeys(values))
+        for index in range(0, len(unique), 500):
+            chunk = unique[index:index + 500]
+            if chunk:
+                add_rows(db.execute(select(*columns).where(column.in_(chunk))).all())
+
+    fetch(Product.id, [int(value) for value in ids if value])
+    fetch(Product.uuid, [str(value) for value in uuids if value])
+    fetch(Product.nome_normalizzato, [value for value in normalized_names if value])
+    fetch(Product.nome_canonico, [value for value in exact_names if value])
+    fetch(func.lower(Product.nome_canonico), [value for value in normalized_names if value])
+    while True:
+        missing = sorted({
+            int(product.merged_into_id) for product in by_id.values()
+            if product.status == "merged" and product.merged_into_id
+            and int(product.merged_into_id) not in by_id
+        })
+        if not missing:
+            break
+        before = len(by_id)
+        fetch(Product.id, missing)
+        if len(by_id) == before:
+            break
+    return by_id
+
+
 def _resolve_product_row(product, by_id: dict[int, SimpleNamespace]):
     seen: set[int] = set()
     current = product
@@ -192,32 +289,19 @@ def _batch_local_products(db: Session, items: list) -> list:
     """
     if not items:
         return []
-    by_id = _product_rows_by_id(db)
-    by_uuid = {product.uuid: product for product in by_id.values() if product.uuid}
-    canonical_active: dict[str, set[int]] = {}
-    canonical_all: dict[str, set[int]] = {}
-    for product in by_id.values():
-        resolved = _resolve_product_row(product, by_id)
-        if resolved is None or resolved.status not in {"active", "archived"}:
-            continue
-        for name in {product.nome_normalizzato, normalize_text(product.nome_canonico or "")}:
-            if not name:
-                continue
-            # Attivi + archiviati: l'archiviato filtrato dal catalogo non
-            # sblocca attribuzione/fusione per nome sull'attivo.
-            canonical_all.setdefault(name, set()).add(resolved.id)
-            if resolved.status == "active" and product.status == "active":
-                canonical_active.setdefault(name, set()).add(resolved.id)
     names_needed = {
         normalize_text(str(name))
         for item in items if isinstance(item, dict)
         for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
         if name
     }
-    alias_active: dict[str, set[int]] = {}
-    alias_confirmed: dict[str, set[int]] = {}
-    alias_archived: dict[str, set[int]] = {}
-    alias_rejected: dict[str, set[int]] = {}
+    raw_names = {
+        str(name)
+        for item in items if isinstance(item, dict)
+        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
+        if name
+    }
+    alias_rows: list[tuple[str, int, str]] = []
     if names_needed:
         today = date.today()
         for normalized, product_id, valid_from, valid_to, status in db.execute(
@@ -236,82 +320,147 @@ def _batch_local_products(db: Session, items: list) -> list:
                 continue
             if valid_to and valid_to < today:
                 continue
-            resolved = _resolve_product_row(by_id.get(int(product_id)), by_id)
-            if resolved is None:
+            alias_rows.append((normalized, int(product_id), status))
+    by_id = _product_rows_targeted(
+        db,
+        ids=[
+            *(item.get("_identity_product_id") for item in items if isinstance(item, dict)),
+            *(product_id for _name, product_id, _status in alias_rows),
+        ],
+        uuids=[
+            item.get("product_uuid") or item.get("uuid")
+            for item in items if isinstance(item, dict)
+        ],
+        normalized_names=names_needed,
+        exact_names=raw_names,
+    )
+    by_uuid = {product.uuid: product for product in by_id.values() if product.uuid}
+    canonical_active: dict[str, set[int]] = {}
+    canonical_all: dict[str, set[int]] = {}
+    for product in by_id.values():
+        resolved = _resolve_product_row(product, by_id)
+        if resolved is None or resolved.status not in {"active", "archived"}:
+            continue
+        for name in {product.nome_normalizzato, normalize_text(product.nome_canonico or "")}:
+            if not name or name not in names_needed:
                 continue
-            if status == "rejected":
-                alias_rejected.setdefault(normalized, set()).add(resolved.id)
-                continue
-            alias_confirmed.setdefault(normalized, set()).add(resolved.id)
-            if resolved.status == "active":
-                alias_active.setdefault(normalized, set()).add(resolved.id)
-            elif resolved.status == "archived":
-                alias_archived.setdefault(normalized, set()).add(resolved.id)
+            # Attivi + archiviati: l'archiviato filtrato dal catalogo non
+            # sblocca attribuzione/fusione per nome sull'attivo.
+            canonical_all.setdefault(name, set()).add(resolved.id)
+            if resolved.status == "active" and product.status == "active":
+                canonical_active.setdefault(name, set()).add(resolved.id)
+    alias_active: dict[str, set[int]] = {}
+    alias_confirmed: dict[str, set[int]] = {}
+    alias_archived: dict[str, set[int]] = {}
+    alias_rejected: dict[str, set[int]] = {}
+    for normalized, product_id, status in alias_rows:
+        resolved = _resolve_product_row(by_id.get(product_id), by_id)
+        if resolved is None:
+            continue
+        if status == "rejected":
+            alias_rejected.setdefault(normalized, set()).add(resolved.id)
+            continue
+        alias_confirmed.setdefault(normalized, set()).add(resolved.id)
+        if resolved.status == "active":
+            alias_active.setdefault(normalized, set()).add(resolved.id)
+        elif resolved.status == "archived":
+            alias_archived.setdefault(normalized, set()).add(resolved.id)
 
-    def alias_conflict(normalized: str, candidate_id: int | None = None) -> bool:
-        """Conflitto alias globale che blocca attribuzione/statistiche.
+    def alias_conflict(normalized: str, candidate_id: int) -> bool:
+        """Conflitto alias globale rispetto a *questa* identità.
 
         Confermato verso altra identità (archiviata inclusa) o rejected
-        verso il candidato stesso bloccano. Rejected verso *altra*
-        identità da solo non blocca e soprattutto non sblocca
-        un'omonimia canonica attivo/archiviato.
+        verso il candidato stesso bloccano attribuzione/statistiche,
+        anche se l'alias è solo uno dei ``canonical_names`` di una voce
+        con UUID attivo diverso. Rejected verso altra identità non
+        blocca il candidato pulito.
         """
         confirmed = alias_confirmed.get(normalized, set())
         rejected = alias_rejected.get(normalized, set())
-        candidates = set(canonical_active.get(normalized, set())) | set(alias_active.get(normalized, set()))
-        if candidate_id is not None:
-            candidates = {int(candidate_id)}
-        if len(confirmed) > 1:
-            return True
-        if confirmed and candidates and not confirmed.issubset(candidates):
-            return True
-        if alias_archived.get(normalized) and candidates:
-            return True
-        if rejected & candidates:
-            return True
-        return False
+        return bool(
+            confirmed - {int(candidate_id)}
+            or int(candidate_id) in rejected
+        )
 
-    conflict_names = {name for name in names_needed if alias_conflict(name)}
-
-    def resolve_name(name: str):
-        normalized = normalize_text(name)
+    def resolve_name(normalized: str):
         if len(canonical_all.get(normalized, set())) > 1:
-            return None
-        if normalized in conflict_names:
             return None
         candidates = canonical_active.get(normalized, set())
         if len(candidates) != 1:
             candidates = alias_active.get(normalized, set())
-        if len(candidates) == 1 and alias_conflict(normalized, next(iter(candidates))):
+        if len(candidates) != 1:
             return None
-        return by_id[next(iter(candidates))] if len(candidates) == 1 else None
+        candidate_id = next(iter(candidates))
+        if alias_conflict(normalized, candidate_id):
+            return None
+        return by_id[candidate_id]
 
     # Conteggio nomi su TUTTE le voci del pool (UUID, senza UUID,
     # archiviate incluse): una voce senza UUID omonima di una con UUID
     # non viene attribuita/fusa per nome, e filtrare l'archiviata dopo
     # questa marcatura non la sblocca.
     pool_name_items: dict[str, set[int]] = {}
+    item_names_list: list[set[str]] = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
+            item_names_list.append(set())
             continue
         names = {
             normalize_text(str(name))
             for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
             if name
         }
+        names.discard("")
+        item_names_list.append(names)
         for name in names:
-            if name:
-                pool_name_items.setdefault(name, set()).add(index)
-    for item in items:
+            pool_name_items.setdefault(name, set()).add(index)
+
+    out = []
+    for item, item_names in zip(items, item_names_list):
         if not isinstance(item, dict):
+            out.append(None)
             continue
         primary = normalize_text(str(item.get("nome_canonico") or ""))
-        item_names = {
-            normalize_text(str(name))
-            for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]
-            if name
-        }
-        if item_names & conflict_names or item.get("_identity_alias_conflict"):
+        explicit = None
+        explicit_unknown = False
+        if item.get("_identity_product_id"):
+            explicit = _resolve_product_row(
+                by_id.get(int(item["_identity_product_id"])), by_id
+            )
+            explicit_unknown = explicit is None
+        elif item.get("product_uuid") or item.get("uuid"):
+            product = by_uuid.get(str(item.get("product_uuid") or item.get("uuid")))
+            explicit = _resolve_product_row(product, by_id) if product is not None else None
+            explicit_unknown = explicit is None
+        inferred: dict[int, SimpleNamespace] = {}
+        primary_candidate = None
+        if explicit is None and not explicit_unknown:
+            for normalized in item_names:
+                if len(pool_name_items.get(normalized, set())) > 1:
+                    continue
+                product = resolve_name(normalized)
+                if product is not None:
+                    inferred[product.id] = product
+                    if normalized == primary:
+                        primary_candidate = product
+        identity_id = (
+            explicit.id if explicit is not None
+            else primary_candidate.id if primary_candidate is not None
+            else next(iter(inferred)) if len(inferred) == 1
+            else None
+        )
+        conflict = bool(item.get("_identity_alias_conflict"))
+        for normalized in item_names:
+            confirmed = alias_confirmed.get(normalized, set())
+            rejected = alias_rejected.get(normalized, set())
+            if identity_id is not None:
+                if alias_conflict(normalized, identity_id):
+                    conflict = True
+            elif confirmed or (rejected and normalized == primary):
+                # Alias globale verso archiviato/altra identità su una
+                # voce non attribuibile: dichiarato, mai statistiche.
+                conflict = True
+        if conflict:
             item["canonical_name_ambiguous"] = True
             item["alias_conflict"] = True
             item["identity_ambiguous"] = True
@@ -320,55 +469,20 @@ def _batch_local_products(db: Session, items: list) -> list:
             or len(canonical_all.get(primary, set())) > 1
         ):
             item["canonical_name_ambiguous"] = True
-    out = []
-    for item in items:
-        if not isinstance(item, dict):
-            out.append(None)
-            continue
-        if (
-            not (item.get("product_uuid") or item.get("uuid") or item.get("_identity_product_id"))
-            and item.get("canonical_name_ambiguous")
-        ):
-            out.append(None)
-            continue
-        product_id = item.get("_identity_product_id")
-        if product_id:
-            resolved = _resolve_product_row(by_id.get(int(product_id)), by_id)
-            if item.get("alias_conflict") and resolved is not None and resolved.status == "active":
-                out.append(None)
-            else:
-                out.append(resolved)
-            continue
-        uuid = item.get("product_uuid") or item.get("uuid")
-        if uuid:
-            product = by_uuid.get(str(uuid))
-            # UUID centrale sconosciuto: mai ricadere sul nome. Alias
-            # globale in conflitto: niente attribuzione/statistiche
-            # all'attivo, ambiguous dichiarato (archiviato resta per
-            # essere filtrato in on).
-            resolved = _resolve_product_row(product, by_id) if product is not None else None
-            if item.get("alias_conflict") and resolved is not None and resolved.status == "active":
-                out.append(None)
-            else:
-                out.append(resolved)
-            continue
-        candidates: dict[int, SimpleNamespace] = {}
-        for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
-            if not name:
-                continue
-            normalized = normalize_text(str(name))
-            # Nome sorgente condiviso da più voci/locali: non usarlo per
-            # attribuire questa voce a un prodotto.
-            if len(pool_name_items.get(normalized, set())) > 1:
-                continue
-            product = resolve_name(str(name))
-            if product is not None:
-                candidates[product.id] = product
-        if len(candidates) > 1:
+        if len(inferred) > 1:
             item["canonical_name_ambiguous"] = True
-        out.append(next(iter(candidates.values())) if len(candidates) == 1 else None)
+            item["identity_ambiguous"] = True
+        if explicit is not None:
+            # Archiviato resta per essere filtrato in on; attivo in
+            # conflitto alias perde attribuzione/statistiche.
+            out.append(None if conflict and explicit.status == "active" else explicit)
+        elif explicit_unknown:
+            out.append(None)
+        elif item.get("canonical_name_ambiguous") or len(inferred) != 1:
+            out.append(None)
+        else:
+            out.append(next(iter(inferred.values())))
     return out
-
 
 def _local_product_for_catalog_item(db: Session, item: dict):
     return _batch_local_products(db, [item])[0]
@@ -412,6 +526,7 @@ def _merge_central_catalog_items(pages: list[dict], q: str, *, typo: bool = Fals
     mentre la stessa occorrenza in pagine diverse è lo stesso articolo.
     """
     merged: dict[tuple[str, str, int], dict] = {}
+    match_context = _catalog_match_context(q)
     for page in pages:
         occurrence: dict[tuple[str, str], int] = {}
         for raw_item in page.get("items", []) or []:
@@ -423,7 +538,7 @@ def _merge_central_catalog_items(pages: list[dict], q: str, *, typo: bool = Fals
             if typo:
                 if not _typo_match(q, name):
                     continue
-            elif not is_product_search_match(name, q):
+            elif not _catalog_name_matches(name, q, context=match_context):
                 continue
             item = dict(raw_item)
             base_key = _central_catalog_key(item)
@@ -449,10 +564,10 @@ def _merge_central_catalog_items(pages: list[dict], q: str, *, typo: bool = Fals
     return list(merged.values())
 
 
-def _catalog_sort_key(item: dict, q: str) -> tuple:
+def _catalog_sort_key(item: dict, q: str, *, query_normalized: str | None = None) -> tuple:
     name = str(item.get("nome_canonico") or "")
-    normalized = normalize_text(name)
-    query = normalize_text(q)
+    normalized = item.get("_normalized_name") or normalize_text(name)
+    query = query_normalized if query_normalized is not None else normalize_text(q)
     if query and normalized == query:
         rank = 0
     elif query and normalized.startswith(query):
@@ -492,11 +607,10 @@ def _alias_catalog_items(
         and candidate["alias"].scope == "global"
         and candidate["alias"].supplier_id is None
     }
-    conflict_alias_names: set[str] = set()
+    conflict_candidate_ids: set[int] = set()
     if alias_names:
-        by_id = _product_rows_by_id(db)
         today = date.today()
-        evidence: dict[str, dict[str, set[int]]] = {}
+        evidence_rows = []
         for normalized, product_id, valid_from, valid_to, status in db.execute(
             select(
                 ProductAlias.normalized, ProductAlias.product_id,
@@ -510,7 +624,13 @@ def _alias_catalog_items(
         ).all():
             if (valid_from and valid_from > today) or (valid_to and valid_to < today):
                 continue
-            resolved = _resolve_product_row(by_id.get(int(product_id)), by_id)
+            evidence_rows.append((normalized, int(product_id), status))
+        by_id = _product_rows_targeted(
+            db, ids=[product_id for _name, product_id, _status in evidence_rows]
+        )
+        evidence: dict[str, dict[str, set[int]]] = {}
+        for normalized, product_id, status in evidence_rows:
+            resolved = _resolve_product_row(by_id.get(product_id), by_id)
             if resolved is None:
                 continue
             evidence.setdefault(normalized, {"confirmed": set(), "rejected": set()})[status].add(resolved.id)
@@ -521,8 +641,10 @@ def _alias_catalog_items(
             product = candidate["product"]
             confirmed = evidence[alias.normalized]["confirmed"]
             rejected = evidence[alias.normalized]["rejected"]
-            if len(confirmed) > 1 or (confirmed and product.id not in confirmed) or product.id in rejected:
-                conflict_alias_names.add(alias.normalized)
+            # Conflitto per candidato, non per nome: il target confermato
+            # pulito non viene bloccato dal candidato diverso omonimo.
+            if confirmed - {product.id} or product.id in rejected:
+                conflict_candidate_ids.add(product.id)
     items = []
     seen = set(existing_uuids)
     for candidate in candidates:
@@ -532,7 +654,7 @@ def _alias_catalog_items(
         if not is_catalog_product(product.nome_canonico):
             continue
         alias = candidate.get("alias")
-        conflict = bool(alias is not None and alias.normalized in conflict_alias_names)
+        conflict = bool(alias is not None and product.id in conflict_candidate_ids)
         items.append({
             **ProductOut.model_validate(product).model_dump(),
             "nome_canonico": product.nome_canonico,
@@ -705,6 +827,9 @@ def _dedupe_catalog_pool(db: Session, pool: list[dict]) -> list[dict]:
         for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
             if name and name not in names:
                 names.append(name)
+        for flag in ("_identity_alias_conflict", "alias_conflict", "canonical_name_ambiguous", "identity_ambiguous"):
+            if item.get(flag):
+                existing[flag] = True
         # Preferisci la voce alias/codice (search_reason) come rappresentante.
         if item.get("_identity_search_reason") and not existing.get("_identity_search_reason"):
             merged_names = list(names)
@@ -847,6 +972,9 @@ def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_cand
                 for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
                     if name and name not in names:
                         names.append(name)
+                for flag in ("alias_conflict", "canonical_name_ambiguous", "identity_ambiguous"):
+                    if item.get(flag):
+                        existing[flag] = True
                 continue
             if uuid:
                 by_uuid[uuid] = item
@@ -864,6 +992,9 @@ async def products(
     limit = max(1, int(limit or 50))
     mode = get_product_identity_mode(db)
 
+    fetch_limit = min(2000, max(skip + limit, 200))
+    alias_fetch_limit = min(2000, max(100, skip + limit))
+
     def wrap(items, *, total, source, fetch_truncated=False, central_total=None, alias_meta=None):
         if not meta:
             return items
@@ -873,19 +1004,40 @@ async def products(
             or alias_meta.get("identity_candidate_scan_truncated")
         )
         truncated = bool(fetch_truncated or alias_truncated)
+        total = int(total)
+        returned = len(items)
+        # Lo shaping legacy può raggruppare la pagina: il pool consumato
+        # è limit (o il resto del pool), non solo le voci restituite.
+        consumed = max(returned, min(limit, max(total - skip, 0)))
+        has_more_known = skip + consumed < total
+        # Oltre la fine del pool noto: has_more è falso; se il fetch era
+        # troncato resta solo l'incertezza dichiarata, non un invito a
+        # paginare all'infinito sulla stessa fonte cappata.
+        has_more_unknown = bool(truncated and not has_more_known)
+        max_reachable = (
+            fetch_limit + (alias_fetch_limit if mode == "on" and q.strip() else 0)
+            if source.startswith("central") else None
+        )
         return {
             "items": items,
             # total = pool noto dopo dedupe/filtri, non necessariamente
             # totale remoto: troncamento dichiarato a parte.
-            "total": int(total),
-            "pool_total": int(total),
-            "returned": len(items),
+            "total": total,
+            "pool_total": total,
+            "returned": returned,
             "skip": skip,
             "limit": limit,
+            "page_start": skip + 1 if returned else None,
+            "page_end": skip + consumed if returned else None,
+            "pool_consumed": consumed,
+            "offset_beyond_pool": bool(skip >= total and (total or skip)),
             "mode": mode,
             "source": source,
-            # Il centrale non ha offset remoto: pool cappato a fetch_limit.
+            # Il centrale non ha offset remoto: pool cappato per termine,
+            # più candidati alias locali cappati a parte (pool misto).
             "fetch_limit": fetch_limit,
+            "fetch_limit_per_term": fetch_limit,
+            "alias_fetch_limit": alias_fetch_limit if mode == "on" and q.strip() else None,
             "fetch_truncated": bool(fetch_truncated),
             "alias_candidates_truncated": alias_truncated,
             "alias_candidate_meta": alias_meta or None,
@@ -893,18 +1045,27 @@ async def products(
             "total_truncated": truncated,
             "total_is_pool": True,
             "central_total": central_total,
+            "central_total_basis": (
+                "first_term_total_not_merged_pool" if central_total is not None else None
+            ),
             "total_basis": (
                 "pool_after_dedupe_before_page_shape" if mode == "on"
                 else "pool_before_legacy_page_grouping"
             ),
-            "has_more": skip + len(items) < int(total) or truncated,
-            "pagination_capped": bool(source.startswith("central") and fetch_limit >= 2000),
-            "max_reachable": 2000 if source.startswith("central") else None,
+            "has_more": has_more_known,
+            "has_more_known": has_more_known,
+            "has_more_unknown": has_more_unknown,
+            "next_skip": skip + consumed if has_more_known else None,
+            "pagination_capped": bool(
+                source.startswith("central")
+                and (truncated or skip + limit > (max_reachable or 0))
+            ),
+            "max_reachable": max_reachable,
+            "reachable_total": min(total, max_reachable) if max_reachable else total,
         }
     # Paginazione stabile: filtro + candidati alias + ordinamento
     # deterministico prima di skip/limit.
     # Margine per filtri (archiviati/catalogo) prima di skip/limit.
-    fetch_limit = min(2000, max(skip + limit, 200))
     try:
         terms = list(search_terms(q) if q.strip() else (q,))
         if len(q.split()) > 1:
@@ -948,14 +1109,15 @@ async def products(
             if mode == "on" and q.strip():
                 existing_uuids = {str(item.get("uuid") or item.get("product_uuid") or "") for item in pool}
                 alias_items = _alias_catalog_items(
-                    db, q, existing_uuids, max(100, skip + limit), meta_out=alias_meta,
+                    db, q, existing_uuids, alias_fetch_limit, meta_out=alias_meta,
                 )
                 for item in alias_items:
                     if normalize_text(str(item.get("nome_canonico") or "")) in archived_names:
                         item["canonical_name_ambiguous"] = True
                 pool = [*pool, *alias_items]
             pool = _dedupe_catalog_pool(db, pool)
-            pool.sort(key=lambda item: _catalog_sort_key(item, q))
+            query_normalized = normalize_text(q)
+            pool.sort(key=lambda item: _catalog_sort_key(item, q, query_normalized=query_normalized))
             page_items = pool[skip:skip + limit]
             shaped = _shape(page_items, q, db, add_alias_candidates=False)
             return wrap(
@@ -965,53 +1127,107 @@ async def products(
             )
     except Exception:  # noqa: BLE001 - si ripiega sull'archivio locale, ma lasciando traccia
         log.warning("Ricerca prodotti centrale fallita (q=%r), uso l'archivio locale", q, exc_info=True)
-    stmt = select(Product)
+    # Candidati locali leggeri (colonne indicizzate) per filtro/conteggio/
+    # ordinamento su 20k voci; il Product completo si carica solo per la
+    # pagina restituita. Niente tetto arbitrario prima del totale: il
+    # pre-filtro SQL + match esatto/tassonomia determinano il pool.
+    light_columns = (
+        Product.id, Product.uuid, Product.nome_canonico,
+        Product.nome_normalizzato, Product.status, Product.identity_state,
+        Product.source,
+    )
+
+    def light_products(stmt):
+        return [
+            SimpleNamespace(
+                id=int(row.id), uuid=row.uuid, nome_canonico=row.nome_canonico,
+                nome_normalizzato=row.nome_normalizzato, status=row.status,
+                identity_state=row.identity_state, source=row.source,
+            )
+            for row in db.execute(
+                stmt.order_by(Product.nome_normalizzato, Product.nome_canonico, Product.id)
+            ).all()
+        ]
+
+    stmt = select(*light_columns)
     if mode == "on":
         stmt = stmt.where(Product.status == "active")
     visible = visible_products_clause(db)
     if visible is not None:
         stmt = stmt.where(visible)
     if q.strip():
-        clauses = [Product.nome_canonico.ilike(f"%{term}%") for term in dict.fromkeys((*search_terms(q), q.strip())) if term]
+        clauses = [
+            or_(
+                Product.nome_canonico.ilike(f"%{term}%"),
+                Product.nome_normalizzato.ilike(f"%{normalize_text(term)}%"),
+            )
+            for term in dict.fromkeys((*search_terms(q), q.strip())) if term
+        ]
         stmt = stmt.where(or_(*clauses))
-    # Niente tetto arbitrario prima di filtro/paginazione: pre-filtro SQL,
-    # poi match/catalogo/alias, ordinamento deterministico, skip/limit.
-    candidates = db.scalars(stmt.order_by(Product.nome_normalizzato, Product.nome_canonico, Product.id)).all()
+    candidates = light_products(stmt)
     alias_candidate_ids: set[int] = set()
     alias_meta = {}
     if q.strip():
-        matched = [p for p in candidates if is_product_search_match(p.nome_canonico, q)]
+        match_context = _catalog_match_context(q)
+        matched = [
+            p for p in candidates
+            if _catalog_name_matches(
+                p.nome_canonico, q, context=match_context,
+                normalized_name=p.nome_normalizzato,
+            )
+        ]
         if mode == "on":
             seen = {p.id for p in matched}
             alias_candidates, alias_meta = identity_search_candidates_with_meta(
-                db, q, limit=max(100, skip + limit),
+                db, q, limit=alias_fetch_limit,
             )
             for candidate in alias_candidates:
                 product = candidate["product"]
                 if product.status == "active":
                     alias_candidate_ids.add(product.id)
                 if product.id not in seen and product.status == "active":
-                    matched.append(product)
+                    matched.append(SimpleNamespace(
+                        id=product.id, uuid=product.uuid,
+                        nome_canonico=product.nome_canonico,
+                        nome_normalizzato=product.nome_normalizzato,
+                        status=product.status,
+                        identity_state=product.identity_state,
+                        source=product.source,
+                    ))
                     seen.add(product.id)
         if not matched and len(q.strip()) >= 4:
-            typo_stmt = select(Product)
+            typo_stmt = select(*light_columns)
             if visible is not None:
                 typo_stmt = typo_stmt.where(visible)
             if mode == "on":
                 typo_stmt = typo_stmt.where(Product.status == "active")
             matched = [
-                p for p in db.scalars(typo_stmt.order_by(Product.nome_normalizzato, Product.nome_canonico, Product.id)).all()
+                p for p in light_products(typo_stmt)
                 if _typo_match(q, p.nome_canonico)
             ]
         candidates = matched
     candidates = [p for p in candidates if is_catalog_product(p.nome_canonico)]
+    query_normalized = normalize_text(q)
     candidates.sort(key=lambda p: (
         0 if p.id in alias_candidate_ids else 1,
         *_catalog_sort_key(
-            {"nome_canonico": p.nome_canonico, "catalog_key": f"uuid:{p.uuid}", "canonical_names": [p.nome_canonico]}, q
+            {
+                "nome_canonico": p.nome_canonico,
+                "_normalized_name": p.nome_normalizzato or normalize_text(p.nome_canonico or ""),
+                "catalog_key": f"uuid:{p.uuid}",
+                "canonical_names": [p.nome_canonico],
+            },
+            q, query_normalized=query_normalized,
         ),
     ))
-    items = candidates[skip:skip + limit]
+    page_candidates = candidates[skip:skip + limit]
+    full_by_id = {
+        product.id: product
+        for product in db.scalars(
+            select(Product).where(Product.id.in_([p.id for p in page_candidates] or [0]))
+        ).all()
+    }
+    items = [full_by_id[p.id] for p in page_candidates if p.id in full_by_id]
     result = []
     if mode == "on":
         stats_by_product = _local_identity_stats(db, [p.id for p in items])
@@ -1046,8 +1262,10 @@ async def products(
                 "avg_price": float(stats[2]) if stats[2] else None,
                 "purchases": stats[3],
             })
-    if result:
-        shaped = _shape(result, q, db, add_alias_candidates=False)
+    if candidates:
+        # Anche pagina oltre la fine: fonte/totale restano locali, niente
+        # salto incoerente al centrale solo perché skip è oltre il pool.
+        shaped = _shape(result, q, db, add_alias_candidates=False) if result else []
         return wrap(shaped, total=len(candidates), source="local", alias_meta=alias_meta)
     try:
         central = await central_product_page(q, fetch_limit)
@@ -1065,7 +1283,7 @@ async def products(
                 and not (product is not None and product.status == "archived")
             ]
         pool = _dedupe_catalog_pool(db, pool)
-        pool.sort(key=lambda item: _catalog_sort_key(item, q))
+        pool.sort(key=lambda item: _catalog_sort_key(item, q, query_normalized=normalize_text(q)))
         shaped = _shape(pool[skip:skip + limit], q, db, add_alias_candidates=False)
         return wrap(
             shaped, total=len(pool), source="central_fallback",

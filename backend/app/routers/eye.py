@@ -652,7 +652,7 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                 background_tasks.add_task(refresh_central_cache)
             if q.strip():
                 row_page = cached_row_search(db, q, limit=limit, offset=offset)
-                if row_page.get("total"):
+                if row_page.get("total") or row_page.get("identity_preview_total"):
                     return {
                         "enabled": True,
                         "local": True,
@@ -670,6 +670,20 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                         "suppliers_would_include": row_page.get("suppliers_would_include") or [],
                         "supplier_count_would_include": row_page.get("supplier_count_would_include") or 0,
                         "identity": row_page.get("identity"),
+                        "identity_preview_results": row_page.get("identity_preview_results") or [],
+                        "identity_preview_total": row_page.get("identity_preview_total") or 0,
+                        "identity_preview_returned": row_page.get("identity_preview_returned") or 0,
+                        "identity_preview_truncated": bool(row_page.get("identity_preview_truncated")),
+                        "identity_preview_suppliers": row_page.get("identity_preview_suppliers") or [],
+                        "identity_preview_supplier_count": row_page.get("identity_preview_supplier_count") or 0,
+                        "identity_preview_suppliers_would_include": row_page.get("identity_preview_suppliers_would_include") or [],
+                        "identity_preview_supplier_count_would_include": row_page.get("identity_preview_supplier_count_would_include") or 0,
+                        "fetched_total": row_page.get("fetched_total"),
+                        "fetched_truncated": bool(row_page.get("fetched_truncated")),
+                        "has_more": bool(offset + row_page["count"] < row_page["total"]),
+                        "has_more_known": bool(offset + row_page["count"] < row_page["total"]),
+                        "has_more_unknown": False,
+                        "next_offset": offset + row_page["count"] if offset + row_page["count"] < row_page["total"] else None,
                         "source": "sqlite-cache",
                         "scope": row_page.get("scope") or "full-cache",
                         "sync": status,
@@ -684,8 +698,8 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
     # Cache vuota, oppure query senza match in cache: prova Supabase.
     if background_tasks is not None and central_configured():
         background_tasks.add_task(refresh_central_cache)
-    central = await central_invoice_search(q, limit)
-    if central.get("items") or not central.get("message"):
+    central = await central_invoice_search(q, limit, offset=offset)
+    if central.get("items") or central.get("identity_preview_total") or not central.get("message"):
         if not isinstance(central.get("identity"), dict):
             # Compatibilità: risposta centrale senza meta identità.
             # Badge da contratto validato e conteggi dichiarati sulla
@@ -715,7 +729,21 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                 "items": items,
                 "count": len(items),
                 "total": central.get("total", len(items)),
-                "offset": central.get("offset", 0),
+                "offset": central.get("offset", offset),
+                "pool_total": central.get("pool_total", central.get("total", len(items))),
+                "total_is_fetched_pool": True,
+                "fetched_total": central.get("fetched_total", len(items)),
+                "fetched_truncated": bool(central.get("fetched_truncated")),
+                "truncated": bool(central.get("truncated") or central.get("fetched_truncated")),
+                "scope": central.get("scope") or "fetched_pool_page_items_only",
+                "has_more": bool(central.get("has_more")),
+                "has_more_known": bool(central.get("has_more_known")),
+                "has_more_unknown": bool(central.get("has_more_unknown")),
+                "next_offset": central.get("next_offset"),
+                "identity_preview_results": central.get("identity_preview_results") or [],
+                "identity_preview_total": central.get("identity_preview_total") or 0,
+                "identity_preview_returned": central.get("identity_preview_returned") or 0,
+                "identity_preview_truncated": bool(central.get("identity_preview_truncated")),
                 "limit": central.get("limit", limit),
                 **central_search_identity_meta(
                     items, consumer_mode=mode, counts_basis="page_items_only"
@@ -1501,11 +1529,11 @@ async def export_supplier_orders(supplier: str = Query(..., min_length=1), year:
         raise HTTPException(403, "Permesso insufficiente")
     from fastapi.responses import Response
     from ..supplier_orders import sheet_identity_map
-    from ..supplier_order_sheet import build_sheet_views, build_workbook
+    from ..supplier_order_sheet import build_workbook_from_sheet_data
     sheet = await _shared_sheet(db, supplier)
     if not sheet:
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
-    content = build_workbook(build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db)), supplier, max_rows_per_sheet=max_rows_per_sheet)
+    content = build_workbook_from_sheet_data(sheet["data"], supplier, year=year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), max_rows_per_sheet=max_rows_per_sheet)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", supplier).strip("_") or "fornitore"
     return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="Ordini_{safe}.xlsx"'})
 

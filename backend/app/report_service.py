@@ -29,6 +29,7 @@ from .product_identity_integration import (
     resolve_product_reference,
     row_identity_payload,
     selector_totals,
+    supplier_occurrence_key,
     stable_product_configs,
     validate_central_identity_contract,
 )
@@ -45,6 +46,20 @@ REPORT_CACHE_LIMIT = 5000
 def _money(value) -> float:
     number = finite_float(value)
     return round(number, 4) if number is not None else 0.0
+
+
+def _dominant_unit(unit_counts: dict) -> str | None:
+    """Unità dominante deterministica: max osservazioni, tie unità asc.
+
+    Dichiarato nei payload come ``unit_tie_break``; mai dipendente
+    dall'ordine di arrivo delle righe/blocchi.
+    """
+    if not unit_counts:
+        return None
+    return max(sorted(unit_counts), key=lambda unit: unit_counts[unit])
+
+
+UNIT_TIE_BREAK = "max_observations_then_unit_asc"
 
 
 def _comparable_quantity(row: InvoiceRow, unit: str) -> float:
@@ -100,15 +115,22 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
     Restituisce anche errore e metadati di troncamento: la cache non deve
     rompere il report, ma un cap non deve sembrare completezza.
     """
-    meta = {"cache_limit": REPORT_CACHE_LIMIT, "cache_total": None, "cache_truncated": False}
+    meta = {"cache_limit": REPORT_CACHE_LIMIT, "cache_total": None, "cache_truncated": False, "cache_preview_total": None, "cache_preview_returned": 0, "cache_preview_truncated": False}
     try:
         from .central_cache import cached_row_search
 
         page = cached_row_search(db, product_query, limit=REPORT_CACHE_LIMIT)
         items = page.get("items", [])
+        # Shadow: alias/codice-only cache sono preview separata fuori dai
+        # totali legacy; il report li consuma solo come preview.
+        preview_items = page.get("identity_preview_results") or []
+        meta["cache_preview_total"] = page.get("identity_preview_total")
+        meta["cache_preview_returned"] = len(preview_items)
+        meta["cache_preview_truncated"] = bool(page.get("identity_preview_truncated"))
+        items = [*items, *preview_items]
         meta["cache_total"] = page.get("total")
         meta["cache_truncated"] = bool(
-            isinstance(page.get("total"), int) and page["total"] > len(items)
+            isinstance(page.get("total"), int) and page["total"] > len(page.get("items", []))
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("Cache fatture non leggibile per «%s»: il report usa solo le righe locali", product_query, exc_info=True)
@@ -151,6 +173,8 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
             "date": str(item.get("invoice_date"))[:10],
             "price": price,
             "quantity": _money(item.get("quantity")),
+            "original_quantity": finite_float(item.get("quantity")),
+            "unit_price": finite_float(item.get("unit_price")),
             "unit": str(item.get("normalized_unit") or item.get("original_unit") or "pz").lower(),
             "description": description,
             "spend_eur": (
@@ -174,6 +198,9 @@ def _entry_occurrence(entry: dict) -> dict:
         "date": candidate.get("date") or entry.get("date"),
         "description": candidate.get("description") or entry.get("description"),
         "spend_eur": entry.get("spend_eur"),
+        "original_quantity": candidate.get("original_quantity", candidate.get("quantity")),
+        "unit_price": candidate.get("unit_price"),
+        "price": entry.get("_price"),
     }
     return {
         "key": list(occurrence_key(point)),
@@ -201,15 +228,23 @@ def _selector_matches_from_entries(
             continue
         if entry.get("_price") is None or entry.get("_price", 0) <= 0:
             continue
+        # Gate stretto selettore: solo confirmed/auto_high verso
+        # prodotto attivo con identity_state confirmed. Mixed, senza
+        # identity, suggested/provisional/legacy/archived mai forzati.
+        if identity.get("state") not in {"confirmed", "auto_high"}:
+            continue
         if identity.get("identity_state") != "confirmed":
             continue
         if identity.get("product_status") != "active":
+            continue
+        if not (identity.get("reliable") or identity.get("would_include_in_on")
+                or identity.get("would_be_reliable")):
             continue
         pool.append((uuid_value, entry))
     uuids = {uuid_value for uuid_value, _entry in pool}
     if len(uuids) == 1:
         unit_counts = Counter(str(entry.get("_unit") or "pz").lower() for _u, entry in pool)
-        dominant = max(unit_counts, key=unit_counts.get)
+        dominant = _dominant_unit(unit_counts)
         pool = [(u, e) for u, e in pool if str(e.get("_unit") or "pz").lower() == dominant]
     grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for uuid_value, entry in pool:
@@ -222,7 +257,6 @@ def _selector_matches_from_entries(
         name = (
             identity.get("canonical_name")
             or identity.get("candidate_canonical_name")
-            or (rows[0].get("candidate") or {}).get("description")
         )
         if not name:
             continue
@@ -718,6 +752,8 @@ def historical_product_report(
                 "row_id": row.id, "invoice_id": invoice.id, "invoice": invoice.numero,
                 "date": invoice.data.isoformat(), "supplier": supplier.ragione_sociale,
                 "description": row.descrizione_originale, "source": "local",
+                "original_quantity": finite_float(row.quantita),
+                "unit_price": finite_float(row.prezzo_unitario),
                 "spend_eur": finite_float(row.totale_riga) or 0, "identity": entry_identity,
             }
             entry["candidate"] = candidate
@@ -767,7 +803,7 @@ def historical_product_report(
             product_names.append(product.nome_canonico)
         skey = supplier_key_cache.get(supplier.id)
         if skey is None:
-            skey = normalize_text(supplier.ragione_sociale)
+            skey = supplier_occurrence_key(supplier.ragione_sociale)
             supplier_key_cache[supplier.id] = skey
         supplier_names.setdefault(skey, supplier.ragione_sociale)
         supplier_ids.setdefault(skey, supplier.id)
@@ -787,9 +823,12 @@ def historical_product_report(
             ),
             "unit": unit,
             "description": row.descrizione_originale,
+            "supplier": supplier.ragione_sociale,
             "manufacturer": manufacturer or None,
             "source": "local",
             "supplier_code": row.codice_articolo_fornitore,
+            "original_quantity": finite_float(row.quantita),
+            "unit_price": finite_float(row.prezzo_unitario),
             "spend_eur": finite_float(row.totale_riga) or 0,
             "identity": entry_identity if mode != "off" else identity,
         })
@@ -822,13 +861,16 @@ def historical_product_report(
                     local_occurrence_counts[occurrence_key(point)] += 1
     cache_occurrence_counts: Counter = Counter()
     for item in cache_rows:
-        skey = normalize_text(item["supplier"])
+        skey = supplier_occurrence_key(item["supplier"])
         if item["hash"] in local_hashes or (skey, normalize_text(item["invoice"]), item["date"]) in local_invoice_keys:
             continue  # stessa fattura già presente in locale
         cache_key = occurrence_key({
             "supplier": item["supplier"], "invoice": item["invoice"],
             "date": item["date"], "description": item["description"],
             "spend_eur": item.get("spend_eur"),
+            "original_quantity": item.get("original_quantity", item.get("quantity")),
+            "unit_price": item.get("unit_price"),
+            "price": item.get("price"),
         })
         cache_occurrence_counts[cache_key] += 1
         if cache_occurrence_counts[cache_key] <= local_occurrence_counts.get(cache_key, 0):
@@ -922,6 +964,8 @@ def historical_product_report(
             cache_candidate = {
                 "row_id": item.get("row_id"), "invoice_id": item["hash"], "invoice": item["invoice"],
                 "date": item["date"], "supplier": item["supplier"], "description": item["description"],
+                "original_quantity": item.get("original_quantity", item.get("quantity")),
+                "unit_price": item.get("unit_price"),
                 "spend_eur": finite_float(item.get("spend_eur")) or 0, "identity": cache_identity, "source": "cache",
             }
             entry["candidate"] = cache_candidate
@@ -951,6 +995,9 @@ def historical_product_report(
             "manufacturer": None,
             "source": "cache",
             "supplier_code": item.get("supplier_code"),
+            "supplier": item["supplier"],
+            "original_quantity": item.get("original_quantity", item.get("quantity")),
+            "unit_price": item.get("unit_price"),
             "spend_eur": finite_float(item.get("spend_eur")) or 0,
             "identity": cache_identity,
         })
@@ -976,7 +1023,7 @@ def historical_product_report(
         for entry in preview_pool:
             preview_units[str(entry.get("_unit") or "pz").lower()] += 1
         preview_dominant = (
-            max(preview_units, key=preview_units.get)
+            _dominant_unit(preview_units)
             if preview_units and len(preview_uuids) <= 1 else None
         )
         for entry in identity_entries:
@@ -1140,7 +1187,7 @@ def historical_product_report(
     unit_counts: dict[str, int] = defaultdict(int)
     for block in supplier_blocks:
         unit_counts[block["unit"]] += block["observations"]
-    dominant_unit = max(unit_counts, key=unit_counts.get)
+    dominant_unit = _dominant_unit(unit_counts)
     comparable = [b for b in supplier_blocks if b["unit"] == dominant_unit]
     comparable_points = [p for b, p in all_points if b["unit"] == dominant_unit]
     first_point = min(comparable_points, key=_point_order)
@@ -1161,6 +1208,7 @@ def historical_product_report(
         "product": summary_product,
         "manufacturers": sorted(manufacturers),
         "unit": dominant_unit,
+        "unit_tie_break": UNIT_TIE_BREAK,
         "initial_price": first_point["price"],
         "initial_date": first_point["date"],
         "average_price": round(sum(p["price"] for p in comparable_points) / len(comparable_points), 4),
@@ -1222,6 +1270,7 @@ def historical_product_report(
             "open_review_cases": preview_payload.get("open_review_cases", 0),
             "comparison_unit": dominant_unit,
             "preview_comparison_unit": preview_dominant if "preview_dominant" in locals() else None,
+            "preview_unit_tie_break": UNIT_TIE_BREAK,
             "source": "local" if cache_points == 0 else "local+cache",
         }
     else:
@@ -1312,6 +1361,9 @@ def _point(entry: dict, previous: float | None) -> dict:
         "date": str(entry.get("date") or "")[:10],
         "price": round(price, 4),
         "quantity": entry.get("quantity"),
+        "original_quantity": entry.get("original_quantity", entry.get("quantity")),
+        "unit_price": entry.get("unit_price"),
+        "supplier": entry.get("supplier"),
         "delta": delta,
         "delta_pct": None if previous in (None, 0) else round(delta / previous * 100, 2),
         "trend": "initial" if previous is None else ("up" if delta > 0 else "down" if delta < 0 else "same"),
@@ -1348,14 +1400,21 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
         key=lambda e: (str(e.get("date") or ""), str(e.get("supplier") or "")),
     )
     grouped: dict[tuple[str, str], list[dict]] = {}
+    supplier_display: dict[str, str] = {}
     for entry in ordered:
         unit = str(entry.get("unit") or "pz").lower()
-        points = grouped.setdefault((str(entry.get("supplier") or "Fornitore"), unit), [])
+        raw_supplier = str(entry.get("supplier") or "Fornitore")
+        # Blocchi fornitore senza forma legale suffisso: varianti
+        # SNC/S.n.c./S.S. sono un solo blocco (nome = prima forma).
+        skey = supplier_occurrence_key(raw_supplier) or raw_supplier
+        supplier_display.setdefault(skey, raw_supplier)
+        points = grouped.setdefault((skey, unit), [])
         points.append(_point(entry, points[-1]["price"] if points else None))
     if not grouped:
         return None
     blocks = []
-    for (supplier, unit), points in grouped.items():
+    for (skey, unit), points in grouped.items():
+        supplier = supplier_display.get(skey) or skey
         prices = [p["price"] for p in points]
         best = min(points, key=lambda p: p["price"])
         blocks.append({
@@ -1372,7 +1431,7 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
     unit_counts: dict[str, int] = defaultdict(int)
     for block in blocks:
         unit_counts[block["unit"]] += block["observations"]
-    dominant_unit = max(unit_counts, key=unit_counts.get)
+    dominant_unit = _dominant_unit(unit_counts)
     comparable_blocks = [b for b in blocks if b["unit"] == dominant_unit]
     for block in blocks:
         block["comparable"] = block["unit"] == dominant_unit
@@ -1387,6 +1446,7 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
             "product": product,
             "manufacturers": manufacturers if manufacturers is not None else ([manufacturer] if manufacturer else []),
             "unit": dominant_unit,
+            "unit_tie_break": UNIT_TIE_BREAK,
             "initial_price": first["price"], "initial_date": first["date"],
             "average_price": round(sum(p["price"] for p in all_points) / len(all_points), 4),
             "best_price": best["price"], "best_date": best["date"],

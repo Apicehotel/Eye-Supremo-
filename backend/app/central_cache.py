@@ -180,7 +180,8 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         return 80.0
 
     identity_mode = get_product_identity_mode(db)
-    ranked: list[tuple[float, dict]] = []
+    ranked: list[tuple[tuple[int, float], dict]] = []
+    preview_ranked: list[tuple[tuple[int, float], dict]] = []
     for record in records:
         try:
             payload = json.loads(record.payload_json or "{}")
@@ -201,14 +202,32 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
             contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else None
             supplier_code = row.get("supplier_code") or row.get("codice_articolo_fornitore")
             contract_text = " ".join(str((contract or {}).get(key) or "") for key in (
-                "canonical_name", "candidate_canonical_name", "fallback_name",
+                "canonical_name", "candidate_canonical_name",
                 "supplier_code", "supplier_code_normalized",
                 "product_uuid", "candidate_product_uuid",
             ))
-            hay = f"{desc} {norm} {supplier_code or ''} {contract_text}".lower()
-            words = re.findall(r"[a-zàèéìòù0-9]+", hay)
-            score = _row_matches(hay, words)
-            if score is None:
+            # Legacy = descrizione fattura. Alias/canonico/candidato/codice/
+            # UUID sono prova identità: in off non fanno trovare la riga,
+            # in shadow vanno in preview separata fuori da risultati/totali
+            # legacy, in on entrano nel match set con tier identità.
+            legacy_hay = f"{desc} {norm}".lower()
+            legacy_score = _row_matches(
+                legacy_hay, re.findall(r"[a-zàèéìòù0-9]+", legacy_hay)
+            )
+            identity_hay = f"{supplier_code or ''} {contract_text}".lower()
+            identity_score = _row_matches(
+                identity_hay, re.findall(r"[a-zàèéìòù0-9]+", identity_hay)
+            ) if identity_hay.strip() else None
+            if legacy_score is not None:
+                score = legacy_score
+                preview_only = False
+            elif identity_score is not None and identity_mode == "shadow":
+                score = identity_score
+                preview_only = True
+            elif identity_score is not None and identity_mode == "on":
+                score = identity_score
+                preview_only = False
+            else:
                 continue
             item = {
                 "id": f"{record.source_hash}:{idx}",
@@ -235,6 +254,8 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
                 # mai economico in shadow né in on da produttore shadow.
                 "product_identity": contract,
                 "local_cache": True,
+                "preview_only": preview_only,
+                "search_basis": "identity_preview" if preview_only else "legacy_description" if legacy_score is not None else "identity",
             }
             badge = central_identity_badge(
                 contract, consumer_mode=identity_mode, supplier_code=supplier_code
@@ -250,35 +271,63 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
             else:
                 tier = 2 if identity_mode == "on" else 0
             # Il centrale non conserva il prezzo normalizzato: si calcola qui, in lettura.
-            ranked.append(((tier, -float(score)), fill_normalized_price(item)))
+            target = preview_ranked if preview_only else ranked
+            target.append(((tier, -float(score)), fill_normalized_price(item)))
 
-    ranked.sort(key=lambda pair: pair[0])
+    def ordered_items(source):
+        source.sort(key=lambda pair: pair[0])
+        ordered = []
+        for tier in sorted({key[0] for key, _item in source}):
+            ordered.extend(diversify_by_supplier_normalized(
+                [item for key, item in source if key[0] == tier],
+                supplier_key="supplier_name",
+            ))
+        return ordered
+
     # Diversifica i fornitori dentro il tier (on: affidabili prima del
-    # limit) o sull'intero match set legacy (off/shadow).
-    items = []
-    for tier in sorted({key[0] for key, _item in ranked}):
-        items.extend(diversify_by_supplier_normalized(
-            [item for key, item in ranked if key[0] == tier],
-            supplier_key="supplier_name",
-        ))
+    # limit) o sull'intero match set legacy (off/shadow). La preview
+    # shadow è ordinata a parte e non entra in totali/conteggi legacy.
+    items = ordered_items(ranked)
+    preview_items_all = ordered_items(preview_ranked)
     total = len(items)
     if unlimited:
         page = items
+        preview_page = preview_items_all
         page_size = total
     else:
         page = items[offset: offset + page_size]
+        preview_page = preview_items_all[:page_size]
+    preview_meta = central_search_identity_meta(
+        preview_items_all, consumer_mode=identity_mode,
+        counts_basis="full_cache_identity_preview_match_set",
+    )
     return {
         "items": page,
         "count": len(page),
         "total": total,
         "offset": offset,
         "limit": page_size,
-        # Conteggi su tutto il match set, prima di offset/limit.
+        "identity_preview_results": preview_page,
+        "identity_preview_total": len(preview_items_all),
+        "identity_preview_returned": len(preview_page),
+        "identity_preview_truncated": len(preview_page) < len(preview_items_all),
+        "identity_preview_suppliers": preview_meta["suppliers"],
+        "identity_preview_supplier_count": preview_meta["supplier_count"],
+        "identity_preview_suppliers_would_include": preview_meta["suppliers_would_include"],
+        "identity_preview_supplier_count_would_include": preview_meta["supplier_count_would_include"],
+        # Conteggi su tutto il match set legacy/on, prima di offset/limit;
+        # la preview shadow ha conteggi separati qui sopra.
         **central_search_identity_meta(
-            items, consumer_mode=identity_mode, counts_basis="full_cache_match_set"
+            items, consumer_mode=identity_mode,
+            counts_basis=(
+                "full_cache_match_set" if identity_mode == "on"
+                else "full_cache_legacy_match_set"
+            ),
         ),
         "local": True,
         "scope": "full-cache-unlimited",
+        "fetched_total": total + len(preview_items_all),
+        "fetched_truncated": False,
     }
 
 

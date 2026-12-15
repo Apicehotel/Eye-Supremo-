@@ -632,7 +632,7 @@ def test_excluded_cap_and_cache_report_limit(db, monkeypatch):
     _items, error, meta = _cache_observations(db, "acqua")
     assert error is None
     assert captured["limit"] == 5000
-    assert meta == {"cache_limit": 5000, "cache_total": 6000, "cache_truncated": True}
+    assert meta == {"cache_limit": 5000, "cache_total": 6000, "cache_truncated": True, "cache_preview_total": None, "cache_preview_returned": 0, "cache_preview_truncated": False}
 
 
 def test_performance_common_token_20k_search_and_report(db):

@@ -423,7 +423,7 @@ def test_merge_selector_occurrences_empty_ambiguous_bogus():
             "avg_price": 15.0, "total_spend_eur": 30.0,
             "absolute_spend_eur": 30.0, "unit": "pz", "price_unit": "pz",
             "units": ["pz"], "occurrences": occurrences,
-            "identity": {"state": "confirmed", "identity_state": "confirmed"},
+            "identity": {"state": "confirmed", "identity_state": "confirmed", "product_status": "active", "product_uuid": uuid_a, "reliable": True, "would_be_reliable": True, "would_include_in_on": True},
         }
         base.update(extra)
         return base

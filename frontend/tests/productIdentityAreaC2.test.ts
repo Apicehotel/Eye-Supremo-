@@ -65,7 +65,7 @@ test("1 shadow would-be: badge would-include coerente, mai economico/incluso", (
   assert.doesNotMatch(identityBadgeText(selfDeclared), /affidabile e inclusa/);
   // suggested auto_high: would-be ma mai would-include
   const suggested = centralContractIdentity({
-    product_identity: contract({ match_status: "suggested", match_band: "auto_high" }),
+    product_identity: contract({ match_status: "suggested", match_band: "auto_high", would_include_in_on: false }),
   });
   assert.equal(suggested?.would_be_reliable, true);
   assert.equal(suggested?.would_include_in_on, false);
@@ -202,7 +202,7 @@ test("catalogo pool/troncamento e unità tie deterministica dichiarata", () => {
   assert.match(meta, /di almeno 250 nel pool caricato/);
   assert.match(meta, /totale centrale dichiarato 900/);
   assert.match(meta, /fetch centrale troncato a 200/);
-  assert.match(meta, /caricate 200 voci \(limite richiesta 200\)/);
+  assert.match(meta, /voci caricate 200 \(limite richiesta 200\)/);
   const stats = selectUnitStats({
     stats_by_unit: {
       pz: { purchases: 2, min_price: 1, max_price: 2, avg_price: 1.5 },
@@ -224,7 +224,7 @@ test("accessibilità label checkbox omonimi e giorno completo", () => {
     product_uuid: UUID_B, identity: { mode: "on", state: "confirmed" },
   });
   assert.notEqual(a, b);
-  assert.match(a, /unità pz.*riferimento 111111/);
-  assert.match(b, /unità ct.*riferimento 222222/);
+  assert.match(a, /unità pz.*UUID 11111111-1111-4111-8111-111111111111/);
+  assert.match(b, /unità ct.*UUID 22222222-2222-4222-8222-222222222222/);
   assert.equal(fullDayLabel("2026-01-05"), "5 gennaio 2026");
 });

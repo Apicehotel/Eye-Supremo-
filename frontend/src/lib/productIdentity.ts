@@ -109,9 +109,19 @@ export type ProductIdentity = {
   product_uuids?: string[];
   candidate_product_uuids?: string[];
   multi_product?: boolean;
+  multi_product_reliable?: boolean;
+  multi_product_preview?: boolean;
+  mixed?: boolean;
   mixed_reliable?: boolean;
   mixed_preview?: boolean;
+  needs_review?: boolean;
   needs_review_rows?: number;
+  proposed_key?: string | null;
+  proposed_keys?: string[];
+  proposed_key_mixed?: boolean;
+  proposed_product_uuids?: string[];
+  canonical_names?: string[];
+  label?: string | null;
   counts?: Record<string, number>;
   ordering?: string;
   identity_candidates_returned?: number;
@@ -129,6 +139,7 @@ export type ProductIdentity = {
   aliases?: IdentityAlias[];
   reliability?: ProductIdentity;
   source?: string;
+  producer_mode?: string | null;
   fallback?: string | boolean | null;
   fallback_unverified?: boolean;
   unverified_fallback?: boolean;
@@ -200,6 +211,15 @@ const STATE_LABELS: Record<string, string> = {
   central_identity_unverified: "Fallback centrale non verificato · da verificare",
   identity_other_product: "Altro prodotto/variante · da verificare",
   unit_incompatible: "Unità incompatibile · da verificare",
+  identity_alias_conflict: "Conflitto alias identità · da verificare",
+  alias_conflict: "Conflitto alias · da verificare",
+  identity_ambiguous_name: "Nome canonico ambiguo (omonimi) · da verificare",
+  identity_unconfirmed: "Identità non confermata · da verificare",
+  identity_preview_not_applied: "Anteprima identità non applicata",
+  invalid_status: "Stato identità non valido · da verificare",
+  future_and_expired: "Finestra di validità incoerente · da verificare",
+  no_review: "Nessuna verifica identità richiesta",
+  review: "Identità da verificare",
 };
 
 const REASON_LABELS: Record<string, string> = {
@@ -250,11 +270,97 @@ const REASON_LABELS: Record<string, string> = {
   expected_product_uuid_required: "UUID prodotto richiesto per omonimi",
   expected_product_uuid_conflict: "UUID prodotto in conflitto",
   identity_no_product_rows: "nessuna riga prodotto",
+  identity_alias_conflict: "conflitto alias identità",
+  alias_conflict: "conflitto alias",
+  identity_unconfirmed: "identità non confermata",
+  identity_preview_not_applied: "anteprima identità non applicata",
+  code_description_product_mismatch: "codice/descrizione non coerenti col prodotto",
+  identity_supplier_mismatch: "fornitore non coerente con l’identità",
+  identity_non_product_rows: "righe non prodotto",
+  invalid_status: "stato identità non valido",
+  future_and_expired: "finestra di validità incoerente",
 };
+
+const CODE_WORDS: Record<string, string> = {
+  identity: "identità", alias: "alias", supplier: "fornitore", code: "codice",
+  product: "prodotto", products: "prodotti", canonical: "canonico", name: "nome",
+  confirmed: "confermato", suggested: "suggerito", proposed: "proposto",
+  auto: "automatico", high: "alta confidenza", medium: "media confidenza",
+  low: "bassa confidenza", unknown: "sconosciuto", unmatched: "senza corrispondenza",
+  conflict: "conflitto", rejected: "rifiutato", superseded: "sostituito",
+  expired: "scaduto", future: "non ancora valido", valid: "valido",
+  validity: "validità", provisional: "provvisorio", legacy: "legacy",
+  archived: "archiviato", merged: "fuso", mixed: "misto", multiple: "più",
+  candidates: "candidati", candidate: "candidato", variant: "variante",
+  other: "altro", unit: "unità", incompatible: "incompatibile",
+  central: "centrale", unverified: "non verificato", ambiguous: "ambiguo",
+  review: "da verificare", preview: "anteprima", reliable: "affidabile",
+  applied: "applicato", not: "non", no: "nessuna", rows: "righe",
+  row: "riga", empty: "vuota", description: "descrizione",
+  non: "non", including: "incluse", excluded: "escluse", only: "solo",
+  movements: "movimenti", movement: "movimento", price: "prezzo",
+  lines: "righe", line: "riga", invoice: "fattura", number: "numero",
+  distinct: "distinti", articles: "articoli", article: "articolo",
+  by: "per", internal: "interna", key: "chiave", all: "tutte",
+  with: "con", without: "senza", register: "registro", covers: "copre",
+  scope: "ambito", fetched: "scaricate", deduped: "deduplicate",
+  before: "prima", limit: "limite", returned: "restituita", page: "pagina",
+  full: "intera", cache: "cache", online: "online", gateway: "gateway",
+  central_online: "centrale online", mismatch: "non coerente",
+  invalid: "non valido", status: "stato", and: "e", or: "o",
+  first: "prima", token: "parola", exact: "esatto", accounting: "contabili",
+  sql: "SQL", prefilter: "pre-filtro", scan: "scansione", truncated: "troncata",
+  total: "totale", pool: "pool", after: "dopo", dedupe: "deduplica",
+  shape: "forma", grouping: "raggruppamento", source: "sorgente",
+  local: "locale", fallback: "fallback", declared: "dichiarato",
+  would: "in anteprima", include: "includerebbe", in: "in", on: "attiva",
+  be: "sarebbe", basis: "base", counts: "conteggi", items: "voci",
+  articles_scope: "ambito articoli",
+};
+
+/** Fallback italiano compositivo: mai un codice snake_case grezzo in UI. */
+export function italianCodeLabel(code?: string | null, fallback = "valore dichiarato dal backend"): string {
+  if (!code) return fallback;
+  const text = String(code).trim();
+  if (!text) return fallback;
+  if (!/^[a-z0-9]+(_[a-z0-9]+)*$/i.test(text)) return text;
+  const words = text.toLowerCase().split("_").map((word) => CODE_WORDS[word] || "dichiarato");
+  const label = [...new Set(words)].join(" ");
+  return label ? label.charAt(0).toUpperCase() + label.slice(1) : fallback;
+}
 
 export function identityStateLabel(state?: string | null): string {
   if (!state) return "Identità non disponibile";
-  return STATE_LABELS[state] || state;
+  return STATE_LABELS[state] || italianCodeLabel(state, "Stato identità dichiarato dal backend · da verificare");
+}
+
+/**
+ * Etichetta conteggi per stato nel contesto modalità: auto_high applicato
+ * in `on` non è "proposto da verificare"; in shadow è anteprima non
+ * applicata; suggested (anche banda auto_high) resta distinto.
+ */
+export function identityStateCountLabel(state: string, mode?: string | null): string {
+  if (state === "auto_high" || state === "proposed_auto_high" || state === "auto_high_proposed") {
+    if (mode === "on") return "Automatico applicato affidabile";
+    if (mode === "shadow") return "Automatico in anteprima · non applicato";
+    return "Automatico proposto · da verificare";
+  }
+  if (state === "suggested_auto_high" || state === "identity_suggested_auto_high") {
+    return "Automatico suggerito · da verificare";
+  }
+  if (state === "suggested" || state === "identity_suggested") return "Suggerito · da verificare";
+  if (state === "confirmed" && mode === "shadow") return "Confermato in anteprima · non applicato";
+  return identityStateLabel(state);
+}
+
+export function identityStatesCountText(
+  states?: Record<string, number> | null,
+  mode?: string | null,
+): string {
+  return Object.entries(states || {})
+    .filter(([, count]) => Number(count) > 0)
+    .map(([state, count]) => `${identityStateCountLabel(state, mode)} ${count}`)
+    .join(" · ");
 }
 
 function identityRawStates(identity?: ProductIdentity | null): string[] {
@@ -309,55 +415,113 @@ export function isAppliedReliableIdentity(identity?: ProductIdentity | null): bo
   return raw.includes("confirmed") || raw.includes("auto_high");
 }
 
-/** Aggregato registro multi-prodotto: affidabile/preview senza review. */
+function distinctUuids(values?: Array<string | null | undefined>): string[] {
+  return [...new Set((values || []).filter((v): v is string => Boolean(v)))];
+}
+
+function aggregateStateKeys(identity?: ProductIdentity | null): string[] {
+  return Object.entries(identity?.states || {})
+    .filter(([, n]) => Number(n) > 0)
+    .map(([k]) => k);
+}
+
+/**
+ * Coerenza stretta aggregato multi-prodotto: flag/stato dichiarato non
+ * basta. Servono >1 UUID distinti, stati (se dichiarati) solo
+ * confirmed/auto_high (o mixed/multi coerenti), needs_review 0, nessuna
+ * esclusione/review aperta, prodotto non archiviato/provvisorio/legacy.
+ * Incoerente => non affidabile/preview: label mista e da verificare.
+ */
+function multiAggregateCoherent(
+  identity: ProductIdentity | null | undefined,
+  kind: "reliable" | "preview",
+): boolean {
+  if (!identity) return false;
+  if (Number(identity.needs_review_rows || 0) > 0 || identity.needs_review) return false;
+  if (Number(identity.excluded_rows || 0) > 0) return false;
+  if (identity.open_review_cases) return false;
+  if (identity.archived || identity.identity_archived || identity.product_status === "archived") return false;
+  if (identity.identity_state === "provisional" || identity.identity_state === "legacy") return false;
+  if (hasSuggestedState(identity)) return false;
+  const allowed = kind === "reliable"
+    ? ["confirmed", "auto_high", "mixed_reliable", "multi_product_reliable"]
+    : ["confirmed", "auto_high", "mixed_preview", "multi_product_preview"];
+  const keys = aggregateStateKeys(identity);
+  if (keys.length && !keys.every((k) => allowed.includes(k))) return false;
+  const raw = identityRawStates(identity);
+  if (raw.some((state) => isIdentityReviewState(state))) return false;
+  return true;
+}
+
 export function isMultiProductIdentity(identity?: ProductIdentity | null): boolean {
   if (!identity) return false;
   const raw = identityRawStates(identity);
   if (raw.includes("multi_product_reliable") || raw.includes("multi_product_preview")) return true;
-  const uuids = new Set([
+  if (identity.multi_product || identity.multi_product_reliable || identity.multi_product_preview) return true;
+  const uuids = distinctUuids([
     ...(identity.product_uuids || []),
     ...(identity.candidate_product_uuids || []),
-  ].filter(Boolean));
-  return Boolean(identity.multi_product) || uuids.size > 1;
+    ...(identity.proposed_product_uuids || []),
+  ]);
+  return uuids.length > 1;
 }
 
 export function isMultiProductReliable(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode !== "on" || identity.reliable !== true) return false;
-  const raw = identityRawStates(identity);
-  if (raw.includes("multi_product_reliable")) return true;
-  const states = identity.states || {};
-  const stateKeys = Object.entries(states).filter(([, n]) => Number(n) > 0).map(([k]) => k);
-  return isMultiProductIdentity(identity) &&
-    (stateKeys.length === 0 || stateKeys.every((k) => ["confirmed", "auto_high", "mixed_reliable", "multi_product_reliable"].includes(k))) &&
-    !hasSuggestedState(identity) &&
-    identity.identity_state !== "provisional" && identity.identity_state !== "legacy";
+  if (identity.applied === false || identity.would_include_in_on === false) return false;
+  if (identity.multi_product_preview && !identity.multi_product_reliable) return false;
+  const uuids = distinctUuids(identity.product_uuids);
+  const declared = identity.multi_product_reliable === true ||
+    identityRawStates(identity).includes("multi_product_reliable") ||
+    uuids.length > 1;
+  if (!declared || uuids.length < 2) return false;
+  return multiAggregateCoherent(identity, "reliable");
 }
 
 export function isMultiProductPreview(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode !== "shadow" || identity.would_include_in_on !== true) return false;
-  if (identity.reliable === true) return false;
-  const raw = identityRawStates(identity);
-  if (raw.includes("multi_product_preview")) return true;
-  const states = identity.states || {};
-  const stateKeys = Object.entries(states).filter(([, n]) => Number(n) > 0).map(([k]) => k);
-  return isMultiProductIdentity(identity) &&
-    (stateKeys.length === 0 || stateKeys.every((k) => ["confirmed", "auto_high", "mixed_preview", "multi_product_preview"].includes(k))) &&
-    !hasSuggestedState(identity);
+  if (identity.reliable === true || identity.applied === true) return false;
+  if (identity.multi_product_reliable && !identity.multi_product_preview) return false;
+  const uuids = distinctUuids([
+    ...(identity.candidate_product_uuids || []),
+    ...(identity.proposed_product_uuids || []),
+    ...(identity.product_uuids || []),
+  ]);
+  const declared = identity.multi_product_preview === true ||
+    identityRawStates(identity).includes("multi_product_preview") ||
+    uuids.length > 1;
+  if (!declared || uuids.length < 2) return false;
+  return multiAggregateCoherent(identity, "preview");
+}
+
+/** Aggregato multi dichiarato ma incoerente: misto da verificare. */
+export function isIncoherentMultiProduct(identity?: ProductIdentity | null): boolean {
+  if (!identity || identity.mode === "off") return false;
+  const declared = identity.multi_product_reliable || identity.multi_product_preview ||
+    identityRawStates(identity).some((state) =>
+      state === "multi_product_reliable" || state === "multi_product_preview");
+  return Boolean(declared) && !isMultiProductReliable(identity) && !isMultiProductPreview(identity);
 }
 
 /**
  * Una proposta (suggested, anche con banda auto_high, oppure auto_high non
- * applicato in `on`) non è mai affidabile: resta esclusa dai confronti finché
- * non diventa un match applicato confirmed/auto_high in modalità `on`.
+ * applicato in `on`) non è mai affidabile. Eccezione preview coerente:
+ * shadow confirmed/auto_high would-include è anteprima non applicata, non
+ * una proposta esclusa da verificare.
  */
 export function isProposedIdentity(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode === "off") return false;
   if (isMultiProductReliable(identity) || isMultiProductPreview(identity)) return false;
-  if (identity.proposed) return true;
   if (hasSuggestedState(identity)) return true;
+  if (identity.mode === "shadow" && identity.would_include_in_on === true &&
+      identity.reliable !== true && hasRawState(identity, ["confirmed", "auto_high"])) {
+    return false;
+  }
+  if (identity.proposed) return true;
   if (hasRawState(identity, ["auto_high"]) && !isAppliedReliableIdentity(identity)) return true;
   const candidate = identity.candidate_product_uuid;
-  if (candidate && candidate !== identity.product_uuid && identity.reliable !== true) return true;
+  if (candidate && candidate !== identity.product_uuid && identity.reliable !== true &&
+      !(identity.mode === "shadow" && identity.would_include_in_on === true)) return true;
   return false;
 }
 
@@ -375,8 +539,7 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
   }
   if (isMultiProductReliable(identity)) return "multi_product_reliable";
   if (isMultiProductPreview(identity)) return "multi_product_preview";
-  if (raw.includes("multi_product_reliable")) return "multi_product_reliable";
-  if (raw.includes("multi_product_preview")) return "multi_product_preview";
+  if (isIncoherentMultiProduct(identity)) return "mixed";
   if (identity.identity_state === "provisional") return "provisional";
   if (identity.identity_state === "legacy") return "legacy";
   if (raw.includes("mixed_reliable")) return "mixed_reliable";
@@ -407,7 +570,11 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
       ? "suggested_auto_high"
       : "suggested";
   }
-  if (raw.includes("auto_high") && !isAppliedReliableIdentity(identity)) return "proposed_auto_high";
+  if (raw.includes("auto_high") && !isAppliedReliableIdentity(identity)) {
+    return identity.mode === "shadow" && identity.would_include_in_on === true
+      ? "auto_high"
+      : "proposed_auto_high";
+  }
   if (raw.includes("central_identity_unverified")) return "central_identity_unverified";
   if (raw.includes("unknown") || raw.includes("unmatched") || raw.includes("identity_unknown")) return "unknown";
   if (raw.includes("legacy_unknown") || raw.includes("identity_legacy_unknown")) return "legacy_unknown";
@@ -418,6 +585,18 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
 export function identityStateLabelFor(identity?: ProductIdentity | null): string {
   const state = identityDisplayState(identity);
   if (state === "auto_high" && isAppliedReliableIdentity(identity)) return "Automatico affidabile";
+  if (state === "auto_high" && identity?.mode === "shadow" && identity.would_include_in_on === true) {
+    return "Automatico in anteprima · non applicato";
+  }
+  if (state === "confirmed" && identity?.mode === "shadow" && identity.would_include_in_on === true) {
+    return "Confermato in anteprima · non applicato";
+  }
+  if ((state === "confirmed" || state === "auto_high") && identity?.producer_mode === "shadow" &&
+      identity?.mode === "on" && identity.reliable !== true) {
+    return state === "auto_high"
+      ? "Automatico in anteprima · non applicato"
+      : "Confermato in anteprima · non applicato";
+  }
   return identityStateLabel(state);
 }
 
@@ -438,7 +617,8 @@ export function isIdentityPreview(identity?: ProductIdentity | null): boolean {
 }
 
 export function exclusionReasonLabel(reason: string): string {
-  return REASON_LABELS[reason] || reason;
+  if (!reason) return "motivo di esclusione dichiarato dal backend";
+  return REASON_LABELS[reason] || italianCodeLabel(reason, "motivo di esclusione dichiarato dal backend").toLowerCase();
 }
 
 export function hasUnverifiedFallback(identity?: ProductIdentity | null): boolean {
@@ -515,6 +695,7 @@ export function identityTone(identity?: ProductIdentity | null): "ok" | "warn" |
   if (state === "conflict" || state === "rejected" || state === "archived") return "bad";
   if (isMultiProductReliable(identity)) return "ok";
   if (isMultiProductPreview(identity)) return "warn";
+  if (isIncoherentMultiProduct(identity)) return "warn";
   // suggested/auto_high proposto non è mai "ok": è una proposta da verificare
   // ed esclusa dai confronti finché non è applicata in `on`.
   if (isProposedIdentity(identity) || isIdentityReviewState(state)) return "warn";
@@ -532,12 +713,19 @@ export function formatEuro(value?: number | null): string {
 
 export function identityReliabilityLabel(identity?: ProductIdentity | null): string {
   if (!isIdentityVisible(identity)) return "";
-  const wouldInclude = identity?.would_include_in_on ?? identity?.would_be_reliable;
+  // Shape produttore reale shadow confirmed/auto_high: would_be senza
+  // would_include = preview would-include. Suggested would_be mai include.
+  const wouldInclude = identity?.would_include_in_on ??
+    (identity?.mode === "shadow" && identity?.would_be_reliable === true &&
+     hasRawState(identity, ["confirmed", "auto_high"]) && !hasSuggestedState(identity)
+      ? true
+      : undefined);
   const displayState = identityDisplayState(identity);
   if (displayState === "provisional" || displayState === "legacy") {
     return "candidato non confermato · escluso dai confronti affidabili finché non confermato";
   }
   const suggested = hasSuggestedState(identity);
+  if (isIncoherentMultiProduct(identity)) return "aggregato più prodotti incoerente · identità mista da verificare";
   if (isMultiProductReliable(identity)) return "più prodotti affidabili e inclusi";
   if (isMultiProductPreview(identity)) {
     return "più prodotti: sarebbero inclusi se l’identità fosse attiva · ora non applicati, numeri invariati";
@@ -572,7 +760,8 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
   const reliability = identity.reliability || identity;
   const preview = isIdentityPreview(identity);
   const parts: string[] = [identityModeLabel(identity.mode || reliability.mode)];
-  if (isProposedIdentity(identity) && identityDisplayState(identity)) {
+  const proposed = isProposedIdentity(identity) && identityDisplayState(identity);
+  if (proposed) {
     parts.push(`${identityStateLabelFor(identity)} · proposta esclusa dai confronti affidabili`);
   }
   const proposedRows = reliability.suggested_rows ?? reliability.proposed_rows ?? reliability.suggested_auto_high_rows;
@@ -587,7 +776,8 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
     );
   } else if (identity.would_include_in_on != null || identity.would_be_reliable != null || identity.reliable != null) {
     const label = identityReliabilityLabel(identity);
-    if (label) parts.push(label);
+    // Niente duplicazione suggested/proposta: già detta sopra.
+    if (label && !proposed) parts.push(label);
   }
   if (reliability.reliable_percent_rows != null) {
     const percent = Number(reliability.reliable_percent_rows).toLocaleString("it-IT", { maximumFractionDigits: 1 });
@@ -604,7 +794,41 @@ export function identitySummaryText(identity?: ProductIdentity | null): string {
   if (identity.open_review_cases) {
     parts.push(`${identity.open_review_cases} casi da verificare`);
   }
+  const proposedKey = proposedKeyText(identity);
+  if (proposedKey) parts.push(proposedKey);
   return parts.join(" · ");
+}
+
+/** proposed_key/proposed_keys backend, se presenti, dichiarati in UI. */
+export function proposedKeyText(source: any): string {
+  if (!source || typeof source !== "object") return "";
+  const identity = source.identity && typeof source.identity === "object" ? source.identity : {};
+  const keys = [...new Set([
+    ...(Array.isArray(source.proposed_keys) ? source.proposed_keys : []),
+    ...(Array.isArray(identity.proposed_keys) ? identity.proposed_keys : []),
+    source.proposed_key,
+    identity.proposed_key,
+  ].filter((key): key is string => typeof key === "string" && Boolean(key.trim())))];
+  if (!keys.length) return "";
+  const mixed = source.proposed_key_mixed || identity.proposed_key_mixed || keys.length > 1;
+  return mixed
+    ? `chiavi proposte miste: ${keys.join(", ")}`
+    : `chiave proposta: ${keys[0]}`;
+}
+
+/**
+ * Testo dettaglio identità senza duplicazioni: stato una volta,
+ * affidabilità una volta (suggested non ripetuto in tre forme).
+ */
+export function identityDetailText(identity?: ProductIdentity | null): string {
+  if (!isIdentityVisible(identity)) return "";
+  const parts = [identityStateLabelFor(identity)];
+  const reliability = identityReliabilityLabel(identity);
+  const stateText = parts[0].toLowerCase();
+  if (reliability && !stateText.includes(reliability.toLowerCase())) parts.push(reliability);
+  const proposedKey = proposedKeyText(identity);
+  if (proposedKey) parts.push(proposedKey);
+  return parts.filter(Boolean).join(" · ");
 }
 
 export function excludedSummaryText(identity?: ProductIdentity | null): string {
@@ -624,13 +848,22 @@ export function identityStatesToReview(states?: Record<string, number> | null): 
 
 export function isIdentityToReview(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode === "off") return false;
+  if (isIncoherentMultiProduct(identity)) return true;
   if (isMultiProductReliable(identity) || isMultiProductPreview(identity)) {
     return Boolean(identity.open_review_cases) || Number(identity.needs_review_rows || 0) > 0;
+  }
+  // Singolo shadow confirmed/auto_high would-include coerente: preview,
+  // non review (salvo esclusioni/casi aperti dichiarati).
+  if (identity.mode === "shadow" && identity.would_include_in_on === true &&
+      identity.reliable !== true && hasRawState(identity, ["confirmed", "auto_high"]) &&
+      !hasSuggestedState(identity) && !Number(identity.needs_review_rows || 0) &&
+      !Number((identity.reliability || identity).excluded_rows || 0)) {
+    return Boolean(identity.open_review_cases);
   }
   // Aggregato registro coerente (anche singolo prodotto): on affidabile o
   // shadow would-include con soli stati confirmed/auto_high non è review.
   const aggregateStates = Object.entries(identity.states || {}).filter(([, n]) => Number(n) > 0).map(([k]) => k);
-  if (aggregateStates.length && aggregateStates.every((k) => ["confirmed", "auto_high", "mixed_reliable", "mixed_preview"].includes(k)) &&
+  if (aggregateStates.length && aggregateStates.every((k) => ["confirmed", "auto_high", "mixed_reliable", "mixed_preview", "multi_product_reliable", "multi_product_preview"].includes(k)) &&
       ((identity.mode === "on" && identity.reliable === true) ||
        (identity.mode === "shadow" && identity.would_include_in_on === true && identity.reliable !== true)) &&
       !Number(identity.needs_review_rows || 0)) {
@@ -676,6 +909,9 @@ export function identityCsvValues(
     candidate_product_uuid?: string | null;
     product_uuids?: string[];
     candidate_product_uuids?: string[];
+    proposed_product_uuids?: string[];
+    proposed_key?: string | null;
+    proposed_keys?: string[];
     identity?: ProductIdentity | null;
   },
   aggregate?: ProductIdentity | null,
@@ -700,6 +936,7 @@ export function identityCsvValues(
   const multiUuids = [...new Set([
     ...(item.product_uuids || []), ...(identity?.product_uuids || []),
     ...(item.candidate_product_uuids || []), ...(identity?.candidate_product_uuids || []),
+    ...(item.proposed_product_uuids || []), ...(identity?.proposed_product_uuids || []),
   ].filter(Boolean))];
   const appliedUuid = isAppliedReliableIdentity(effectiveIdentity)
     ? item.product_uuid || identity?.product_uuid || ""
@@ -714,7 +951,7 @@ export function identityCsvValues(
     multiReliable ? `più prodotti affidabili${multiUuids.length ? ` (${multiUuids.length} UUID)` : ""}`
       : multiPreview ? `più prodotti in anteprima, non applicati${multiUuids.length ? ` (${multiUuids.length} UUID candidati)` : ""}`
       : appliedUuid ? canonical : candidateName ? `candidato: ${candidateName}` : canonical ? `dichiarato non applicato: ${canonical}` : "",
-    effectiveIdentity ? identityStateLabelFor(effectiveIdentity) : "",
+    effectiveIdentity ? [identityStateLabelFor(effectiveIdentity), proposedKeyText(item) || proposedKeyText(effectiveIdentity)].filter(Boolean).join(" · ") : "",
     effectiveIdentity ? identityReliabilityLabel(effectiveIdentity) : "",
     multiReliable && multiUuids.length ? multiUuids.join(", ")
       : multiPreview && multiUuids.length ? `candidati: ${multiUuids.join(", ")}`
@@ -1060,28 +1297,47 @@ function canonicalUuid(value: unknown): string | null {
 
 /**
  * Identità da contratto centrale/cache (`product_identity`), validata in
- * UI con le stesse regole strette del backend: affidabile solo contratto
- * v1 mode=on, match applicato confirmed/auto_high (status=banda), UUID
- * canonico, prodotto attivo con identity_state=confirmed, canonico non
- * vuoto, supplier_id_local positivo e score in [0,1]. Provisional/legacy,
- * UUID bogus o autodichiarazioni restano dichiarati non verificati.
- * Serve anche online, dove non c'è la risposta locale con la modalità:
- * la modalità si ricava dal contratto stesso.
+ * UI con le stesse regole strette del backend.
+ *
+ * Shape REALE del produttore (`central_identity_contract`): niente
+ * `would_include_in_on`/`applied`/`supplier_codes`; in shadow
+ * confirmed/auto_high `product_uuid=null`, candidato UUID+nome presenti,
+ * `canonical_name` = descrizione fallback, `reliable=false`,
+ * `would_be_reliable=true`. In on applicato candidato assente,
+ * `product_uuid`+`canonical_name` reali, `would_be_reliable=false`.
+ * Shape arricchita (area A) con `applied`/`would_include_in_on`
+ * espliciti è supportata solo se coerente: flag incoerenti = fail-closed
+ * (mai reliable/would-include/candidato economico).
+ *
+ * Consumatore: `off` esplicito => nessuna identità; `shadow` converte un
+ * contratto on affidabile in preview candidato would-include (mai
+ * reliable/applied); `on` non rende economico un contratto shadow.
  */
 export function centralContractIdentity(row: any, currentMode?: string | null): ProductIdentity | null {
+  if (currentMode === "off") return null;
   const contract = row?.product_identity;
   if (!contract || typeof contract !== "object" || Array.isArray(contract)) return null;
-  const mode = ["off", "shadow", "on"].includes(contract.mode) ? contract.mode : null;
-  if (!mode) return null;
-  if (mode === "off") return { mode: "off", state: "legacy", reliable: null, would_include_in_on: false };
+  const producerMode = ["off", "shadow", "on"].includes(contract.mode) ? contract.mode : null;
+  if (!producerMode) return null;
+  const consumerMode = currentMode === "shadow" || currentMode === "on" ? currentMode : null;
+  if (producerMode === "off") {
+    if (!consumerMode) {
+      return { mode: "off", producer_mode: "off", state: "legacy", reliable: null, would_be_reliable: false, would_include_in_on: false, applied: false };
+    }
+    return {
+      mode: consumerMode, producer_mode: "off", state: "unknown",
+      reliable: false, would_be_reliable: false, would_include_in_on: false,
+      applied: false, economic_effect: "none", product_uuid: null,
+      candidate_product_uuid: null, canonical_name: null,
+      candidate_canonical_name: null,
+      exclusion_reason: "central_identity_unverified", source: "central_contract",
+    };
+  }
+  const effectiveMode = consumerMode || producerMode;
   const productUuid = canonicalUuid(contract.product_uuid);
   const candidateUuid = canonicalUuid(contract.candidate_product_uuid);
   const isStr = (v: unknown) => v == null || typeof v === "string";
   const isBool = (v: unknown) => v == null || typeof v === "boolean";
-  // Shape allineata al validatore backend: campi noti con tipo sbagliato
-  // (fallback_name lista, supplier_codes stringa, candidato canonico
-  // numerico, UUID numerico, flag non booleani…) invalidano il contratto:
-  // mai affidabile/would-be, mai candidato economico dichiarato.
   const shapeValid = Boolean(
     isStr(contract.contract_version) && isStr(contract.match_status) &&
     isStr(contract.match_band) && isStr(contract.identity_state) &&
@@ -1105,67 +1361,71 @@ export function centralContractIdentity(row: any, currentMode?: string | null): 
   const scoreValid = score == null || (typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1);
   const canonical = typeof contract.canonical_name === "string" ? contract.canonical_name.trim() : "";
   const candidateName = typeof contract.candidate_canonical_name === "string" ? contract.candidate_canonical_name.trim() : "";
-  const contractValid = Boolean(
+  const baseValid = Boolean(
     contract.contract_version === "product-identity-v1" && shapeValid && supplierValid && scoreValid,
   );
-  const effectiveMode = currentMode === "shadow" || currentMode === "on" ? currentMode : mode;
   const appliedShape = ["confirmed", "auto_high"].includes(matchStatus) && matchBand === matchStatus;
+  const suggestedShape = matchStatus === "suggested";
   const coherentProduct = Boolean(
     contract.product_status === "active" && contract.identity_state === "confirmed",
   );
-  // Economico solo on+on applicato: shadow (contratto o modalità locale)
-  // non è mai reliable/applied, anche se il contratto si dichiara tale.
-  const reliable = Boolean(
-    contractValid && mode === "on" && effectiveMode === "on" &&
-    contract.reliable === true && contract.applied !== false && productUuid &&
-    (contract.candidate_product_uuid == null || candidateUuid === productUuid) &&
-    appliedShape && coherentProduct && canonical &&
+  // Riferimento: candidato se presente (shadow/suggested reale), altrimenti
+  // prodotto applicato (on reale consumato in shadow: candidato assente).
+  const referenceUuid = candidateUuid || productUuid;
+  const referenceName = candidateUuid ? candidateName : canonical;
+  const referenceCoherent = Boolean(
+    referenceUuid && referenceName && coherentProduct &&
+    (!candidateUuid || !productUuid || candidateUuid === productUuid),
+  );
+  const producerReliable = Boolean(
+    baseValid && producerMode === "on" && contract.reliable === true &&
+    appliedShape && coherentProduct && productUuid && canonical &&
+    (!candidateUuid || candidateUuid === productUuid) &&
     (contract.candidate_canonical_name == null || candidateName),
   );
-  // Would-be/would-include shadow: match applicato confirmed/auto_high
-  // dichiarato would_be_reliable + would_include_in_on=true dal backend,
-  // candidato attivo confermato. Suggested (anche banda auto_high) resta
-  // proposta esclusa: would_include mai true per suggested.
-  const shadowPreview = effectiveMode === "shadow";
-  const wouldBe = Boolean(
-    !reliable && contractValid &&
-    (contract.reliable !== true || (mode === "on" && shadowPreview)) &&
-    (contract.would_be_reliable === true ||
-      (mode === "on" && shadowPreview && contract.reliable === true)) &&
-    (contract.applied !== true || (mode === "on" && shadowPreview)) &&
-    appliedShape && candidateUuid &&
-    (contract.product_uuid == null || productUuid === candidateUuid) &&
-    coherentProduct && candidateName &&
-    (mode === "shadow" || (mode === "on" && shadowPreview && contract.reliable === true)),
+  const producerWouldBe = Boolean(
+    baseValid && !producerReliable && contract.reliable !== true &&
+    contract.would_be_reliable === true && referenceCoherent &&
+    ((producerMode === "shadow" && appliedShape) ||
+      (suggestedShape && matchBand === "auto_high")),
   );
-  const wouldInclude = Boolean(
-    reliable ||
-    (shadowPreview && wouldBe &&
-      (contract.would_include_in_on === true || mode === "on")),
+  const producerWouldInclude = Boolean(
+    producerReliable ||
+    (producerWouldBe && producerMode === "shadow" && appliedShape),
+  );
+  // Flag arricchiti incoerenti col derivato: fail-closed totale.
+  const flagsIncoherent = Boolean(
+    (contract.applied != null && contract.applied !== producerReliable) ||
+    (contract.would_include_in_on != null && contract.would_include_in_on !== producerWouldInclude) ||
+    (contract.reliable === true && !producerReliable) ||
+    (contract.would_be_reliable === true && !producerWouldBe && !producerReliable),
+  );
+  const contractValid = baseValid && !flagsIncoherent;
+  const reliable = Boolean(contractValid && producerReliable && effectiveMode === "on");
+  const previewWouldInclude = Boolean(
+    contractValid && effectiveMode === "shadow" &&
+    (producerReliable || producerWouldInclude),
   );
   const suggestedWouldBe = Boolean(
-    !reliable && contractValid && contract.reliable !== true &&
-    contract.would_be_reliable === true && matchStatus === "suggested" &&
-    matchBand === "auto_high" && candidateUuid && coherentProduct && candidateName &&
-    (contract.product_uuid == null || productUuid === candidateUuid),
+    contractValid && producerWouldBe && suggestedShape,
   );
-  // Stato dichiarato come backend: archived > provisional/legacy (solo con
-  // match applicato/suggested) > suggested > applicato > conflict/rejected.
-  const state = contract.product_status === "archived" && (appliedShape || matchStatus === "suggested")
+  const wouldInclude = reliable || previewWouldInclude;
+  const wouldBe = Boolean(reliable || previewWouldInclude || suggestedWouldBe);
+  const state = contract.product_status === "archived" && (appliedShape || suggestedShape)
     ? "archived"
     : (contract.identity_state === "provisional" || contract.identity_state === "legacy") &&
-        (appliedShape || matchStatus === "suggested")
+        (appliedShape || suggestedShape)
       ? contract.identity_state
-      : matchStatus === "suggested" ? "suggested"
-      : appliedShape ? matchStatus
+      : suggestedShape ? "suggested"
+      : appliedShape && contractValid ? matchStatus
       : ["conflict", "rejected", "legacy_unknown"].includes(matchStatus) ? matchStatus
       : "unknown";
-  const declaredCandidate = wouldBe || suggestedWouldBe ||
-    (state === "suggested" && contractValid && candidateUuid && coherentProduct &&
-      candidateName && (contract.product_uuid == null || productUuid === candidateUuid))
-    ? candidateUuid
+  const declaredCandidate = !reliable && contractValid && referenceCoherent &&
+    (previewWouldInclude || suggestedWouldBe ||
+      (state === "suggested" && candidateUuid))
+    ? referenceUuid
     : null;
-  const reason = reliable ? null
+  const reason = wouldInclude ? null
     : state === "suggested" ? "identity_suggested"
     : state === "provisional" ? "identity_provisional"
     : state === "legacy" ? "identity_legacy_not_confirmed"
@@ -1176,12 +1436,13 @@ export function centralContractIdentity(row: any, currentMode?: string | null): 
     : "central_identity_unverified";
   return {
     mode: effectiveMode,
+    producer_mode: producerMode,
     state,
     identity_state: typeof contract.identity_state === "string" ? contract.identity_state : null,
     match_status: matchStatus || null,
     match_band: matchBand || null,
     reliable: effectiveMode === "on" ? reliable : false,
-    would_be_reliable: reliable || wouldBe || suggestedWouldBe,
+    would_be_reliable: wouldBe,
     would_include_in_on: wouldInclude,
     applied: reliable,
     economic_effect: reliable ? "applied" : "none",
@@ -1189,15 +1450,17 @@ export function centralContractIdentity(row: any, currentMode?: string | null): 
     product_uuid: reliable ? productUuid : null,
     candidate_product_uuid: declaredCandidate,
     canonical_name: reliable ? canonical : null,
-    candidate_canonical_name: declaredCandidate ? candidateName || null : null,
+    candidate_canonical_name: declaredCandidate ? referenceName || null : null,
     supplier_code: typeof contract.supplier_code === "string" ? contract.supplier_code : null,
-    supplier_codes: Array.isArray(contract.supplier_codes) ? contract.supplier_codes : undefined,
+    supplier_codes: contractValid && Array.isArray(contract.supplier_codes) ? contract.supplier_codes : undefined,
     exclusion_reason: reason,
     source: "central_contract",
   };
 }
 
 export function identityBadgeText(row: any, mode?: string | null): string {
+  // Consumatore off esplicito: nessun badge, mai "affidabile e inclusa".
+  if (mode === "off") return "";
   // Con contratto centrale presente decide il validatore UI, mai un
   // `identity` autodichiarato dalla riga/cache.
   const contractIdentity = row?.product_identity ? centralContractIdentity(row, mode) : null;
@@ -1207,19 +1470,27 @@ export function identityBadgeText(row: any, mode?: string | null): string {
     ? { mode: effectiveMode, state: "unknown", exclusion_reason: "central_identity_unverified" }
     : row?.identity);
   if (!identity) return "Senza identità verificata · da verificare";
-  const parts = [identityStateLabelFor({ ...identity, mode: identity.mode || effectiveMode })];
-  const reliability = identityReliabilityLabel({ ...identity, mode: identity.mode || effectiveMode });
+  const effectiveIdentity = { ...identity, mode: effectiveMode };
+  const parts = [identityStateLabelFor(effectiveIdentity)];
+  const reliability = identityReliabilityLabel(effectiveIdentity);
   if (reliability) parts.push(reliability);
   const code = row?.supplier_code || row?.codice_articolo_fornitore || identity.supplier_code;
   if (code) parts.push(`codice ${code}`);
-  const canonical = isAppliedReliableIdentity({ ...identity, mode: identity.mode || effectiveMode })
+  const canonical = isAppliedReliableIdentity(effectiveIdentity)
     ? identity.canonical_name || row?.canonical_name
     : null;
-  const candidate = identity.candidate_canonical_name;
+  const candidate = identity.candidate_canonical_name ||
+    (effectiveMode === "shadow" && identity.would_include_in_on === true
+      ? identity.canonical_name || row?.candidate_canonical_name
+      : null);
   if (canonical) parts.push(`canonico: ${canonical}`);
   else if (candidate) parts.push(`candidato: ${candidate}`);
+  const proposedKey = proposedKeyText(row) || proposedKeyText(identity);
+  if (proposedKey) parts.push(proposedKey);
   const reason = searchReasonLabel(row?.search_reason || identity.search_reason);
-  if (reason) parts.push(reason);
+  // Niente duplicazione suggested: stato+affidabilità lo dicono già.
+  const suggested = hasSuggestedState(effectiveIdentity);
+  if (reason && !(suggested && /suggerit/.test(reason))) parts.push(reason);
   return parts.filter(Boolean).join(" · ");
 }
 
@@ -1287,8 +1558,40 @@ export function identityScopeLabel(scope?: string | null): string {
       "righe prezzo per numero fattura; movimenti non inclusi",
     price_lines_by_invoice_number: "righe prezzo per numero fattura",
     distinct_articles_by_internal_key_movements: "articoli distinti per chiave interna nei movimenti",
+    returned_page: "solo pagina restituita",
+    page_items_only: "solo voci della pagina restituita",
+    fetched_deduped_before_limit: "perimetro scaricato e deduplicato prima del limite di pagina",
+    fetched_before_limit: "perimetro scaricato prima del limite di pagina",
+    fetched_cap_before_pagination: "perimetro scaricato con cap prima della paginazione",
+    full_cache: "intera cache locale",
+    "full-cache": "intera cache locale",
+    central_online_page_cap: "centrale online, perimetro con cap dichiarato",
+    "central-online-page-cap": "centrale online, perimetro con cap dichiarato",
+    central_online_fetched_cap: "centrale online, perimetro scaricato con cap dichiarato",
+    supplier_period_loaded: "intero ambito fornitore/periodo caricato",
+    distinct_articles: "articoli distinti",
+    supplier: "ambito fornitore",
+    global: "globale",
   };
-  return scope ? labels[scope] || scope : "";
+  return scope ? labels[scope] || italianCodeLabel(scope, "ambito dichiarato dal backend").toLowerCase() : "";
+}
+
+/** Etichetta sorgente catalogo/ricerca, pool misto incluso. */
+export function catalogSourceLabel(meta: any): string {
+  const sources = meta?.pool_sources || meta?.sources;
+  const one = (source: string) => ({
+    central: "centrale",
+    central_fallback: "centrale (fallback)",
+    local: "archivio locale",
+    mixed: "pool misto locale+centrale",
+    "supabase-online": "centrale online",
+    supabase: "centrale online",
+    "sqlite-cache": "cache locale del centrale",
+  } as Record<string, string>)[source] || italianCodeLabel(source, "sorgente dichiarata dal backend").toLowerCase();
+  if (Array.isArray(sources) && sources.length) {
+    return [...new Set(sources.map((source: any) => one(String(source))))].join(" + ");
+  }
+  return meta?.source ? one(String(meta.source)) : "";
 }
 
 export interface UnitStats {
@@ -1301,6 +1604,7 @@ export interface UnitStats {
   dominantUnit: string | null;
   dominantUnitTied: boolean;
   tiedUnits: string[];
+  dominantUnitDeclaredMismatch?: boolean;
   otherUnits: Array<{ unit: string; purchases: number }>;
 }
 
@@ -1312,13 +1616,21 @@ export function selectUnitStats(detail: any, selectedUnit?: string | null, histo
   // pareggio dichiarato, mai dominante "a caso" dall'ordine chiavi.
   const rankedUnits = [...units].sort((a, b) =>
     Number(byUnit[b]?.purchases || 0) - Number(byUnit[a]?.purchases || 0) || a.localeCompare(b));
-  const declaredDominant = stats.dominant_unit || detail?.dominant_unit || null;
-  const dominantUnit = declaredDominant || rankedUnits[0] || null;
+  const declaredRaw = stats.dominant_unit || detail?.dominant_unit || null;
+  // Dominante dichiarata fuori dalle unità note: ignorata. Se è nota ma
+  // non è la più acquistata, resta dichiarata ma segnalata incoerente;
+  // a pari acquisti la scelta è deterministica (nome asc) e dichiarata.
+  const declaredDominant = declaredRaw && units.includes(declaredRaw) ? declaredRaw : null;
   const topPurchases = rankedUnits.length ? Number(byUnit[rankedUnits[0]]?.purchases || 0) : 0;
   const tiedUnits = topPurchases > 0
     ? rankedUnits.filter((u) => Number(byUnit[u]?.purchases || 0) === topPurchases)
     : [];
-  const dominantUnitTied = tiedUnits.length > 1 && (!declaredDominant || tiedUnits.includes(declaredDominant));
+  const dominantUnit = declaredDominant || rankedUnits[0] || null;
+  const dominantUnitTied = tiedUnits.length > 1 && Boolean(dominantUnit && tiedUnits.includes(dominantUnit));
+  const dominantUnitDeclaredMismatch = Boolean(
+    declaredDominant && topPurchases > 0 &&
+    Number(byUnit[declaredDominant]?.purchases || 0) < topPurchases,
+  );
   const unit = selectedUnit || dominantUnit || "";
   const selected = byUnit[unit];
   const group = (historyGroups || []).find((entry) => entry.unit === unit);
@@ -1338,6 +1650,7 @@ export function selectUnitStats(detail: any, selectedUnit?: string | null, histo
       dominantUnit,
       dominantUnitTied,
       tiedUnits: dominantUnitTied ? tiedUnits : [],
+      dominantUnitDeclaredMismatch,
       otherUnits,
     };
   }
@@ -1352,29 +1665,63 @@ export function selectUnitStats(detail: any, selectedUnit?: string | null, histo
       dominantUnit,
       dominantUnitTied,
       tiedUnits: dominantUnitTied ? tiedUnits : [],
+      dominantUnitDeclaredMismatch,
       otherUnits,
     };
   }
-  return { unit, purchases: 0, pricedPurchases: 0, minPrice: null, maxPrice: null, avgPrice: null, dominantUnit, dominantUnitTied, tiedUnits: dominantUnitTied ? tiedUnits : [], otherUnits };
+  return { unit, purchases: 0, pricedPurchases: 0, minPrice: null, maxPrice: null, avgPrice: null, dominantUnit, dominantUnitTied, tiedUnits: dominantUnitTied ? tiedUnits : [], dominantUnitDeclaredMismatch, otherUnits };
 }
 
-export function catalogPageMetaText(meta: any, returned: number, page = 1, pageSize = 50): string {
+export function catalogPageMetaText(
+  meta: any,
+  returned: number,
+  page = 1,
+  pageSize = 50,
+  options: { loaded?: number } = {},
+): string {
   if (!meta || typeof meta.total !== "number") return `${returned} prodotti caricati`;
+  const poolTotal = typeof meta.pool_total === "number" ? meta.pool_total : meta.total;
+  const fetchTruncated = Boolean(meta.fetch_truncated);
+  const aliasTruncated = Boolean(
+    meta.alias_candidates_truncated ||
+    meta.alias_candidate_meta?.identity_candidates_truncated ||
+    meta.alias_candidate_meta?.identity_candidate_scan_truncated,
+  );
+  const truncated = Boolean(fetchTruncated || aliasTruncated || meta.truncated || meta.pool_truncated || meta.total_truncated);
+  const loaded = options.loaded ?? (typeof meta.returned === "number" ? meta.returned : returned);
   const start = returned ? (page - 1) * pageSize + 1 : 0;
   const end = returned ? (page - 1) * pageSize + returned : 0;
-  const poolTotal = meta.pool_total ?? meta.total;
-  const truncated = Boolean(meta.fetch_truncated || meta.truncated || meta.pool_truncated);
-  // `total` è il pool caricato/deduplicato, non necessariamente l'archivio:
-  // con fetch troncato è un minimo dichiarato, mai un totale esatto.
-  let text = truncated
-    ? `Prodotti ${start}–${end} di almeno ${poolTotal} nel pool caricato`
-    : `Prodotti ${start}–${end} di ${poolTotal} nel pool`;
-  if (typeof meta.central_total === "number" && meta.central_total !== poolTotal) {
-    text += ` · totale centrale dichiarato ${meta.central_total}`;
+  // `total` è il pool noto/deduplicato, non l'archivio: con troncamento è
+  // un minimo dichiarato. Pagina oltre il pool: dichiarato, non inventato.
+  let text: string;
+  if (!returned) {
+    text = poolTotal
+      ? `Nessun prodotto in questa pagina · pool noto ${truncated ? "almeno " : ""}${poolTotal}`
+      : "Nessun prodotto nel pool";
+  } else if (start > poolTotal && poolTotal > 0) {
+    text = `Prodotti ${start}–${end} oltre il pool noto di ${poolTotal} (metadata incoerenti, voci caricate ${loaded})`;
+  } else {
+    text = truncated
+      ? `Prodotti ${start}–${end} di almeno ${poolTotal} nel pool caricato`
+      : `Prodotti ${start}–${end} di ${poolTotal} nel pool`;
   }
-  if (truncated) {
+  const source = catalogSourceLabel(meta);
+  if (source) text += ` · sorgente ${source}`;
+  if (typeof meta.central_total === "number" && meta.central_total !== poolTotal) {
+    text += meta.central_total < poolTotal
+      ? ` · totale centrale dichiarato ${meta.central_total} (inferiore al pool: metadata incoerenti)`
+      : ` · totale centrale dichiarato ${meta.central_total}`;
+  }
+  if (fetchTruncated) {
     text += ` · fetch centrale troncato${meta.fetch_limit ? ` a ${meta.fetch_limit}` : ""}: altri prodotti oltre il pool, restringi la ricerca`;
-  } else if (meta.has_more) text += " · altre voci nel pool caricato";
+  }
+  if (aliasTruncated) {
+    text += " · candidati alias troncati: pool alias incompleto, restringi la ricerca";
+  }
+  if (!truncated && meta.has_more) text += " · altre voci nel pool caricato";
+  if (meta.pagination_capped || meta.max_reachable) {
+    text += ` · paginazione centrale cappata${meta.max_reachable ? ` a ${meta.max_reachable} voci raggiungibili` : ""}`;
+  }
   if (meta.total_basis === "pool_before_legacy_page_grouping") {
     text += " · totale pool prima del raggruppamento legacy: la pagina può mostrare meno voci";
   } else if (meta.total_basis === "pool_after_dedupe_before_page_shape") {
@@ -1382,31 +1729,46 @@ export function catalogPageMetaText(meta: any, returned: number, page = 1, pageS
   } else if (meta.total_basis === "online_page_only") {
     text += " · totale archivio non dichiarato online";
   } else if (meta.total_basis) {
-    text += " · base totale pool dichiarata dal backend";
+    text += ` · base totale: ${italianCodeLabel(meta.total_basis).toLowerCase()}`;
   }
-  if (typeof meta.limit === "number" && typeof meta.returned === "number") {
-    text += ` · caricate ${meta.returned} voci (limite richiesta ${meta.limit})`;
+  if (typeof meta.limit === "number") {
+    text += ` · voci caricate ${loaded} (limite richiesta ${meta.limit}${typeof meta.returned === "number" && meta.returned !== loaded ? `, restituite backend ${meta.returned}` : ""})`;
   }
   return text;
 }
 
-export function productCheckboxLabel(item: any): string {
-  const name = item?.nome_canonico || item?.canonical_name || "prodotto";
-  const parts = [`Seleziona ${name} per unire`];
+function productReferenceParts(item: any): string[] {
+  const parts: string[] = [];
   const unit = productUnitOf(item);
   if (unit) parts.push(`unità ${unit}`);
   if (item?.categoria) parts.push(`categoria ${item.categoria}`);
   const brand = item?.marca || item?.recognition?.brand;
   if (brand) parts.push(`marca ${brand}`);
   const status = item?.status || item?.product_status || item?.identity?.product_status;
-  if (status && status !== "active") parts.push(`stato ${status === "archived" ? "archiviato" : status}`);
+  if (status && status !== "active") parts.push(`stato ${identityStateLabel(status).toLowerCase()}`);
   if (item?.identity && isIdentityVisible(item.identity)) {
     parts.push(identityStateLabelFor(item.identity).toLowerCase());
   }
-  const uuid = item?.product_uuid || item?.uuid || item?.identity?.product_uuid || item?.identity?.candidate_product_uuid;
-  if (uuid) parts.push(`riferimento ${String(uuid).slice(-6)}`);
+  // UUID completo: il suffisso può collidere tra omonimi.
+  const productUuid = item?.product_uuid || item?.uuid || item?.identity?.product_uuid;
+  const candidateUuid = item?.candidate_product_uuid || item?.identity?.candidate_product_uuid;
+  if (productUuid) parts.push(`UUID ${productUuid}`);
+  else if (candidateUuid) parts.push(`UUID candidato ${candidateUuid}`);
   else if (item?.product_id || item?.id) parts.push(`riferimento ${item.product_id || item.id}`);
-  return parts.join(", ");
+  const proposedKey = proposedKeyText(item);
+  if (proposedKey) parts.push(proposedKey);
+  return parts;
+}
+
+export function productCheckboxLabel(item: any): string {
+  const name = item?.nome_canonico || item?.canonical_name || "prodotto";
+  return [`Seleziona ${name} per unire`, ...productReferenceParts(item)].join(", ");
+}
+
+/** Aria-label dettaglio: omonimi distinguibili per unità e UUID completo. */
+export function productDetailLabel(item: any, displayName?: string | null): string {
+  const name = displayName || item?.nome_canonico || item?.canonical_name || "prodotto";
+  return [`Apri dettaglio ${name}`, ...productReferenceParts(item)].join(", ");
 }
 
 const DAY_MONTHS = ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
@@ -1417,21 +1779,316 @@ export function fullDayLabel(iso: string): string {
   return month ? `${Number(match[3])} ${month} ${match[1]}` : String(iso);
 }
 
+
+export const ONLINE_SEARCH_FETCH_CAP = 500;
+
+const LEGAL_TOKEN_SEQUENCES = [
+  ["s", "c", "a", "r", "l"], ["s", "a", "p", "a"], ["s", "r", "l", "s"],
+  ["s", "r", "l"], ["s", "p", "a"], ["s", "a", "s"], ["s", "n", "c"],
+  ["societa", "cooperativa", "sociale"], ["societa", "cooperativa"],
+  ["cooperativa", "sociale"], ["coop", "soc"], ["soc", "coop"],
+];
+const LEGAL_TOKENS = new Set(["srl", "spa", "sas", "snc", "srls", "sapa", "scarl", "unipersonale"]);
+
+function normalizeSupplierText(name: unknown): string {
+  return String(name || "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Chiave fornitore senza forma societaria, stessa semantica backend:
+ * "Alfa S.R.L." = "Alfa SRL" = "Alfa S.p.A."; sequenze puntate solo come
+ * sequenza, "S.a.s. & C." perde anche la C finale.
+ */
+const supplierKeyCache = new Map<string, string>();
+export function supplierOccurrenceKey(name: unknown): string {
+  const raw = String(name || "");
+  const cached = supplierKeyCache.get(raw);
+  if (cached !== undefined) return cached;
+  const result = supplierOccurrenceKeyUncached(raw);
+  if (supplierKeyCache.size > 4096) supplierKeyCache.clear();
+  supplierKeyCache.set(raw, result);
+  return result;
+}
+
+function supplierOccurrenceKeyUncached(name: unknown): string {
+  const normalized = normalizeSupplierText(name);
+  const tokens = normalized ? normalized.split(" ") : [];
+  if (tokens.length <= 1) return normalized;
+  const kept: string[] = [];
+  let removedLegal = false;
+  for (let index = 0; index < tokens.length;) {
+    const sequence = LEGAL_TOKEN_SEQUENCES.find((seq) =>
+      seq.every((token, offset) => tokens[index + offset] === token));
+    if (sequence) { removedLegal = true; index += sequence.length; continue; }
+    if (LEGAL_TOKENS.has(tokens[index]) || (tokens[index] === "ss" && index === tokens.length - 1)) {
+      removedLegal = true; index += 1; continue;
+    }
+    kept.push(tokens[index]); index += 1;
+  }
+  if (removedLegal && kept.length > 1 && kept[kept.length - 1] === "c") kept.pop();
+  return kept.join(" ") || normalized;
+}
+
+export type SupplierBreakdownEntry = { supplier: string; rows: number };
+
+export function supplierBreakdownNormalized(
+  rows: any[],
+  supplierKey = "supplier_name",
+): SupplierBreakdownEntry[] {
+  const grouped = new Map<string, SupplierBreakdownEntry>();
+  for (const row of rows || []) {
+    const raw = String(row?.[supplierKey] || row?.supplier || "—");
+    const key = supplierOccurrenceKey(raw) || "—";
+    const entry = grouped.get(key) || { supplier: raw, rows: 0 };
+    entry.rows += 1;
+    grouped.set(key, entry);
+  }
+  return [...grouped.values()].sort((a, b) => b.rows - a.rows || a.supplier.localeCompare(b.supplier));
+}
+
+/** Unisce una breakdown gateway/backend per forma societaria. */
+export function mergeSupplierBreakdown(list: any): SupplierBreakdownEntry[] | null {
+  if (!Array.isArray(list)) return null;
+  const grouped = new Map<string, SupplierBreakdownEntry>();
+  for (const entry of list) {
+    const raw = String(entry?.supplier || entry?.supplier_name || "—");
+    const rows = Number(entry?.rows ?? entry?.count ?? 0);
+    if (!Number.isFinite(rows)) continue;
+    const key = supplierOccurrenceKey(raw) || "—";
+    const merged = grouped.get(key) || { supplier: raw, rows: 0 };
+    merged.rows += rows;
+    grouped.set(key, merged);
+  }
+  return [...grouped.values()].sort((a, b) => b.rows - a.rows || a.supplier.localeCompare(b.supplier));
+}
+
+/** Interleave per fornitore (forma legale unita), ordine base stabile. */
+export function diversifyBySupplierNormalized<T = any>(rows: T[], supplierKey = "supplier_name"): T[] {
+  const buckets = new Map<string, T[]>();
+  const order: string[] = [];
+  for (const row of rows || []) {
+    const key = supplierOccurrenceKey((row as any)?.[supplierKey] || (row as any)?.supplier) || "—";
+    if (!buckets.has(key)) { buckets.set(key, []); order.push(key); }
+    buckets.get(key)!.push(row);
+  }
+  const out: T[] = [];
+  const positions = new Map<string, number>();
+  let remaining = (rows || []).length;
+  while (remaining > 0) {
+    for (const key of order) {
+      const bucket = buckets.get(key)!;
+      const position = positions.get(key) || 0;
+      if (position >= bucket.length) continue;
+      out.push(bucket[position]);
+      positions.set(key, position + 1);
+      remaining -= 1;
+    }
+  }
+  return out;
+}
+
+function onlineTier(identity: ProductIdentity | null | undefined): number {
+  if (identity?.reliable === true) return 0;
+  if (identity?.would_be_reliable === true || identity?.would_include_in_on === true) return 1;
+  return 2;
+}
+
+/**
+ * Ordine ricerca online dichiarato: in `on` tier affidabili prima,
+ * would-be secondo, diversificazione fornitori dentro ogni tier; in
+ * shadow/off ordine legacy diversificato senza tier identità (shadow è
+ * solo preview, numeri/ordine legacy invariati), come backend centrale.
+ */
+export function orderOnlineSearchEntries<T extends { item: any; identity: ProductIdentity | null }>(
+  entries: T[],
+  mode?: string | null,
+): T[] {
+  if (mode !== "on") {
+    const diversified = diversifyBySupplierNormalized(entries.map((entry) => entry.item));
+    const queues = new Map<any, T[]>();
+    for (const entry of entries) {
+      const queue = queues.get(entry.item) || [];
+      queue.push(entry); queues.set(entry.item, queue);
+    }
+    const used = new Map<any, number>(); return diversified.map((item) => { const queue = queues.get(item)!; const index = used.get(item) || 0; used.set(item, index + 1); return queue[index]; });
+  }
+  const ordered: T[] = [];
+  for (const tier of [0, 1, 2]) {
+    const inTier = entries.filter((entry) => onlineTier(entry.identity) === tier);
+    const diversified = diversifyBySupplierNormalized(inTier.map((entry) => entry.item));
+    const queues = new Map<any, T[]>();
+    for (const entry of inTier) {
+      const queue = queues.get(entry.item) || [];
+      queue.push(entry); queues.set(entry.item, queue);
+    }
+    const used = new Map<any, number>(); ordered.push(...diversified.map((item) => { const queue = queues.get(item)!; const index = used.get(item) || 0; used.set(item, index + 1); return queue[index]; }));
+  }
+  return ordered;
+}
+
+const finiteCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+
+/**
+ * Shaping ricerca online su perimetro scaricato dichiarato (cap 500):
+ * valida contratti col modo consumatore, ordina per tier/diversificazione
+ * PRIMA di limit+offset reali, conteggi sul perimetro scaricato (o scope
+ * gateway più ampio se dichiarato con conteggi), fornitori uniti per
+ * forma societaria, fetched vs totale dichiarato distinti.
+ */
+export function shapeOnlineSearchResult(options: {
+  fetched: any[];
+  gateway?: any;
+  limit: number;
+  offset: number;
+  fetchCap?: number;
+}): any {
+  const gateway = options.gateway || {};
+  const fetchCap = Math.max(1, Math.min(options.fetchCap || ONLINE_SEARCH_FETCH_CAP, ONLINE_SEARCH_FETCH_CAP));
+  const limit = Math.max(1, Math.floor(options.limit) || 50);
+  const offset = Math.max(0, Math.floor(options.offset) || 0);
+  const fetched = (options.fetched || []).filter((item) => item && typeof item === "object");
+  const gatewayMode = ["off", "shadow", "on"].includes(gateway.identity?.mode)
+    ? gateway.identity.mode
+    : ["off", "shadow", "on"].includes(gateway.mode) ? gateway.mode : null;
+  const producerModes = new Set(
+    fetched.map((item) => item.product_identity?.mode).filter((mode) => ["off", "shadow", "on"].includes(mode)),
+  );
+  const mode = gatewayMode || (producerModes.size === 1 ? [...producerModes][0] : undefined);
+  const modeMixed = !gatewayMode && producerModes.size > 1;
+  const entries = fetched.map((item) => ({
+    item,
+    identity: item.product_identity
+      ? centralContractIdentity(item, gatewayMode || undefined)
+      : mode === "shadow" || mode === "on"
+        ? { mode, state: "unknown", reliable: false, would_be_reliable: false, would_include_in_on: false, applied: false, exclusion_reason: "central_identity_unverified", source: "central_contract" } as ProductIdentity
+        : null,
+  }));
+  const ordered = orderOnlineSearchEntries(entries, modeMixed ? "on" : mode);
+  const pageEntries = ordered.slice(offset, offset + limit);
+  const items = pageEntries.map(({ item, identity }) =>
+    identity ? { ...item, identity } : { ...item });
+  const reliableEntries = entries.filter((entry) => entry.identity?.reliable === true);
+  const wouldEntries = entries.filter((entry) =>
+    entry.identity?.would_include_in_on === true && entry.identity?.reliable !== true);
+  const stateCounts: Record<string, number> = {};
+  for (const entry of entries) {
+    if (entry.identity?.state) stateCounts[entry.identity.state] = (stateCounts[entry.identity.state] || 0) + 1;
+  }
+  const gatewayScope = typeof gateway.counts_scope === "string" ? gateway.counts_scope
+    : typeof gateway.identity?.counts_scope === "string" ? gateway.identity.counts_scope
+    : typeof gateway.scope === "string" ? gateway.scope : null;
+  const gatewayCountsBroader = Boolean(gatewayScope &&
+    !["returned_page", "page_items_only"].includes(gatewayScope) &&
+    (gateway.identity?.counts || gateway.reliable_rows != null || gateway.would_include_rows != null ||
+     gateway.suppliers || gateway.supplier_count_all != null));
+  const suppliers = mergeSupplierBreakdown(gateway.suppliers) ||
+    supplierBreakdownNormalized(fetched);
+  const suppliersReliable = mergeSupplierBreakdown(gateway.suppliers_reliable) ||
+    supplierBreakdownNormalized(reliableEntries.map((entry) => entry.item));
+  const suppliersWould = mergeSupplierBreakdown(gateway.suppliers_would_include) ||
+    supplierBreakdownNormalized(wouldEntries.map((entry) => entry.item));
+  const totalDeclared = finiteCount(gateway.total) ?? finiteCount(gateway.total_declared);
+  const fetchedCount = fetched.length;
+  const fetchTruncated = Boolean(
+    gateway.fetch_truncated || gateway.truncated ||
+    fetchedCount >= fetchCap ||
+    (totalDeclared != null && totalDeclared > fetchedCount),
+  );
+  const ordering = typeof gateway.identity?.ordering === "string" ? gateway.identity.ordering
+    : typeof gateway.ordering === "string" ? gateway.ordering
+    : mode === "on" || modeMixed
+      ? "reliable_tiers_first_diversified_by_supplier_within_tier"
+      : "legacy_supplier_diversified";
+  const countsScope = gatewayCountsBroader
+    ? gatewayScope
+    : "fetched_cap_before_pagination";
+  return {
+    enabled: true,
+    items,
+    count: items.length,
+    // total = perimetro raggiungibile con paginazione; il totale
+    // dichiarato gateway (se più ampio) resta separato.
+    total: fetchedCount,
+    total_declared: totalDeclared ?? fetchedCount,
+    fetched_count: fetchedCount,
+    fetched: fetchedCount,
+    fetch_limit: fetchCap,
+    fetch_cap: fetchCap,
+    fetch_truncated: fetchTruncated,
+    truncated: fetchTruncated,
+    has_more: offset + limit < fetchedCount || fetchTruncated,
+    offset,
+    limit,
+    source: "supabase",
+    scope: typeof gateway.scope === "string" ? gateway.scope : "central_online_fetched_cap",
+    counts_scope: countsScope,
+    suppliers,
+    supplier_count: suppliers.length,
+    supplier_count_all: suppliers.length,
+    suppliers_reliable: suppliersReliable,
+    supplier_count_reliable: suppliersReliable.length,
+    suppliers_would_include: suppliersWould,
+    supplier_count_would_include: suppliersWould.length,
+    reliable_rows: gatewayCountsBroader && finiteCount(gateway.reliable_rows) != null
+      ? gateway.reliable_rows : reliableEntries.length,
+    would_include_rows: gatewayCountsBroader && finiteCount(gateway.would_include_rows) != null
+      ? gateway.would_include_rows : wouldEntries.length,
+    identity: mode || modeMixed ? {
+      ...(gateway.identity || {}),
+      mode,
+      mode_mixed: modeMixed || undefined,
+      ordering,
+      counts: gatewayCountsBroader && gateway.identity?.counts ? gateway.identity.counts : stateCounts,
+      counts_scope: countsScope,
+    } : gateway.identity,
+  };
+}
+
+/** Scope/troncamento ricerca online: fetched vs totale dichiarato. */
+export function onlineSearchScopeText(payload: any): string {
+  if (!payload) return "";
+  const fetched = finiteCount(payload.fetched_count) ?? finiteCount(payload.fetched);
+  const totalDeclared = finiteCount(payload.total_declared) ?? finiteCount(payload.total);
+  const cap = finiteCount(payload.fetch_cap) ?? finiteCount(payload.fetch_limit);
+  const parts: string[] = [];
+  if (fetched != null) {
+    parts.push(`perimetro scaricato ${fetched} righe${cap ? ` (cap ${cap})` : ""}`);
+  }
+  if (totalDeclared != null && fetched != null && totalDeclared !== fetched) {
+    parts.push(`totale dichiarato ${totalDeclared}: paginazione solo sul perimetro scaricato`);
+  } else if (payload.truncated || payload.fetch_truncated) {
+    parts.push("totale archivio non dichiarato oltre il cap");
+  }
+  if (payload.truncated || payload.fetch_truncated) {
+    parts.push("fetch troncato al cap: possono esserci altri risultati oltre il perimetro, restringi la ricerca");
+  }
+  const countsScope = payload.counts_scope || payload.identity?.counts_scope;
+  if (countsScope) parts.push(`conteggi: ${identityScopeLabel(countsScope)}`);
+  if (payload.scope) parts.push(`ambito: ${identityScopeLabel(payload.scope)}`);
+  if (typeof payload.offset === "number" && typeof payload.limit === "number") {
+    parts.push(`pagina offset ${payload.offset}, limite ${payload.limit}`);
+  }
+  return parts.join(" · ");
+}
+
 export function searchOrderingLabel(source: any): string {
   const ordering = source?.ordering || source?.identity?.ordering;
   const mode = source?.mode || source?.identity?.mode;
   if (ordering === "reliable_tiers_first_diversified_by_supplier_within_tier" ||
       ordering === "reliable_first_then_supplier_diversified" ||
       ordering === "reliable_tiers_first") {
-    return "affidabili prima per tier, diversificazione fornitori dentro ogni tier (backend)";
+    return "affidabili prima per tier, diversificazione fornitori dentro ogni tier";
   }
   if (ordering === "legacy_date_diversified_by_supplier" || ordering === "legacy_supplier_diversified") {
-    return "legacy: data diversificata per fornitore (backend)";
+    return "legacy: data diversificata per fornitore";
   }
   if (ordering) return "ordinamento dichiarato dal backend";
-  if (mode === "on") return "affidabili prima per tier, diversificazione fornitori dentro ogni tier (backend)";
-  if (mode === "shadow") return "legacy invariato: data diversificata per fornitore (backend); anteprima separata";
-  if (mode === "off") return "legacy: data diversificata per fornitore (backend)";
+  if (mode === "on") return "affidabili prima per tier, diversificazione fornitori dentro ogni tier";
+  if (mode === "shadow") return "legacy invariato: data diversificata per fornitore; anteprima separata";
+  if (mode === "off") return "legacy: data diversificata per fornitore";
   return "ordinamento backend non dichiarato";
 }
 
@@ -1485,14 +2142,18 @@ export function identitySearchCountsText(payload: any, options: { pageScope?: bo
   const identity = payload.identity || {};
   const mode = identity.mode || payload.mode;
   if (mode !== "shadow" && mode !== "on") return "";
-  const scope = options.pageScope || payload.counts_scope === "returned_page" || identity.counts_scope === "returned_page"
-    ? " nella pagina restituita" : "";
+  const countsScope = payload.counts_scope || identity.counts_scope;
+  const scope = options.pageScope || countsScope === "returned_page" || countsScope === "page_items_only"
+    ? " nella pagina restituita"
+    : countsScope === "fetched_cap_before_pagination" || countsScope === "fetched_deduped_before_limit"
+      ? " nel perimetro scaricato prima della paginazione"
+      : countsScope ? ` (${identityScopeLabel(countsScope)})` : "";
   const parts: string[] = [];
   const counts = identity.counts || payload.identity_counts;
   if (counts && typeof counts === "object") {
     const entries = Object.entries(counts).filter(([, n]) => Number(n) > 0);
     if (entries.length) {
-      parts.push(`stati identità${scope}: ${entries.map(([state, n]) => `${identityStateLabel(state)} ${n}`).join(" · ")}`);
+      parts.push(`stati identità${scope}: ${entries.map(([state, n]) => `${identityStateCountLabel(state, mode)} ${n}`).join(" · ")}`);
     }
   }
   const reliableRows = payload.reliable_rows ?? payload.summary_reliable?.rows ??
@@ -1720,7 +2381,22 @@ export function invoiceIdentityToReview(invoice: any, mode?: string | null): boo
   if (stateCounts && typeof stateCounts === "object") {
     for (const [state, count] of Object.entries(stateCounts)) {
       if (!Number(count)) continue;
-      if (["mixed_reliable", "mixed_preview", "multi_product_reliable", "multi_product_preview", "confirmed"].includes(state)) continue;
+      if (state === "multi_product_reliable" || state === "multi_product_preview") {
+        // Solo aggregato coerente strict non è review; dichiarato ma
+        // incoerente (o senza identity verificabile) resta da verificare
+        // se needs_review/stati lo dicono, altrimenti è solo conteggio.
+        if (registerIdentity && isIncoherentMultiProduct(registerIdentity)) return true;
+        continue;
+      }
+      if (state === "mixed_reliable") {
+        if (!(effectiveMode === "on" && invoice.identity?.reliable)) return true;
+        continue;
+      }
+      if (state === "mixed_preview") {
+        if (!(effectiveMode === "shadow" && invoice.identity?.would_include_in_on)) return true;
+        continue;
+      }
+      if (state === "confirmed") continue;
       if (state === "auto_high") {
         // Applicato affidabile in on / would-include shadow coerente: no.
         // Shadow proposto senza would-include: da verificare.
