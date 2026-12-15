@@ -1,5 +1,6 @@
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
+import { IDENTITY_SYNC_ACTIONS, identitySyncEnabled, validateIdentitySyncBatch } from "./identity_sync.ts";
 
 const DB_URL = Deno.env.get("SUPABASE_DB_URL")!;
 const sql = postgres(DB_URL, { prepare: false, max: 3, idle_timeout: 20, connect_timeout: 10 });
@@ -11,6 +12,46 @@ const cors = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
 const cleanText = (v: unknown, max = 1000) => String(v ?? "").trim().slice(0, max);
+// Cap raw prima del parsing: generoso per gli import legacy (fino a 500
+// fatture), ma niente body illimitati in memoria. Le azioni identità hanno
+// in più il cap batch stretto del validatore (1 MB + envelope auth).
+const MAX_RAW_BODY_BYTES = 16_000_000;
+const IDENTITY_MAX_RAW_BYTES = 1_000_000 + 8_192;
+async function readRawBody(req: Request): Promise<{ text: string; bytes: number } | null> {
+  const declared = Number(req.headers.get("content-length") || 0);
+  if (declared > MAX_RAW_BODY_BYTES) return null;
+  if (!req.body) return { text: "", bytes: 0 };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_RAW_BODY_BYTES) { await reader.cancel(); return null; }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+  return { text: new TextDecoder().decode(merged), bytes: total };
+}
+// Rate limit in-memory solo per azioni identità abilitate (flag on):
+// legacy e flag-off restano esattamente come prima.
+const identityRate = new Map<string, { windowStart: number; count: number }>();
+function identityRateLimited(username: string, action: string): boolean {
+  const now = Date.now();
+  const key = `${username}|${action}`;
+  const limit = action === "identity_shadow_check" ? 60 : 30;
+  const entry = identityRate.get(key);
+  if (!entry || now - entry.windowStart >= 60_000) {
+    if (identityRate.size > 10_000) identityRate.clear();
+    identityRate.set(key, { windowStart: now, count: 1 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > limit;
+}
 
 async function actor(body: any) {
   const username = cleanText(body?.username, 120).toLowerCase();
@@ -173,10 +214,31 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "Metodo non consentito" }, 405);
   try {
-    const body = await req.json();
+    const raw = await readRawBody(req);
+    if (!raw) return json({ error: "Corpo richiesta troppo grande", code: "body_too_large" }, 413);
+    const body = JSON.parse(raw.text);
     const a = await actor(body);
     if (!a) return json({ error: "Credenziali centrali non valide" }, 401);
     const action = String(body.action || "");
+    if (IDENTITY_SYNC_ACTIONS.has(action)) {
+      // C1: flag server spento di default = comportamento legacy esatto (403).
+      // Anche da acceso, C1 valida soltanto in dry-run: nessuna persistenza
+      // identità finché C2/C3 non implementano push/pull applicativi.
+      if (!identitySyncEnabled(Deno.env.get("EYE_IDENTITY_SYNC_ENABLED")) || !["developer","supremo"].includes(a.role)) {
+        return json({ error: "Azione non consentita" }, 403);
+      }
+      if (identityRateLimited(String(a.username || ""), action)) {
+        return json({ error: "Troppe richieste identità, riprova tra poco", code: "identity_rate_limited", persisted: false }, 429);
+      }
+      if (raw.bytes > IDENTITY_MAX_RAW_BYTES) {
+        return json({ error: "Batch identità troppo grande", code: "batch_too_large", persisted: false }, 413);
+      }
+      if (action === "identity_shadow_check") {
+        const validation = validateIdentitySyncBatch(body, String(a.username || ""), raw.bytes);
+        return json(validation, validation.ok ? 200 : 422);
+      }
+      return json({ error: "Sincronizzazione identità non ancora implementata", code: "identity_sync_not_implemented", persisted: false }, 501);
+    }
     if (action === "invoice_page") return json({ ok: true, ...(await invoicePage(body)) });
     if (action === "review_page") return json({ ok: true, ...(await reviewPage(body)) });
     if (action === "search_invoices") return json({ ok: true, ...(await search(body)) });

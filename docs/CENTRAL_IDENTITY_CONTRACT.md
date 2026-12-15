@@ -1,6 +1,6 @@
 # Contratto payload centrale identità prodotto
 
-Stato: **preparato localmente in Fase 1 PR 4, non applicato a Supabase produzione**.
+Stato: **preparato localmente in Fase 1 PR 4, non applicato a Supabase produzione**. C1 aggiunge schema/validatore sync nel repo (`docs/IDENTITY_SYNC_CONTRACT.md`), sempre senza applicazione o deploy produzione.
 
 ## Obiettivo
 
