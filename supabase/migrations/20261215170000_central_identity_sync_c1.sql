@@ -109,7 +109,7 @@ create index if not exists eye_identity_relationships_target_idx
 create table if not exists eye_supremo.eye_identity_decisions (
   decision_uuid uuid primary key,
   idempotency_key text unique check (idempotency_key is null or char_length(idempotency_key) between 1 and 200),
-  action text not null check (action in ('same','variants','different','assign','create','undo','merge','resolve_conflict','archive','unarchive')),
+  action text not null check (action in ('confirm_same','assign_cluster','create_product_assign','create_product','mark_variants','mark_different','undo','merge','resolve_conflict','archive','unarchive')),
   actor text not null check (char_length(btrim(actor)) between 1 and 120),
   device_id uuid references eye_supremo.eye_identity_devices(device_id),
   source_key text check (source_key is null or char_length(source_key) <= 500),
@@ -237,6 +237,104 @@ create table if not exists eye_supremo.eye_identity_product_catalog (
 create index if not exists eye_identity_catalog_normalized_idx
   on eye_supremo.eye_identity_product_catalog(normalized_name);
 
+
+-- Vincoli cross-field allineati al validatore gateway (difesa in profondità:
+-- il DB rifiuta anche scritture che bypassano il gateway applicativo).
+create or replace function eye_supremo.eye_identity_summary_valid(summary jsonb)
+returns boolean language plpgsql immutable set search_path = '' as $$
+declare k text; v jsonb;
+begin
+  if summary is null then return true; end if;
+  if jsonb_typeof(summary) <> 'object' or pg_column_size(summary) > 2048 then return false; end if;
+  for k, v in select * from jsonb_each(summary) loop
+    if k not in ('product_uuid','related_product_uuid','alias_uuid','status',
+                 'identity_state','match_status','match_band','relation_type',
+                 'scope','action','method','normalization_unit','score',
+                 'revision','base_revision','conflict_id','pieces_per_pack','enabled') then
+      return false;
+    end if;
+    if jsonb_typeof(v) not in ('string','number','boolean','null') then return false; end if;
+    if jsonb_typeof(v) = 'string' and (char_length(v #>> '{}') > 80 or (v #>> '{}') ~ '\s') then
+      return false;
+    end if;
+  end loop;
+  return true;
+end $$;
+
+-- Guard append-only: blocca update/delete su decisioni e change log anche
+-- per il proprietario applicativo, non solo via grant.
+create or replace function eye_supremo.eye_identity_append_only_guard()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  raise exception 'eye_identity append-only: % non consentito su %', tg_op, tg_table_name
+    using errcode = 'raise_exception';
+end $$;
+drop trigger if exists eye_identity_decisions_append_only on eye_supremo.eye_identity_decisions;
+create trigger eye_identity_decisions_append_only
+  before update or delete on eye_supremo.eye_identity_decisions
+  for each row execute function eye_supremo.eye_identity_append_only_guard();
+drop trigger if exists eye_identity_changes_append_only on eye_supremo.eye_identity_changes;
+create trigger eye_identity_changes_append_only
+  before update or delete on eye_supremo.eye_identity_changes
+  for each row execute function eye_supremo.eye_identity_append_only_guard();
+
+do $$
+begin
+  -- Azione decisione: nomi reali locali + azioni future centrali.
+  alter table eye_supremo.eye_identity_decisions
+    drop constraint if exists eye_identity_decisions_action_check;
+  if not exists (select 1 from pg_constraint where conname='eye_identity_decisions_action_v2_check'
+                 and conrelid='eye_supremo.eye_identity_decisions'::regclass) then
+    alter table eye_supremo.eye_identity_decisions
+      add constraint eye_identity_decisions_action_v2_check
+      check (action in ('confirm_same','assign_cluster','create_product_assign',
+                        'create_product','mark_variants','mark_different','undo',
+                        'merge','resolve_conflict','archive','unarchive'));
+  end if;
+  if not exists (select 1 from pg_constraint where conname='eye_identity_decisions_undo_conflict_check'
+                 and conrelid='eye_supremo.eye_identity_decisions'::regclass) then
+    alter table eye_supremo.eye_identity_decisions
+      add constraint eye_identity_decisions_undo_conflict_check
+      check ((action = 'undo') = (undo_of_uuid is not null)
+             and (action = 'resolve_conflict') = (conflict_id is not null)
+             and (action not in ('create_product','create_product_assign','archive','unarchive','merge')
+                  or product_uuid is not null)
+             and (action <> 'merge' or (related_product_uuid is not null
+                  and related_product_uuid <> product_uuid)));
+  end if;
+  if not exists (select 1 from pg_constraint where conname='eye_identity_decisions_summary_check'
+                 and conrelid='eye_supremo.eye_identity_decisions'::regclass) then
+    alter table eye_supremo.eye_identity_decisions
+      add constraint eye_identity_decisions_summary_check
+      check (eye_supremo.eye_identity_summary_valid(before_summary)
+             and eye_supremo.eye_identity_summary_valid(after_summary));
+  end if;
+  if not exists (select 1 from pg_constraint where conname='eye_identity_decisions_source_key_check'
+                 and conrelid='eye_supremo.eye_identity_decisions'::regclass) then
+    alter table eye_supremo.eye_identity_decisions
+      add constraint eye_identity_decisions_source_key_check
+      check (source_key is null or source_key ~ '^[a-f0-9]{64}$');
+  end if;
+  -- Alias: globale senza codice fornitore, coppia codice/normalizzata coerente,
+  -- stato terminale solo con revisione > 1 (transizione, non creazione).
+  if not exists (select 1 from pg_constraint where conname='eye_identity_aliases_code_check'
+                 and conrelid='eye_supremo.eye_identity_aliases'::regclass) then
+    alter table eye_supremo.eye_identity_aliases
+      add constraint eye_identity_aliases_code_check
+      check ((scope <> 'global' or (supplier_code is null and supplier_code_normalized is null))
+             and ((supplier_code is null) = (supplier_code_normalized is null))
+             and (supplier_code is null or supplier_code_normalized =
+                  upper(regexp_replace(btrim(supplier_code), '\s+', ' ', 'g')))
+             and (status not in ('superseded','expired') or revision > 1));
+  end if;
+  if not exists (select 1 from pg_constraint where conname='eye_identity_relationships_terminal_check'
+                 and conrelid='eye_supremo.eye_identity_relationships'::regclass) then
+    alter table eye_supremo.eye_identity_relationships
+      add constraint eye_identity_relationships_terminal_check
+      check (status not in ('superseded','expired') or revision > 1);
+  end if;
+end $$;
+
 -- Colonne identità sulle righe centrali esistenti. Guardate da esistenza tabella
 -- per rendere la migrazione provabile anche su Postgres locale minimale; su
 -- Supabase la tabella eye_supremo.eye_central_invoice_rows esiste già.
@@ -298,8 +396,9 @@ begin
   end if;
 end $$;
 
--- RLS chiusa: nessuna policy anon/authenticated. Grant solo service_role se il
--- ruolo esiste (Supabase); in CI locale il ruolo può mancare e non va creato.
+-- RLS chiusa: nessuna policy anon/authenticated. Revoche esplicite da
+-- PUBLIC/anon/authenticated/service_role prima dei grant minimi, così anche
+-- privilegi preesistenti più larghi vengono ricondotti al minimo C1.
 do $$
 declare
   t text;
@@ -310,9 +409,13 @@ declare
     'eye_identity_changes','eye_identity_conflicts','eye_identity_uuid_map',
     'eye_identity_product_catalog'
   ];
+  sequences text[] := array[
+    'eye_identity_changes_seq_seq','eye_identity_conflicts_conflict_id_seq'
+  ];
 begin
   foreach t in array tables loop
     execute format('alter table eye_supremo.%I enable row level security', t);
+    execute format('revoke all on table eye_supremo.%I from public', t);
     if exists (select 1 from pg_roles where rolname = 'anon') then
       execute format('revoke all on table eye_supremo.%I from anon', t);
     end if;
@@ -320,15 +423,40 @@ begin
       execute format('revoke all on table eye_supremo.%I from authenticated', t);
     end if;
     if exists (select 1 from pg_roles where rolname = 'service_role') then
-      execute format('grant select, insert, update on table eye_supremo.%I to service_role', t);
+      execute format('revoke all on table eye_supremo.%I from service_role', t);
+      if t in ('eye_identity_decisions','eye_identity_changes') then
+        -- Append-only applicativo: solo select/insert (guard trigger sopra).
+        execute format('grant select, insert on table eye_supremo.%I to service_role', t);
+      else
+        execute format('grant select, insert, update on table eye_supremo.%I to service_role', t);
+      end if;
     end if;
   end loop;
-  -- Decisioni/change log append-only anche per service_role applicativo:
-  -- niente update/delete concessi dal grant sopra.
+  foreach t in array sequences loop
+    execute format('revoke all on sequence eye_supremo.%I from public', t);
+    if exists (select 1 from pg_roles where rolname = 'anon') then
+      execute format('revoke all on sequence eye_supremo.%I from anon', t);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'authenticated') then
+      execute format('revoke all on sequence eye_supremo.%I from authenticated', t);
+    end if;
+    if exists (select 1 from pg_roles where rolname = 'service_role') then
+      execute format('revoke all on sequence eye_supremo.%I from service_role', t);
+      execute format('grant usage, select on sequence eye_supremo.%I to service_role', t);
+    end if;
+  end loop;
+  revoke all on function eye_supremo.eye_identity_summary_valid(jsonb) from public;
+  revoke all on function eye_supremo.eye_identity_append_only_guard() from public;
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on function eye_supremo.eye_identity_summary_valid(jsonb) from anon;
+    revoke all on function eye_supremo.eye_identity_append_only_guard() from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on function eye_supremo.eye_identity_summary_valid(jsonb) from authenticated;
+    revoke all on function eye_supremo.eye_identity_append_only_guard() from authenticated;
+  end if;
   if exists (select 1 from pg_roles where rolname = 'service_role') then
-    revoke update, delete on table eye_supremo.eye_identity_decisions from service_role;
-    revoke update, delete on table eye_supremo.eye_identity_changes from service_role;
-    grant usage, select on sequence eye_supremo.eye_identity_changes_seq_seq to service_role;
-    grant usage, select on sequence eye_supremo.eye_identity_conflicts_conflict_id_seq to service_role;
+    grant execute on function eye_supremo.eye_identity_summary_valid(jsonb) to service_role;
+    grant execute on function eye_supremo.eye_identity_append_only_guard() to service_role;
   end if;
 end $$;

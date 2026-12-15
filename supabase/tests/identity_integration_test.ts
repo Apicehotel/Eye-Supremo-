@@ -15,6 +15,8 @@ Deno.test({name: "identity: utenti centrali, sessioni, revoca e permessi SQL", i
   assert(["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname), "Sono consentiti solo database locali di test");
   assert(parsed.pathname === "/eye_identity_test", "Usare il database eye_identity_test");
   const sql = postgres(databaseUrl!, {prepare: false, max: 1, onnotice: () => {}});
+  // Stesso lock del test schema C1: setup/migrazioni serializzati sullo stesso DB.
+  await sql`select pg_advisory_lock(153001)`;
   let server: Deno.ChildProcess | undefined;
   let gateway: Deno.ChildProcess | undefined;
   try {
@@ -67,6 +69,11 @@ Deno.test({name: "identity: utenti centrali, sessioni, revoca e permessi SQL", i
     assert(/^eye1_[a-f0-9]{64}$/.test(token));
     assert(!("pin_hash" in logged.body.user));
     assert(await gatewayRequest("admin",token)===403, "Il gateway deve riconoscere il token personale prima di autorizzare l'azione");
+    const identityOff = await fetch("http://127.0.0.1:18872", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:"identity_shadow_check",username:"admin",pin:token,
+        contract_version:"identity-sync-v1",device_id:"00000000-0000-4000-8000-0000000000aa",events:[]})});
+    await identityOff.arrayBuffer();
+    assert(identityOff.status===403, "Flag identità spento: 403 legacy esatto");
     assert(await gatewayRequest("other",token)===401);
     const summary = await sql.begin(async tx => {
       await tx.unsafe("set local role anon");
@@ -116,6 +123,7 @@ Deno.test({name: "identity: utenti centrali, sessioni, revoca e permessi SQL", i
   } finally {
     if (gateway) {try {gateway.kill("SIGTERM");} catch {} await gateway.output();}
     if (server) {try {server.kill("SIGTERM");} catch {} const output=await server.output(); if (output.stderr.length) console.error(new TextDecoder().decode(output.stderr));}
+    try { await sql`select pg_advisory_unlock(153001)`; } catch { /* connessione chiusa */ }
     await sql.end();
   }
 }});
