@@ -28,6 +28,8 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   const [filter, setFilter] = useState("");
   const firstHit = useRef<HTMLTableRowElement | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     setFilter("");
     setData(undefined);
@@ -39,10 +41,37 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
       .catch(() => { if (alive) setError("Fattura non trovata né in locale né in archivio centrale."); });
     return () => { alive = false; };
   }, [target?.id]);
-  useEffect(() => { if (target) closeRef.current?.focus(); }, [target?.id]);
   useEffect(() => {
     if (!target) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body && !dialogRef.current?.contains(active)) {
+      openerRef.current = active;
+    }
+    closeRef.current?.focus();
+  }, [target?.id]);
+  useEffect(() => {
+    if (target) return;
+    const opener = openerRef.current;
+    if (opener?.isConnected) opener.focus();
+    openerRef.current = null;
+  }, [target]);
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { onClose(); return; }
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const focusable = [...dialogRef.current.querySelectorAll<HTMLElement>(
+        'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
+      )].filter((el) => !el.hasAttribute("disabled") && el.offsetParent !== null);
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault(); first.focus();
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [target, onClose]);
@@ -58,9 +87,9 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   return (
     <>
       <div className="invoice-ref-backdrop" onClick={onClose} />
-      <article className="panel detail-panel detail-preview-panel invoice-ref-panel" role="dialog" aria-modal="true" aria-label="Fattura di riferimento">
+      <article ref={dialogRef} className="panel detail-panel detail-preview-panel invoice-ref-panel" role="dialog" aria-modal="true" aria-labelledby="invoice-ref-heading">
         <div className="panel-title">
-          <h2>Fattura {data?.invoice_number || ""}</h2>
+          <h2 id="invoice-ref-heading">Fattura {data?.invoice_number || ""}</h2>
           <button ref={closeRef} className="secondary-btn preview-close" aria-label="Chiudi fattura" title="Chiudi" onClick={onClose}>×</button>
         </div>
         {error ? <p role="alert">{error}</p> : !data ? <p className="muted" role="status" aria-live="polite" aria-busy="true">Carico la fattura…</p> : (

@@ -14,7 +14,7 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { HistoricalReportPage } from "../HistoricalReport";
 
 import {SortHeader, ariaSort, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
-import {identityBadgeText} from "../../lib/productIdentity";
+import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, searchOrderingLabel} from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 function DetailPreview({ detail, loading, onClose }: { detail: any; loading: boolean; onClose: () => void }) {
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -27,8 +27,8 @@ function DetailPreview({ detail, loading, onClose }: { detail: any; loading: boo
   }, [detail, loading, onClose]);
   if (!detail && !loading) return null;
   return (
-    <article className="panel detail-panel detail-preview-panel" aria-label="Anteprima fattura centrale">
-      <div className="panel-title"><h2>Anteprima · Fattura {detail?.invoice_number || ""}</h2><button ref={closeRef} type="button" className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={onClose}>×</button></div>
+    <article className="panel detail-panel detail-preview-panel" role="region" aria-labelledby="invoice-preview-heading">
+      <div className="panel-title"><h2 id="invoice-preview-heading">Anteprima · Fattura {detail?.invoice_number || ""}</h2><button ref={closeRef} type="button" className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={onClose}>×</button></div>
       {loading && !detail ? <Loading label="Carico anteprima fattura…" /> : detail?.error ? <Empty title="Dettaglio non disponibile" text={detail.error} /> : detail ? <>
         <p><b>Fornitore:</b> {detail.supplier_name || "—"} · <b>Data:</b> {detail.invoice_date || "—"} · <b>Totale:</b> {euro(Number(detail.total))}</p>
         {detail.rows?.length ? <div className="table-wrap"><table><caption className="sr-only">Righe della fattura in anteprima</caption><thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale riga</th></tr></thead><tbody>{detail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; const badge = identityBadgeText(row); return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{badge && <small className="recognized-tag">{badge}</small>}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>; })}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
@@ -65,7 +65,10 @@ export function Invoices() {
     setPageSize(value);
     setDetail(undefined);
   };
+  const detailOpenerRef = useRef<HTMLElement | null>(null);
   async function openDetail(sourceHash: string) {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body) detailOpenerRef.current = active;
     const request = detailRequests.start();
     setDetailLoading(true);
     try {
@@ -74,7 +77,11 @@ export function Invoices() {
     } catch {if(request.current())setDetail({error:"Dettaglio non disponibile"});}
     finally { if(request.current())setDetailLoading(false); }
   }
-  const closeDetail = () => { detailRequests.cancel(); setDetailLoading(false); setDetail(undefined); };
+  const closeDetail = () => {
+    detailRequests.cancel(); setDetailLoading(false); setDetail(undefined);
+    const opener = detailOpenerRef.current;
+    if (opener?.isConnected) window.setTimeout(() => opener.focus(), 0);
+  };
   useEffect(() => {
     const request = requests.start();
     setSearching(true);
@@ -165,16 +172,17 @@ export function Invoices() {
                       ? ` · totale legacy ${euro(live.summary.row_total)} · anteprima includerebbe ${euro(live.summary_would_include?.row_total)}`
                       : ` · totale legacy ${euro(live.summary.row_total)}`}
                   {live.identity?.mode === "on" && live.supplier_count_reliable != null
-                    ? ` · ${live.supplier_count_reliable} fornitori affidabili (${live.supplier_count ?? 0} totali)`
+                    ? ` · ${live.supplier_count_reliable} fornitori affidabili${live.supplier_count_all != null ? ` su ${live.supplier_count_all} fornitori complessivi` : ""}`
                     : live.identity?.mode === "shadow" && live.supplier_count_would_include != null
-                      ? ` · ${live.supplier_count ?? 0} fornitori legacy · anteprima includerebbe ${live.supplier_count_would_include} fornitori${live.preview_only_rows ? ` (${live.preview_only_rows} righe solo alias/codice, fuori dai risultati legacy)` : ""}`
+                      ? ` · ${live.supplier_count_all ?? live.supplier_count ?? 0} fornitori legacy · anteprima includerebbe ${live.supplier_count_would_include} fornitori (non applicati)${live.preview_only_rows ? ` (${live.preview_only_rows} righe solo alias/codice, fuori dai risultati legacy)` : ""}`
                       : live.supplier_count != null ? ` · ${live.supplier_count} fornitori` : ""}
                 </Status>
               )}
             </div>
             <p className="muted" role="status" aria-live="polite" style={{ margin: "0 0 12px", fontSize: 13 }}>
-              Ordinamento: {live?.identity?.mode === "on" ? "affidabili prima, poi data diversificata per fornitore (backend)" : "data diversificata per fornitore (backend, legacy)"}; cliccare una colonna ordina solo la pagina mostrata.
-              {live?.identity?.mode && live.identity.mode !== "off" ? ` Ambito identità: ${live.identity.mode === "shadow" ? "risultati e totali legacy invariati; anteprima would-include separata, incluse righe trovabili solo da alias/codice" : "affidabili prima (diversificazione fornitori dentro ogni tier)"}. Cap esatti backend: candidati identità ${live.identity.identity_candidates_returned ?? "?"} di max ${live.identity_candidate_limit ?? live.identity.identity_candidate_limit ?? "non dichiarato"}${live.identity.identity_candidates_truncated ? " (troncati: altri candidati oltre il cap)" : " (non troncati)"}, righe identità restituite ${live.identity.identity_candidate_rows_returned ?? "?"} di max ${live.identity_candidate_rows_limit ?? live.identity.identity_candidate_rows_limit ?? "non dichiarato"}${live.identity.identity_candidate_rows_truncated ? " (troncate: altre righe oltre il cap)" : " (non troncate)"}.` : ""}
+              Ordinamento: {searchOrderingLabel(live)}; cliccare una colonna ordina solo la pagina mostrata.
+              {live?.identity?.mode && live.identity.mode !== "off" ? ` Ambito identità: ${live.identity.mode === "shadow" ? "risultati e totali legacy invariati; anteprima would-include separata, incluse righe trovabili solo da alias/codice" : "solo righe affidabili nei totali affidabili dichiarati"}. ${identityCandidateCapText(live)}` : ""}
+              {identitySearchCountsText(live) ? ` Conteggi: ${identitySearchCountsText(live)}.` : ""}
             </p>
             {(() => { const scoped = live?.identity?.mode === "on" ? live.suppliers_reliable : live?.suppliers; return scoped?.length > 1 && (
               <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
@@ -236,20 +244,24 @@ export function Invoices() {
                 <Status tone="ok">
                   {remote.truncated ? "almeno " : ""}{remote.total} risultati{remote.truncated ? ` (pagina centrale online max ${remote.limit ?? pageSize}, totale archivio non dichiarato)` : ""}
                   {remote.identity?.mode === "on" && remote.supplier_count_reliable != null
-                    ? ` · ${remote.supplier_count_reliable} fornitori affidabili (${remote.supplier_count ?? 0} totali)`
-                    : remote.supplier_count != null ? ` · ${remote.supplier_count} fornitori${supabaseOnline ? " nella pagina restituita" : ""}` : ""}
+                    ? ` · ${remote.supplier_count_reliable} fornitori affidabili${supabaseOnline ? " nella pagina restituita" : ""}${remote.supplier_count_all != null ? ` su ${remote.supplier_count_all} fornitori complessivi` : ""}`
+                    : remote.identity?.mode === "shadow" && remote.supplier_count_would_include != null
+                      ? ` · ${remote.supplier_count_all ?? remote.supplier_count ?? 0} fornitori legacy${supabaseOnline ? " nella pagina restituita" : ""} · anteprima includerebbe ${remote.supplier_count_would_include} fornitori (non applicati)`
+                      : remote.supplier_count != null ? ` · ${remote.supplier_count} fornitori${supabaseOnline ? " nella pagina restituita" : ""}` : ""}
                 </Status>
               ) : remote?.count != null ? (
                 <Status tone="ok">{remote.count} righe</Status>
               ) : null}
             </div>
             <p className="muted" role="status" style={{ margin: "0 0 12px", fontSize: 13 }}>
-              Ambito centrale: {supabaseOnline ? "online, sola lettura; badge identità dal contratto centrale validato in UI, senza risposta locale" : remote?.source === "sqlite-cache" ? "cache locale del centrale (intera cache scaricata)" : "archivio centrale Supabase"}; ordinamento {remote?.identity?.mode === "on" ? "affidabili da contratto validato prima, poi diversificazione fornitori" : "legacy diversificato per fornitore"} (backend); cliccare una colonna ordina solo la pagina mostrata. Usa «Anteprima» da tastiera per il dettaglio riga.
+              Ambito centrale: {supabaseOnline ? "online, sola lettura; badge identità dal contratto centrale validato in UI, senza risposta locale" : remote?.source === "sqlite-cache" ? "cache locale del centrale (intera cache scaricata)" : "archivio centrale Supabase"}; ordinamento {searchOrderingLabel(remote)}; cliccare una colonna ordina solo la pagina mostrata. Usa «Anteprima» da tastiera per il dettaglio riga.
+              {identitySearchCountsText(remote, {pageScope: supabaseOnline}) ? ` Conteggi identità propagati: ${identitySearchCountsText(remote, {pageScope: supabaseOnline})}.` : ""}
+              {identityCandidateCapText(remote) ? ` ${identityCandidateCapText(remote)}` : ""}
             </p>
             {remote?.suppliers?.length > 1 && (
               <p className="muted" style={{ margin: "0 0 12px", fontSize: 13 }}>
-                {remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? "Fornitori affidabili: " : "Fornitori (ambito centrale): "}{(remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote.suppliers).slice(0, 8).map((s: any) => `${s.supplier} (${s.rows})`).join(" · ")}
-                {remote.suppliers.length > 8 ? ` · +${remote.suppliers.length - 8} altri` : ""}
+                {remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? "Fornitori affidabili: " : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? "Fornitori che includerebbe in anteprima (non applicati): " : "Fornitori (ambito centrale): "}{(remote.identity?.mode === "on" && remote.suppliers_reliable?.length ? remote.suppliers_reliable : remote.identity?.mode === "shadow" && remote.suppliers_would_include?.length ? remote.suppliers_would_include : remote.suppliers).slice(0, 8).map((s: any) => `${s.supplier} (${s.rows})`).join(" · ")}
+                {remote.suppliers.length > 8 ? ` · +${remote.suppliers.length - 8} altri nell'ambito centrale` : ""}
               </p>
             )}
             {remote?.items?.length ? (

@@ -82,11 +82,11 @@ test("riepilogo shadow usa includerebbe/escluderebbe e reliable resta non applic
   assert.equal(identityTone({ mode: "shadow", state: "confirmed", reliable: false, would_be_reliable: true }), "warn");
   assert.equal(
     identityReliabilityLabel({ mode: "shadow", reliable: false, would_be_reliable: true, would_include_in_on: true }),
-    "sarebbe inclusa se l’identità fosse attiva · ora non applicata",
+    "sarebbe inclusa se l’identità fosse attiva · ora non applicata, numeri invariati",
   );
   assert.equal(
     identityReliabilityLabel({ mode: "shadow", reliable: false, would_be_reliable: false, would_include_in_on: false }),
-    "proposta non applicata · non sarebbe inclusa se l’identità fosse attiva",
+    "non applicata · non sarebbe inclusa se l’identità fosse attiva",
   );
 });
 
@@ -157,7 +157,7 @@ test("CSV identità dichiara stato, affidabilità shadow e ambito/filtri", () =>
     "Esclusioni identità (ambito aggregato dichiarato)",
   ]);
   assert.equal(values[1], "Conflitto identità · da verificare");
-  assert.equal(values[2], "proposta non applicata · non sarebbe inclusa se l’identità fosse attiva");
+  assert.equal(values[2], "non applicata · non sarebbe inclusa se l’identità fosse attiva");
   assert.match(values[5], /^ambito aggregato dichiarato — escluderebbe — conflitto identità/);
   assert.equal(
     exportScopeText("Consegne anno 2026", ["testo “inventato”", "solo identità da verificare"]),
@@ -381,7 +381,7 @@ test("CSV allineato, chiavi ordini con unità, limiti e paginazione leggera", ()
   );
   assert.deepEqual(visiblePage([1, 2, 3], 2), [1, 2]);
   assert.equal(nextVisibleLimit(200, 450), 400);
-  assert.match(exportLimitText({ truncated: true, limit: 1000 }), /troncati.*1000/);
+  assert.match(exportLimitText({ truncated: true, limit: 1000 }), /troncato.*limite backend 1000|limite backend 1000.*troncato/);
   assert.match(exportLimitText({}), /nessun limite frontend/);
 });
 
@@ -585,6 +585,6 @@ test("area B: statistiche unità selezionata/dominante/altre e meta catalogo", (
   assert.equal(absent.avgPrice, null);
   assert.match(
     catalogPageMetaText({ total: 2500, fetch_limit: 200, fetch_truncated: true, has_more: true }, 50, 1, 50),
-    /di 2500.*fetch centrale limitato a 200/,
+    /di almeno 2500 nel pool caricato.*fetch centrale troncato a 200/,
   );
 });

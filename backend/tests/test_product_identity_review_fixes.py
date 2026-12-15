@@ -249,6 +249,7 @@ def test_orders_do_not_fuse_states_units_or_supplier_key(db):
     invoices = [{
         "supplier_id": 5, "supplier_name": "Fornitore Ordini Revisione", "invoice_number": "1",
         "invoice_date": "2026-01-01", "total": 60,
+        "source": "local", "identity_provenance": "local_code",
         "rows": [
             {"original_description": "Articolo A", "quantity": 1, "unit_price": 10, "line_total": 10, "original_unit": "pz",
              "identity": {"mode": "on", "state": "suggested", "reliable": False, "supplier_id": 5, "supplier_code": "X1", "supplier_code_normalized": "X1", "product_uuid": "uuid-a"}},

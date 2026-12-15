@@ -30,6 +30,8 @@ from ..models import (
 from ..normalization import normalize_text
 from ..product_identity import get_product_identity_mode, visible_products_clause
 from ..product_identity_integration import (
+    central_identity_badge,
+    central_search_identity_meta,
     identity_mode_semantics,
     load_row_identities,
     product_identity_payloads,
@@ -661,8 +663,15 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                         "limit": row_page["limit"],
                         "suppliers": row_page.get("suppliers") or [],
                         "supplier_count": row_page.get("supplier_count") or 0,
+                        # Identità/conteggi reliable/would-include su
+                        # tutto il match set cache, non solo la pagina.
+                        "suppliers_reliable": row_page.get("suppliers_reliable") or [],
+                        "supplier_count_reliable": row_page.get("supplier_count_reliable") or 0,
+                        "suppliers_would_include": row_page.get("suppliers_would_include") or [],
+                        "supplier_count_would_include": row_page.get("supplier_count_would_include") or 0,
+                        "identity": row_page.get("identity"),
                         "source": "sqlite-cache",
-                        "scope": "full-cache",
+                        "scope": row_page.get("scope") or "full-cache",
                         "sync": status,
                     }
                 # Cache piena ma 0 match per questa query → prova Supabase
@@ -677,6 +686,41 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
         background_tasks.add_task(refresh_central_cache)
     central = await central_invoice_search(q, limit)
     if central.get("items") or not central.get("message"):
+        if not isinstance(central.get("identity"), dict):
+            # Compatibilità: risposta centrale senza meta identità.
+            # Badge da contratto validato e conteggi dichiarati sulla
+            # sola pagina ricevuta (il percorso reale conta prima
+            # del limit in central_service).
+            db = SessionLocal()
+            try:
+                mode = get_product_identity_mode(db)
+            finally:
+                db.close()
+            items = []
+            for item in central.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                copy = dict(item)
+                copy.pop("identity", None)
+                badge = central_identity_badge(
+                    copy.get("product_identity") if isinstance(copy.get("product_identity"), dict) else None,
+                    consumer_mode=mode,
+                    supplier_code=copy.get("supplier_code") or copy.get("codice_articolo_fornitore"),
+                )
+                if badge is not None:
+                    copy["identity"] = badge
+                items.append(copy)
+            central = {
+                **central,
+                "items": items,
+                "count": len(items),
+                "total": central.get("total", len(items)),
+                "offset": central.get("offset", 0),
+                "limit": central.get("limit", limit),
+                **central_search_identity_meta(
+                    items, consumer_mode=mode, counts_basis="page_items_only"
+                ),
+            }
         return central | {"source": "supabase"}
     db = SessionLocal()
     try:
@@ -1407,7 +1451,7 @@ async def _shared_sheet(db: Session, supplier: str) -> dict | None:
 
 
 @router.get("/central/supplier-orders")
-async def central_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def central_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, limit: int | None = Query(None, ge=0, le=20000), offset: int = Query(0, ge=0), role: str = Depends(current_role), db: Session = Depends(get_db)):
     """Ordini del fornitore: dal foglio caricato se c'è, altrimenti dalle fatture in cache del PC."""
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
@@ -1415,8 +1459,8 @@ async def central_supplier_orders(supplier: str = Query(..., min_length=1), year
     from ..supplier_order_sheet import build_sheet_views
     sheet = await _shared_sheet(db, supplier)
     if sheet:
-        return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db))}
-    return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year))}
+        return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), limit=limit, offset=offset)}
+    return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year, limit=limit, offset=offset))}
 
 
 @router.get("/central/supplier-extras")
@@ -1451,7 +1495,7 @@ async def import_supplier_orders(supplier: str = Query(..., min_length=1), file:
 
 
 @router.get("/central/supplier-orders/export")
-async def export_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def export_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, max_rows_per_sheet: int | None = Query(None, ge=0, le=20000), role: str = Depends(current_role), db: Session = Depends(get_db)):
     """Excel con le stesse schede del foglio ordini caricato per il fornitore."""
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
@@ -1461,7 +1505,7 @@ async def export_supplier_orders(supplier: str = Query(..., min_length=1), year:
     sheet = await _shared_sheet(db, supplier)
     if not sheet:
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
-    content = build_workbook(build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db)), supplier)
+    content = build_workbook(build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db)), supplier, max_rows_per_sheet=max_rows_per_sheet)
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", supplier).strip("_") or "fornitore"
     return Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="Ordini_{safe}.xlsx"'})
 

@@ -8,6 +8,7 @@ fuori dall'interfaccia.
 from __future__ import annotations
 
 import csv
+import re
 import heapq
 import io
 import time
@@ -28,6 +29,7 @@ from .models import (
     InvoiceRowPolicy,
     Product,
     ProductAlias,
+    ProductMatchDecision,
     Supplier,
 )
 from .normalization import normalize_row_price
@@ -794,6 +796,56 @@ def _suspected_duplicates(db: Session) -> tuple[dict[str, Any], set[int]]:
     }, set(hash_ids) | set(business_ids))
 
 
+_AUTOMATIC_ACTORS = {"system", "migration", "matcher", "auto", "automatic"}
+_UNKNOWN_ACTORS = {"", "non_indicato", "unknown", "ai", "agent"}
+
+
+def _normalize_actor(value: Any) -> str:
+    """Actor trim/case: System/AI/matcher non sono umani."""
+    actor = str(value or "").strip()
+    folded = actor.casefold()
+    if folded in _AUTOMATIC_ACTORS or folded in _UNKNOWN_ACTORS:
+        return folded or "non_indicato"
+    return actor
+
+
+def _normalized_decisions(db: Session, coverage: dict[str, Any]) -> dict[str, Any]:
+    """Ricalcola decisioni da DB con actor normalizzati (trim/case)."""
+    by_actor: dict[str, int] = {}
+    total = undo = undo_automatic = 0
+    for actor, action, count in db.execute(
+        select(ProductMatchDecision.actor, ProductMatchDecision.action, func.count())
+        .group_by(ProductMatchDecision.actor, ProductMatchDecision.action)
+    ).all():
+        normalized = _normalize_actor(actor)
+        count = int(count or 0)
+        by_actor[normalized] = by_actor.get(normalized, 0) + count
+        total += count
+        if str(action or "").strip().casefold() == "undo":
+            undo += count
+            if normalized in _AUTOMATIC_ACTORS:
+                undo_automatic += count
+    automatic = sum(by_actor.get(actor, 0) for actor in _AUTOMATIC_ACTORS)
+    unknown = sum(
+        count for actor, count in by_actor.items()
+        if actor in _UNKNOWN_ACTORS or actor == "non_indicato"
+    )
+    decisions = dict(coverage.get("decisions") or {})
+    decisions.update({
+        "total": total,
+        "human": total - automatic - unknown,
+        "automatic": automatic,
+        "unknown_actor": unknown,
+        "undo": undo,
+        "undo_automatic": undo_automatic,
+        "undo_human_or_unknown": undo - undo_automatic,
+        "undo_is_subset": True,
+        "by_actor": dict(sorted(by_actor.items())),
+        "actor_normalization": "trim_casefold_known_non_human",
+    })
+    return {**coverage, "decisions": decisions}
+
+
 def build_data_quality_report(db: Session) -> dict[str, Any]:
     """Costruisce la fotografia completa senza modificare il database."""
     started = time.perf_counter()
@@ -853,7 +905,9 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
         "product_identity": identity,
         "product_identity_foundation": identity_diagnostics(db),
         "product_identity_matcher": matcher_diagnostics(db),
-        "product_identity_coverage": identity_coverage_diagnostics(db),
+        "product_identity_coverage": _normalized_decisions(
+            db, identity_coverage_diagnostics(db)
+        ),
         "descriptions": descriptions,
         "aliases": _aliases(db),
         "normalized_prices": _normalized_prices(db),
@@ -867,7 +921,8 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
     return report
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "|")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "%")
+_CSV_NUMERIC_STRING = re.compile(r"^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$")
 
 
 def _csv_value(value: Any) -> Any:
@@ -886,6 +941,11 @@ def _csv_value(value: Any) -> Any:
     if isinstance(value, float):
         return format(Decimal(str(value)), "f").replace(".", ",")
     if isinstance(value, str):
+        stripped = value.strip()
+        # Negativi/positivi stringa numerici restano numeri coerenti
+        # (decimali con virgola), non testo con apostrofo.
+        if _CSV_NUMERIC_STRING.match(stripped):
+            return stripped.replace(".", ",").lstrip("+")
         stripped = value.lstrip(" \t\r\n")
         if stripped.startswith(_CSV_FORMULA_PREFIXES):
             return "'" + value

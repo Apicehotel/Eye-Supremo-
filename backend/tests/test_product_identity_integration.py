@@ -249,11 +249,11 @@ def test_orders_keys_shadow_on_and_supplier_code_scope(db):
     # Codice uguale ma fornitore diverso e identità non affidabile: chiave
     # ambito fornitore, mai unione tra fornitori.
     invoices = [
-        {"supplier_id": 1, "supplier_name": "Uno", "invoice_number": "1", "invoice_date": "2026-01-01", "total": 10,
+        {"supplier_id": 1, "supplier_name": "Uno", "invoice_number": "1", "invoice_date": "2026-01-01", "total": 10, "source": "local", "identity_provenance": "local_code",
          "rows": [{"original_description": "Articolo Uno", "quantity": 1, "unit_price": 10, "line_total": 10,
                    "identity": {"mode": "on", "state": "suggested", "reliable": False, "supplier_id": 1,
                                 "supplier_code": "X1", "supplier_code_normalized": "X1"}}]},
-        {"supplier_id": 2, "supplier_name": "Due", "invoice_number": "2", "invoice_date": "2026-01-01", "total": 20,
+        {"supplier_id": 2, "supplier_name": "Due", "invoice_number": "2", "invoice_date": "2026-01-01", "total": 20, "source": "local", "identity_provenance": "local_code",
          "rows": [{"original_description": "Articolo Due", "quantity": 1, "unit_price": 20, "line_total": 20,
                    "identity": {"mode": "on", "state": "suggested", "reliable": False, "supplier_id": 2,
                                 "supplier_code": "X1", "supplier_code_normalized": "X1"}}]},

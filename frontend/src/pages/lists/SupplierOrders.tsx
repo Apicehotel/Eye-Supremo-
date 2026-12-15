@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { eyeApi, eyeBlob, euro, shortDate } from "../../lib/api";
 import { Empty, Loading, Status } from "../../components/UI";
 import { csvOf } from "../../lib/csv";
-import { exportLimitText, exportScopeText, identityCsvHeaders, identityCsvValues, identityModeLabel, identityScopeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, invoiceIdentityToReview, isIdentityPreview, isIdentityReviewState, isIdentityToReview, isIdentityVisible, nextListIndex, nextVisibleLimit, orderRowKey, supplierIdentityCheckboxVisible, visiblePage } from "../../lib/productIdentity";
+import { exportLimitText, exportScopeText, identityCsvHeaders, identityCsvValues, identityModeLabel, identityScopeLabel, identityReliabilityLabel, identityStateLabel, identityStateLabelFor, identitySummaryText, identityTone, invoiceIdentityToReview, isIdentityPreview, isIdentityReviewState, isIdentityToReview, isIdentityVisible, nextListIndex, nextVisibleLimit, orderRowKey, supplierIdentityCheckboxVisible, visiblePage, fullDayLabel, payloadLimitText, supplierCodesInlineText } from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 
 type Row = (string | number | null | undefined)[];
@@ -85,41 +85,53 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   const effectiveOnlyIdentityReview = onlyIdentityReview && checkboxVisible;
   useEffect(() => { setVisibleLimit(200); }, [tab, filter, onlyIdentityReview, month, year, supplier]);
   const needle = filter.trim().toLowerCase();
-  const match = (text: string) => !needle || text.toLowerCase().includes(needle);
-  const identityMatch = (item: any, text: string) => {
-    const haystack = `${text} ${item?.canonical_name || ""} ${item?.code || ""} ${item?.identity?.canonical_name || ""} ${item?.identity?.state || ""} ${item?.identity?.identity_state || ""} ${(item?.source_descriptions || []).join(" ")}`;
-    return match(haystack) && (!effectiveOnlyIdentityReview || isIdentityToReview(item?.identity ? { ...item.identity, mode: item.identity.mode || identityMode } : null));
-  };
   const identityBadge = (item: any) => {
     if (!identityVisible || !item?.identity) return null;
     const identity = { ...item.identity, mode: item.identity.mode || identityMode };
     if (!isIdentityVisible(identity)) return null;
     const reliability = identityReliabilityLabel(identity);
-    return <small className="recognized-tag">{identityStateLabelFor(identity)}{reliability ? ` · ${reliability}` : ""}{item.canonical_name && item.canonical_name !== item.article ? ` · ${item.canonical_name}` : ""}{item.code ? ` · codice ${item.code}` : ""}</small>;
+    const multi = identity.state === "multi_product_reliable" || identity.state === "multi_product_preview";
+    return <small className="recognized-tag">{identityStateLabelFor(identity)}{reliability ? ` · ${reliability}` : ""}{!multi && item.canonical_name && item.canonical_name !== item.article ? ` · ${item.canonical_name}` : ""}{item.code ? ` · codice ${item.code}` : ""}</small>;
   };
   const days = useMemo(() => {
     const y = data?.deliveries?.year; if (!y) return [] as string[];
     const n = new Date(y, month + 1, 0).getDate();
     return Array.from({ length: n }, (_, i) => `${y}-${String(month + 1).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`);
   }, [data, month]);
-  // Filtri memoizzati: payload ordini grandi non vengono riscansionati
-  // (con costruzione haystack) a ogni render/tasto oltre il filtro stesso.
-  const filtered = useMemo(() => ({
-    deliveries: (data?.deliveries?.rows || []).filter((r: any) => identityMatch(r, r.article)),
-    movements: (data?.movements || []).filter((m: any) => identityMatch(m, `${m.article} ${m.invoice_number} ${m.code || ""}`)),
-    summary: (data?.summary || []).filter((r: any) => identityMatch(r, `${r.article} ${r.code || ""}`)),
-    prices: (data?.prices || []).filter((price: any) => identityMatch(price, sheet ? `${price.description} ${price.invoice_number} ${price.code}` : price.article)),
-    invoices: (data?.invoices || []).filter((i: any) => {
-      const text = `${i.invoice_number || ""} ${i.canonical_name || ""} ${i.identity?.canonical_name || ""} ${i.identity?.state || ""} ${i.identity?.identity_state || ""} ${Object.keys(i.identity_states || {}).join(" ")}`;
-      return match(text) && (!effectiveOnlyIdentityReview || invoiceIdentityToReview(i, identityMode));
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [data, needle, effectiveOnlyIdentityReview, identityMode, sheet]);
-  const filteredDeliveries = filtered.deliveries;
-  const filteredMovements = filtered.movements;
-  const filteredSummary = filtered.summary;
-  const filteredPrices = filtered.prices;
-  const filteredInvoices = filtered.invoices;
+  // Indice di ricerca precalcolato una volta per payload (haystack +
+  // flag review): a ogni tasto si filtra solo la tab attiva, senza
+  // ricostruire stringhe né riscansionare le altre tab. Export CSV usa
+  // le stesse righe filtrate della tab attiva, senza limite rendering.
+  const searchIndex = useMemo(() => {
+    const entry = (item: any, text: string, review: boolean) => ({
+      item,
+      haystack: `${text} ${item?.canonical_name || ""} ${item?.code || ""} ${item?.identity?.canonical_name || ""} ${item?.identity?.candidate_canonical_name || ""} ${item?.identity?.state || ""} ${item?.identity?.identity_state || ""} ${(item?.source_descriptions || []).join(" ")} ${Object.keys(item?.identity_states || {}).join(" ")}`.toLowerCase(),
+      review,
+    });
+    const reviewOf = (item: any) => isIdentityToReview(
+      item?.identity ? { ...item.identity, mode: item.identity.mode || identityMode } : null,
+    );
+    return {
+      deliveries: (data?.deliveries?.rows || []).map((r: any) => entry(r, r.article || "", reviewOf(r))),
+      movements: (data?.movements || []).map((m: any) => entry(m, `${m.article || ""} ${m.invoice_number || ""} ${m.code || ""}`, reviewOf(m))),
+      summary: (data?.summary || []).map((r: any) => entry(r, `${r.article || ""} ${r.code || ""}`, reviewOf(r))),
+      prices: (data?.prices || []).map((price: any) => entry(price, sheet ? `${price.description || ""} ${price.invoice_number || ""} ${price.code || ""}` : price.article || "", reviewOf(price))),
+      invoices: (data?.invoices || []).map((i: any) => entry(i, `${i.invoice_number || ""}`, invoiceIdentityToReview(i, identityMode))),
+    };
+  }, [data, identityMode, sheet]);
+  const filteredActive = useMemo(() => {
+    const rows = (searchIndex as any)[tab] as Array<{ item: any; haystack: string; review: boolean }> | undefined;
+    if (!rows) return [];
+    if (!needle && !effectiveOnlyIdentityReview) return rows.map((row) => row.item);
+    return rows
+      .filter((row) => (!needle || row.haystack.includes(needle)) && (!effectiveOnlyIdentityReview || row.review))
+      .map((row) => row.item);
+  }, [searchIndex, tab, needle, effectiveOnlyIdentityReview]);
+  const filteredDeliveries = tab === "deliveries" ? filteredActive : [];
+  const filteredMovements = tab === "movements" ? filteredActive : [];
+  const filteredSummary = tab === "summary" ? filteredActive : [];
+  const filteredPrices = tab === "prices" ? filteredActive : [];
+  const filteredInvoices = tab === "invoices" ? filteredActive : [];
   const scopeFor = (scope: string) => exportScopeText(`${scope} · ${exportLimitText(data)} · limite rendering UI non applicato al CSV`, [
     filter.trim() ? `testo “${filter.trim()}”` : null,
     effectiveOnlyIdentityReview ? "solo identità da verificare" : null,
@@ -135,6 +147,8 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
     candidate_canonical_name: item?.candidate_canonical_name,
     product_uuid: item?.product_uuid,
     candidate_product_uuid: item?.candidate_product_uuid,
+    product_uuids: item?.product_uuids || item?.identity?.product_uuids,
+    candidate_product_uuids: item?.candidate_product_uuids || item?.identity?.candidate_product_uuids,
     identity: item?.identity ? { ...item.identity, mode: item.identity.mode || identityMode } : identityVisible ? { mode: identityMode } : null,
   }, aggregateIdentity, { aggregateScope });
   const exportDeliveriesCsv = () => {
@@ -209,6 +223,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
   if (error) return <><Empty title="Ordini non disponibili" text={error} />{uploader}</>;
   if (!data) return <Loading label="Caricamento ordini fornitore…" />;
   const c = data.checks || {};
+  const articleHasIdentity = Boolean(article?.movements?.some((m: any) => m.identity));
   if (!c.movements) return <><Empty title="Nessun ordine per questo fornitore" text="Non risultano fatture di questo fornitore né in archivio né nel centrale. Controlla che l'archivio sia sincronizzato (Impostazioni → Archivio centrale)." />{uploader}</>;
 
   return (
@@ -216,7 +231,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
       <div className="panel-title"><h3>Ordini · {supplier}</h3></div>
       {uploader}
       {!sheet && c.invoices_without_rows > 0 && <p className="muted" role="status">{c.invoices_without_rows} fatture non hanno ancora le righe scaricate dal centrale: riapri la pagina tra poco per completare i dati.</p>}
-      <p className="muted">{sheet ? `Foglio: ${data.filename || "caricato"} · data di riferimento: data ordine; se mancante, data fattura.` : "Calcolato dalle fatture in cache (data fattura). Per numero ordine, DDT e codici carica il foglio ordini."}</p>
+      <p className="muted">{sheet ? `Foglio: ${data.filename || "caricato"} · data di riferimento: data ordine; se mancante, data fattura.` : "Calcolato dalle fatture in cache (data fattura). Per numero ordine, DDT e codici carica il foglio ordini."} Payload: {payloadLimitText(data)}; rendering a blocchi da 200 righe, CSV di tutte le righe filtrate caricate.</p>
       <div className="button-row" role="tablist" aria-label="Viste ordini fornitore">
         {visibleTabs.map(([key, label], index) => <button key={key} id={`supplier-orders-tab-${key}`} type="button" role="tab" aria-selected={tab === key} aria-controls={panelId} tabIndex={tab === key ? 0 : -1} className={tab === key ? "primary-btn" : "secondary-btn"} onClick={() => { setTab(key); setArticle(undefined); }} onKeyDown={(event) => onTabKeyDown(event, index)}>{label}</button>)}
       </div>
@@ -230,7 +245,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
         {article.mixed_units && article.quantities_by_unit && <p role="status"><small>Unità miste non sommate{identityMode === "on" ? "" : " nel dettaglio (totale legacy dichiarato a parte)"}: {Object.values(article.quantities_by_unit).map((bucket: any) => `${bucket.unit || "unità non dichiarata"}: netta ${qty(bucket.net_quantity)} · resi ${qty(bucket.credited_quantity)} · ${bucket.rows} righe`).join(" · ")}{article.legacy_net_quantity != null && identityMode !== "on" ? ` · totale legacy misto ${qty(article.legacy_net_quantity)}` : ""}</small></p>}
         {identityVisible && article.identity && <p role="status"><b>Identità:</b> {identityStateLabelFor({ ...article.identity, mode: article.identity.mode || identityMode })}{identityReliabilityLabel({ ...article.identity, mode: article.identity.mode || identityMode }) ? ` · ${identityReliabilityLabel({ ...article.identity, mode: article.identity.mode || identityMode })}` : ""}{article.canonical_name ? ` · ${article.canonical_name}` : ""}{article.product_uuid ? ` · UUID ${article.product_uuid}` : ""} · chiave originale {article.original_key || article.code || article.article}</p>}
         <div className="table-wrap"><table><thead><tr><th scope="col">Data</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Fattura</th><th scope="col">N. ordine</th>{identityVisible && article.movements.some((m: any) => m.identity) && <th scope="col">Identità</th>}</tr></thead>
-          <tbody>{visiblePage(article.movements, articleLimit).map((m: any, i: number) => <tr key={`${orderRowKey(m, article.article)}|${m.invoice_number || ""}|${m.date || ""}|${i}`} style={m.credit ? { background: "#fde2e2" } : m.uses_invoice_date ? { background: "#fff6bf" } : undefined}><td>{m.date ? day(m.date) : "—"}</td><td>{qty(m.quantity)}</td><td>{m.unit_price != null ? euro(m.unit_price) : "—"}</td><td>{m.invoice_number}</td><td>{m.order_number}</td>{identityVisible && article.movements.some((entry: any) => entry.identity) && <td>{m.identity ? identityStateLabelFor({ ...m.identity, mode: m.identity.mode || identityMode }) : "—"}</td>}</tr>)}</tbody></table></div>
+          <tbody>{visiblePage(article.movements, articleLimit).map((m: any, i: number) => <tr key={`${orderRowKey(m, article.article)}|${m.invoice_number || ""}|${m.date || ""}|${i}`} style={m.credit ? { background: "#fde2e2" } : m.uses_invoice_date ? { background: "#fff6bf" } : undefined}><td>{m.date ? day(m.date) : "—"}</td><td>{qty(m.quantity)}</td><td>{m.unit_price != null ? euro(m.unit_price) : "—"}</td><td>{m.invoice_number}</td><td>{m.order_number}</td>{identityVisible && articleHasIdentity && <td>{m.identity ? identityStateLabelFor({ ...m.identity, mode: m.identity.mode || identityMode }) : "—"}</td>}</tr>)}</tbody></table></div>
         {renderMore(article.movements.length, articleLimit, setArticleLimit)}<p><small>Giallo = data fattura (data ordine mancante) · Rosso = nota di credito / reso</small></p>
       </article>}
 
@@ -239,7 +254,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
         <label>Mese consegne <select aria-label="Mese consegne" value={month} onChange={(e) => setMonth(Number(e.target.value))}>{MONTHS.map((m, i) => <option key={m} value={i}>{m}</option>)}</select></label>
         <button className="secondary-btn" onClick={exportDeliveriesCsv}>Scarica CSV (anno, filtri applicati)</button>
         <p><small>Clicca sull'articolo per il dettaglio. Giallo = data fattura (data ordine mancante) · Rosso = reso. Sotto ogni articolo il prezzo da fattura.</small></p>
-        <div className="table-wrap"><table><thead><tr><th scope="col">ARTICOLO / PRODOTTO (sotto: prezzo)</th>{days.map((d) => <th scope="col" key={d}>{Number(d.slice(8))}</th>)}</tr></thead>
+        <div className="table-wrap"><table><thead><tr><th scope="col">ARTICOLO / PRODOTTO (sotto: prezzo)</th>{days.map((d) => <th scope="col" key={d} title={fullDayLabel(d)}><span aria-hidden="true">{Number(d.slice(8))}</span><span className="sr-only">{fullDayLabel(d)}</span></th>)}</tr></thead>
           <tbody>{visiblePage(filteredDeliveries, visibleLimit).flatMap((r: any) => [
             <tr key={orderRowKey(r)}><td><button className="link-btn" onClick={() => openArticle(r.original_key || r.code || r.article, undefined, r.original_key_type)} style={{ border: 0, background: "transparent", padding: 0, font: "inherit", textDecoration: "underline", cursor: "pointer" }}>{r.article}</button>{identityBadge(r)}</td>
               {days.map((d) => { const v = r.days[d]; return <td key={d} style={v == null ? undefined : v < 0 ? { background: "#fde2e2" } : (r.invoice_date_days || []).includes(d) ? { background: "#fff6bf" } : undefined}>{v != null ? qty(v) : ""}</td>; })}</tr>,
@@ -262,7 +277,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
           <div><span>Date ordine mancanti</span><b>{c.undated_movements}</b></div><div><span>Note di credito</span><b>{c.credit_notes}</b></div>
           {sheet && <><div><span>Fatture XML elaborate</span><b>{c.invoices}</b></div><div><span>Righe prezzo inserite</span><b>{c.price_rows}</b></div></>}
           {identityVisible && c.identity && <><div><span>{isIdentityPreview(aggregateIdentity) ? "Righe che includerebbe se attivata" : "Righe identità affidabile incluse"}</span><b>{c.identity.included_rows ?? "—"}</b></div><div><span>{isIdentityPreview(aggregateIdentity) ? "Righe che escluderebbe se attivata" : "Righe escluse dai confronti affidabili"}</span><b>{c.identity.excluded_rows ?? "—"}</b></div></>}
-          {identityVisible && c.identity_states && <><div><span>Articoli identità confermata</span><b>{c.identity_confirmed_articles ?? c.identity_states.confirmed ?? 0}</b></div><div><span>{identityMode === "on" ? "Articoli automatici applicati" : "Articoli automatici proposti · da verificare"}</span><b>{c.identity_states.auto_high ?? 0}</b></div><div><span>Articoli confermati/automatici affidabili</span><b>{(c.identity_states.mixed_reliable ?? 0) + (c.identity_states.mixed_preview ?? 0)}</b></div><div><span>Articoli provvisori/legacy non confermati</span><b>{(c.identity_states.provisional ?? 0) + (c.identity_states.legacy ?? 0)}</b></div><div><span>Articoli identità sconosciuta</span><b>{c.identity_states.unknown ?? 0}</b></div><div><span>Articoli identità mista/conflitto</span><b>{(c.identity_states.mixed ?? 0) + (c.identity_states.identity_mixed ?? 0) + (c.identity_conflict_articles ?? c.identity_states.conflict ?? 0) + (c.identity_states.identity_multiple_candidates ?? 0)}</b></div><div><span>Articoli rifiutati/sostituiti/scaduti/futuri</span><b>{(c.identity_states.rejected ?? 0) + (c.identity_states.superseded ?? 0) + (c.identity_states.expired ?? 0) + (c.identity_states.future ?? 0) + (c.identity_states.not_yet_valid ?? 0)}</b></div><div><span>Articoli archiviati</span><b>{(c.identity_states.archived ?? 0) + (c.identity_states.identity_archived ?? 0)}</b></div><div><span>Articoli da verificare</span><b>{Object.entries(c.identity_states).reduce((total, [state, count]) => total + (isIdentityReviewState(state) || (state === "auto_high" && identityMode !== "on") ? Number(count) || 0 : 0), 0)}</b></div></>}
+          {identityVisible && c.identity_states && <><div><span>Articoli identità confermata</span><b>{c.identity_confirmed_articles ?? c.identity_states.confirmed ?? 0}</b></div><div><span>{identityMode === "on" ? "Articoli automatici applicati" : "Articoli automatici proposti · da verificare"}</span><b>{c.identity_states.auto_high ?? 0}</b></div><div><span>Articoli confermati/automatici affidabili (anche più prodotti)</span><b>{(c.identity_states.mixed_reliable ?? 0) + (c.identity_states.multi_product_reliable ?? 0)}</b></div><div><span>Articoli in anteprima non applicati (anche più prodotti)</span><b>{(c.identity_states.mixed_preview ?? 0) + (c.identity_states.multi_product_preview ?? 0)}</b></div><div><span>Articoli provvisori/legacy non confermati</span><b>{(c.identity_states.provisional ?? 0) + (c.identity_states.legacy ?? 0)}</b></div><div><span>Articoli identità sconosciuta</span><b>{c.identity_states.unknown ?? 0}</b></div><div><span>Articoli identità mista/conflitto</span><b>{(c.identity_states.mixed ?? 0) + (c.identity_states.identity_mixed ?? 0) + (c.identity_conflict_articles ?? c.identity_states.conflict ?? 0) + (c.identity_states.identity_multiple_candidates ?? 0)}</b></div><div><span>Articoli rifiutati/sostituiti/scaduti/futuri</span><b>{(c.identity_states.rejected ?? 0) + (c.identity_states.superseded ?? 0) + (c.identity_states.expired ?? 0) + (c.identity_states.future ?? 0) + (c.identity_states.not_yet_valid ?? 0)}</b></div><div><span>Articoli archiviati</span><b>{(c.identity_states.archived ?? 0) + (c.identity_states.identity_archived ?? 0)}</b></div><div><span>Articoli da verificare</span><b>{Object.entries(c.identity_states).reduce((total, [state, count]) => total + (isIdentityReviewState(state) || (state === "auto_high" && identityMode !== "on") ? Number(count) || 0 : 0), 0)}</b></div></>}
         </div>
         <p><small>Criterio: data ordine; in sua assenza, data fattura. I resi (note di credito) sono quantità negative.</small></p>
         {sheet && <div className="table-wrap"><table><thead><tr><th scope="col">Riga origine</th><th scope="col">Codice</th><th scope="col">Articolo</th><th scope="col">Quantità</th><th scope="col">UM</th><th scope="col">Data utilizzata</th><th scope="col">Tipo documento</th><th scope="col">Motivo verifica</th></tr></thead>
@@ -277,7 +292,7 @@ export function SupplierOrders({ supplier }: { supplier: string }) {
       {!article && tab === "invoices" && <>
         <button className="secondary-btn" onClick={exportInvoicesCsv}>Scarica CSV (filtri applicati)</button>
         <div className="table-wrap"><table><thead><tr><th scope="col">Data fattura</th><th scope="col">Numero</th><th scope="col">Data DDT</th><th scope="col">Tipo</th><th scope="col">Righe prodotto</th><th scope="col">Imponibile da righe €</th><th scope="col">IVA €</th><th scope="col">Totale €</th><th scope="col">Esito quadratura</th><th scope="col">Differenza €</th></tr></thead>
-          <tbody>{visiblePage(filteredInvoices, visibleLimit).map((i: any, index: number) => <tr key={`${i.invoice_number}-${i.invoice_date}-${i.doc_type ?? i.type ?? ""}-${index}`} style={i.outcome === "VERIFICARE" || i.outcome === "Differenza" ? { background: "#fff6bf" } : undefined}><td>{i.invoice_date ? day(i.invoice_date) : "—"}</td><td>{i.invoice_number}{identityVisible && (i.identity || i.identity_states) ? <small className="recognized-tag">{i.identity ? identityStateLabelFor({ ...i.identity, mode: i.identity.mode || identityMode }) : ""}{Object.entries(i.identity_states || i.identity?.states || {}).length ? ` · ${Object.entries(i.identity_states || i.identity?.states || {}).map(([state, count]) => `${identityStateLabel(state)} ${count}`).join(" · ")}` : ""}{(i.identity_review_rows ?? i.identity_to_review_rows) ? ` · ${i.identity_review_rows ?? i.identity_to_review_rows} righe da verificare` : ""}{i.identity?.candidate_canonical_name ? ` · candidato: ${i.identity.candidate_canonical_name}` : i.canonical_name || i.identity?.canonical_name ? ` · canonico: ${i.canonical_name || i.identity.canonical_name}` : ""}{i.identity_scope ? ` · ambito: ${identityScopeLabel(i.identity_scope)}` : ""}{i.identity_empty_description_rows ? ` · ${i.identity_empty_description_rows} descrizioni vuote` : ""}{i.code || i.identity?.supplier_codes?.length ? ` · codice ${i.code || i.identity.supplier_codes.join(", ")}` : ""}{invoiceIdentityToReview(i, identityMode) ? " · da verificare" : ""}</small> : null}</td><td>{i.ddt_date ? day(i.ddt_date) : "—"}</td><td>{i.doc_type ?? i.type}</td><td>{i.product_rows}</td><td>{euro(i.rows_amount)}</td><td>{i.vat != null ? euro(i.vat) : "—"}</td><td>{euro(i.total)}</td><td>{i.outcome}</td><td>{i.difference != null ? euro(i.difference) : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredInvoices.length)}</>}
+          <tbody>{visiblePage(filteredInvoices, visibleLimit).map((i: any, index: number) => <tr key={`${i.invoice_number}-${i.invoice_date}-${i.doc_type ?? i.type ?? ""}-${index}`} style={i.outcome === "VERIFICARE" || i.outcome === "Differenza" ? { background: "#fff6bf" } : undefined}><td>{i.invoice_date ? day(i.invoice_date) : "—"}</td><td>{i.invoice_number}{identityVisible && (i.identity || i.identity_states) ? <small className="recognized-tag">{i.identity ? identityStateLabelFor({ ...i.identity, mode: i.identity.mode || identityMode }) : ""}{Object.entries(i.identity_states || i.identity?.states || {}).length ? ` · ${Object.entries(i.identity_states || i.identity?.states || {}).map(([state, count]) => `${identityStateLabel(state)} ${count}`).join(" · ")}` : ""}{(i.identity_review_rows ?? i.identity_to_review_rows) ? ` · ${i.identity_review_rows ?? i.identity_to_review_rows} righe da verificare` : ""}{i.identity ? (() => { const label = identityReliabilityLabel({ ...i.identity, mode: i.identity.mode || identityMode }); return label ? ` · ${label}` : ""; })() : ""}{i.identity?.state === "multi_product_reliable" || i.identity?.state === "multi_product_preview" ? "" : i.identity?.candidate_canonical_name ? ` · candidato: ${i.identity.candidate_canonical_name}` : i.canonical_name || i.identity?.canonical_name ? ` · canonico: ${i.canonical_name || i.identity.canonical_name}` : ""}{i.identity_scope ? ` · ambito: ${identityScopeLabel(i.identity_scope)}` : ""}{i.identity_empty_description_rows ? ` · ${i.identity_empty_description_rows} descrizioni vuote` : ""}{i.code || supplierCodesInlineText(i.identity?.supplier_codes) ? ` · codice ${i.code || supplierCodesInlineText(i.identity?.supplier_codes)}` : ""}{invoiceIdentityToReview(i, identityMode) ? " · da verificare" : ""}</small> : null}</td><td>{i.ddt_date ? day(i.ddt_date) : "—"}</td><td>{i.doc_type ?? i.type}</td><td>{i.product_rows}</td><td>{euro(i.rows_amount)}</td><td>{i.vat != null ? euro(i.vat) : "—"}</td><td>{euro(i.total)}</td><td>{i.outcome}</td><td>{i.difference != null ? euro(i.difference) : "—"}</td></tr>)}</tbody></table></div>{renderMore(filteredInvoices.length)}</>}
 
       {!article && tab === "xml" && <>
         <div className="kpi-grid">

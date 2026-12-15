@@ -166,7 +166,7 @@ def test_validator_strict_shapes():
         candidate_product_uuid=good_uuid,
     ))
     assert shadow["would_be_reliable"] is True
-    assert shadow["would_include_in_on"] is False  # consumer shadow decide preview
+    assert shadow["would_include_in_on"] is True  # preview applicata, mai economica in shadow
     suggested = validate_central_identity_contract(_contract(
         None, reliable=False, would_be_reliable=True,
         candidate_product_uuid=good_uuid, match_status="suggested", match_band="auto_high",
@@ -411,6 +411,7 @@ def test_register_identity_orders_and_sheet_and_excel():
         "supplier_id": 7, "supplier_name": "Fornitore Registro Finale",
         "invoice_number": "R1", "invoice_date": "2026-01-10", "total": 30,
         "taxable": 30, "vat": 0, "source": "local",
+        "identity_provenance": "local_code",
         "rows": [
             {"original_description": "Articolo Registro", "quantity": 1,
              "unit_price": 10, "line_total": 10, "original_unit": "PZ",

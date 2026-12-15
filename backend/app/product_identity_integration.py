@@ -31,8 +31,9 @@ from __future__ import annotations
 import json
 import math
 import uuid as uuid_module
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import date, datetime
+from functools import lru_cache
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import Any, Iterable
@@ -234,6 +235,120 @@ def identity_dict_reliable_shape(identity: Any, *, mode: str) -> bool:
     return True
 
 
+# Forme societarie: stessa semantica di ``supplier_match_key`` in
+# supplier_orders, replicata qui per evitare l'import circolare
+# (supplier_orders importa questo modulo). Le sequenze puntate
+# («S.R.L.» -> s r l) valgono solo come sequenza, mai lettere singole
+# sparse nel nome.
+_LEGAL_TOKEN_SEQUENCES = (
+    ("s", "c", "a", "r", "l"),
+    ("s", "a", "p", "a"),
+    ("s", "r", "l", "s"),
+    ("s", "r", "l"),
+    ("s", "p", "a"),
+    ("s", "a", "s"),
+    ("s", "n", "c"),
+    ("societa", "cooperativa", "sociale"),
+    ("societa", "cooperativa"),
+    ("cooperativa", "sociale"),
+    ("coop", "soc"),
+    ("soc", "coop"),
+)
+_LEGAL_TOKENS = {
+    "srl", "spa", "sas", "snc", "srls", "sapa", "scarl",
+    "unipersonale",
+}
+
+
+@lru_cache(maxsize=4096)
+def _supplier_occurrence_key_cached(name: str) -> str:
+    normalized = normalize_text(name)
+    tokens = normalized.split()
+    if len(tokens) <= 1:
+        return normalized
+    kept: list[str] = []
+    index = 0
+    removed_legal = False
+    while index < len(tokens):
+        sequence = next(
+            (seq for seq in _LEGAL_TOKEN_SEQUENCES
+             if tuple(tokens[index:index + len(seq)]) == seq),
+            None,
+        )
+        if sequence is not None:
+            removed_legal = True
+            index += len(sequence)
+            continue
+        if tokens[index] in _LEGAL_TOKENS or (
+            tokens[index] == "ss" and index == len(tokens) - 1
+        ):
+            removed_legal = True
+            index += 1
+            continue
+        kept.append(tokens[index])
+        index += 1
+    # «… S.a.s. & C.» -> la C finale è parte della forma societaria.
+    if removed_legal and len(kept) > 1 and kept[-1] == "c":
+        kept.pop()
+    return " ".join(kept) or normalized
+
+
+def supplier_occurrence_key(name: Any) -> str:
+    """Chiave fornitore senza forma societaria (S.R.L./SRL/S.p.A. uguali).
+
+    Usata da occorrenze, conteggi fornitori e diversificazione: la stessa
+    riga locale/cache/centrale con forma legale diversa è una sola
+    occorrenza e un solo fornitore. Se il nome è solo forma legale, la
+    chiave resta il nome normalizzato (mai vuota per nomi non vuoti).
+    """
+    return _supplier_occurrence_key_cached(str(name or ""))
+
+
+def supplier_breakdown_normalized(
+    records: Iterable[dict[str, Any]], *, supplier_key: str = "supplier"
+) -> list[dict[str, Any]]:
+    """Conteggio fornitori unendo varianti di forma societaria.
+
+    Il nome esposto è la prima forma incontrata; le righe si sommano.
+    """
+    grouped: dict[str, dict[str, Any]] = {}
+    for record in records:
+        raw = str(record.get(supplier_key) or "—")
+        key = supplier_occurrence_key(raw) or "—"
+        item = grouped.setdefault(key, {"supplier": raw, "rows": 0})
+        item["rows"] += 1
+    return sorted(
+        grouped.values(), key=lambda item: (-item["rows"], item["supplier"].lower())
+    )
+
+
+def diversify_by_supplier_normalized(
+    records: list[dict[str, Any]], *, supplier_key: str = "supplier",
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Interleave per fornitore (forma legale unita) in O(n)."""
+    buckets: dict[str, deque] = {}
+    order: list[str] = []
+    for record in records:
+        key = supplier_occurrence_key(record.get(supplier_key)) or "—"
+        if key not in buckets:
+            buckets[key] = deque()
+            order.append(key)
+        buckets[key].append(record)
+    out: list[dict[str, Any]] = []
+    remaining = len(records)
+    while remaining and (limit is None or len(out) < limit):
+        for key in order:
+            bucket = buckets[key]
+            if not bucket:
+                continue
+            out.append(bucket.popleft())
+            remaining -= 1
+            if limit is not None and len(out) >= limit:
+                break
+    return out
+
+
 def occurrence_key(point: dict[str, Any]) -> tuple[Any, ...]:
     """Chiave semantica di occorrenza per dedupe locale/cache/centrale.
 
@@ -249,7 +364,7 @@ def occurrence_key(point: dict[str, Any]) -> tuple[Any, ...]:
             spend = finite_float(point.get(key))
             break
     return (
-        normalize_text(str(point.get("supplier") or point.get("supplier_name") or "")),
+        supplier_occurrence_key(point.get("supplier") or point.get("supplier_name") or ""),
         normalize_text(str(point.get("invoice") or point.get("invoice_number") or "")),
         str(point.get("date") or point.get("invoice_date") or "")[:10],
         normalize_text(str(point.get("description") or point.get("original_description") or "")),
@@ -511,7 +626,10 @@ def validate_central_identity_contract(
     ``would_be_reliable`` vale solo per shadow confirmed/auto_high
     applicato o suggested con banda auto_high, sempre con candidato attivo
     confermato e nome candidato non vuoto; conflict/rejected/unknown/
-    suggested ordinario non sono mai would-be. Stato e ragione dichiarati
+    suggested ordinario non sono mai would-be. ``would_include_in_on``
+    vale per l'affidabile applicato e per lo shadow confirmed/auto_high
+    applicato (preview che ``on`` includerebbe), mai per suggested.
+    Stato e ragione dichiarati
     seguono match/identità (mai ``confirmed`` da sola banda, mai ragione
     generica per suggested/conflict/rejected/provisional/legacy/archived).
     Qualsiasi campo incoerente rende la riga non verificata e non espone
@@ -544,8 +662,10 @@ def validate_central_identity_contract(
         and (raw.get("candidate_canonical_name") is None or candidate_name is not None)
         and (raw.get("product_uuid") is None or product_uuid is not None)
         and (raw.get("candidate_product_uuid") is None or candidate_uuid is not None)
-        and raw.get("reliable") in (None, True, False)
-        and raw.get("would_be_reliable") in (None, True, False)
+        and (raw.get("reliable") is None or type(raw.get("reliable")) is bool)
+        and (raw.get("would_be_reliable") is None or type(raw.get("would_be_reliable")) is bool)
+        and (raw.get("would_include_in_on") is None or type(raw.get("would_include_in_on")) is bool)
+        and (raw.get("applied") is None or type(raw.get("applied")) is bool)
         and (
             raw.get("supplier_codes") is None
             or (
@@ -621,7 +741,15 @@ def validate_central_identity_contract(
             and (raw.get("product_uuid") is None or product_uuid == candidate_uuid)
         )
     ) else None
-    if reliable:
+    # Preview would-be applicata in shadow: ``on`` la includerebbe, quindi
+    # would_include e nessuna ragione di esclusione; resta non economica
+    # finché il consumatore è shadow (badge) o il produttore è shadow
+    # e il consumatore è on (badge/slim la dichiarano non verificata).
+    would_include = bool(
+        reliable
+        or (would_be and mode == "shadow" and match_status in RELIABLE_MATCH_STATUSES)
+    )
+    if would_include:
         reason = None
     elif state in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
         reason = identity_state_reason(state)
@@ -636,7 +764,7 @@ def validate_central_identity_contract(
         "match_score": score_value if score_valid else None,
         "reliable": reliable,
         "would_be_reliable": would_be,
-        "would_include_in_on": reliable,
+        "would_include_in_on": would_include,
         "applied": reliable,
         "exclusion_reason": reason,
         "product_uuid": product_uuid if reliable else None,
@@ -655,6 +783,150 @@ def validate_central_identity_contract(
             else None
         ),
         "source": "central_contract",
+    }
+
+
+def central_identity_badge(
+    contract: Any, *, consumer_mode: str, supplier_code: Any = None
+) -> dict[str, Any] | None:
+    """Badge identità cache/centrale coerente col modo consumatore.
+
+    ``None`` in ``off`` (legacy senza badge). In shadow un contratto
+    would-be applicato o affidabile ``on`` è solo preview
+    (``would_include_in_on=True``, ``reliable=False``, UUID candidato,
+    nessuna ragione). In ``on`` un contratto prodotto in shadow non è
+    mai economico: ``would_include_in_on=False`` e ragione
+    ``central_identity_unverified``. Suggested/auto_high resta would-be
+    dichiarato con ragione ``identity_suggested``.
+    """
+    if consumer_mode not in {"shadow", "on"}:
+        return None
+    if not isinstance(contract, dict) or not contract:
+        # Fast path ricerca 20k: nessuna prova identità da validare.
+        return {
+            **identity_mode_semantics(consumer_mode),
+            "producer_mode": "unknown",
+            "state": "unknown",
+            "band": "unknown",
+            "match_status": "unmatched",
+            "match_method": None,
+            "match_score": None,
+            "identity_state": None,
+            "product_status": None,
+            "reliable": False,
+            "would_be_reliable": False,
+            "would_include_in_on": False,
+            "applied": False,
+            "product_uuid": None,
+            "candidate_product_uuid": None,
+            "canonical_name": None,
+            "candidate_canonical_name": None,
+            "exclusion_reason": "central_identity_unverified",
+            "supplier_id": None,
+            "supplier_code": (
+                supplier_code if isinstance(supplier_code, str) and supplier_code else None
+            ),
+            "supplier_code_normalized": None,
+            "source": "central_contract",
+        }
+    validated = validate_central_identity_contract(contract)
+    verified = bool(validated["reliable"])
+    economic = bool(verified and consumer_mode == "on")
+    would_include = bool(
+        validated["would_include_in_on"]
+        and (consumer_mode == "shadow" or verified)
+    )
+    candidate_uuid = validated["candidate_product_uuid"] or (
+        validated["product_uuid"] if would_include and not economic else None
+    )
+    candidate_name = validated["candidate_canonical_name"] or (
+        validated["canonical_name"] if would_include else None
+    )
+    return {
+        **identity_mode_semantics(consumer_mode),
+        "producer_mode": validated["mode"],
+        "state": validated["state"],
+        "band": validated["band"],
+        "match_status": validated["match_status"],
+        "match_method": validated["match_method"],
+        "match_score": validated["match_score"],
+        "identity_state": validated["identity_state"],
+        "product_status": validated["product_status"],
+        "reliable": economic,
+        "would_be_reliable": bool(verified or validated["would_be_reliable"]),
+        "would_include_in_on": would_include,
+        "applied": economic,
+        "product_uuid": validated["product_uuid"] if economic else None,
+        "candidate_product_uuid": candidate_uuid,
+        "canonical_name": (
+            validated["canonical_name"] if economic else candidate_name
+        ),
+        "candidate_canonical_name": candidate_name,
+        "exclusion_reason": (
+            None if would_include
+            else validated["exclusion_reason"] or "central_identity_unverified"
+        ),
+        "supplier_id": validated["supplier_id"],
+        "supplier_code": (
+            supplier_code if isinstance(supplier_code, str) and supplier_code
+            else validated["supplier_code"]
+        ),
+        "supplier_code_normalized": validated["supplier_code_normalized"],
+        "source": "central_contract",
+    }
+
+
+def central_search_identity_meta(
+    items: list[dict[str, Any]], *, consumer_mode: str, counts_basis: str
+) -> dict[str, Any]:
+    """Conteggi fornitori ricerca centrale su tutto il match set dato.
+
+    ``items`` deve essere l'insieme prima del limit/pagina: i conteggi
+    reliable/would-include non dipendono dalla pagina restituita.
+    Fornitori uniti per forma societaria.
+    """
+    # Un solo passaggio sul match set (ricerca cache fino a 20k righe).
+    grouped_all: dict[str, dict[str, Any]] = {}
+    grouped_reliable: dict[str, dict[str, Any]] = {}
+    grouped_would: dict[str, dict[str, Any]] = {}
+    for item in items:
+        raw = str(item.get("supplier_name") or "—")
+        key = supplier_occurrence_key(raw) or "—"
+        grouped_all.setdefault(key, {"supplier": raw, "rows": 0})["rows"] += 1
+        identity = item.get("identity") or {}
+        if identity.get("reliable") is True:
+            grouped_reliable.setdefault(
+                key, {"supplier": raw, "rows": 0}
+            )["rows"] += 1
+        if identity.get("would_include_in_on") is True:
+            grouped_would.setdefault(
+                key, {"supplier": raw, "rows": 0}
+            )["rows"] += 1
+
+    def _sorted(grouped: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(
+            grouped.values(),
+            key=lambda item: (-item["rows"], item["supplier"].lower()),
+        )
+
+    suppliers = _sorted(grouped_all)
+    suppliers_reliable = _sorted(grouped_reliable)
+    suppliers_would = _sorted(grouped_would)
+    return {
+        "suppliers": suppliers,
+        "supplier_count": len(suppliers),
+        "suppliers_reliable": suppliers_reliable,
+        "supplier_count_reliable": len(suppliers_reliable),
+        "suppliers_would_include": suppliers_would,
+        "supplier_count_would_include": len(suppliers_would),
+        "identity": {
+            **identity_mode_semantics(consumer_mode),
+            "ordering": (
+                "reliable_first_then_supplier_diversified"
+                if consumer_mode == "on" else "legacy_supplier_diversified"
+            ),
+            "counts_basis": counts_basis,
+        },
     }
 
 def _chunks(values: list[int], size: int = _IDENTITY_BATCH_SIZE):

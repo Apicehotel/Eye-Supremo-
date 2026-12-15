@@ -1305,7 +1305,7 @@ def local_variant_matches(report: dict) -> list[dict]:
 # --- Costruzione del report da righe già raccolte (usata dai percorsi «centrale») -----------------------
 
 def _point(entry: dict, previous: float | None) -> dict:
-    price = finite_float(entry["price"]) or 0
+    price = finite_float(entry.get("price")) or 0
     delta = None if previous is None else round(price - previous, 4)
     return {
         "row_id": entry.get("row_id"),
@@ -1315,7 +1315,7 @@ def _point(entry: dict, previous: float | None) -> dict:
         "delta": delta,
         "delta_pct": None if previous in (None, 0) else round(delta / previous * 100, 2),
         "trend": "initial" if previous is None else ("up" if delta > 0 else "down" if delta < 0 else "same"),
-        "unit": entry["unit"],
+        "unit": str(entry.get("unit") or "pz").lower(),
         "invoice": entry.get("invoice") or "",
         "invoice_id": entry.get("invoice_id"),
         "description": entry.get("description"),
@@ -1336,10 +1336,21 @@ def report_from_entries(query: str, entries: list[dict], *, product: str, manufa
         price = finite_float(entry.get("price"))
         return price is not None and price > 0
 
-    ordered = sorted((e for e in entries if valid_price(e)), key=lambda e: (str(e.get("date") or ""), str(e.get("supplier") or "")))
+    # Righe preview-only (alias-only shadow) non entrano nei numeri
+    # economici e non devono rompere il report se mancano unit/price.
+    ordered = sorted(
+        (
+            e for e in entries
+            if isinstance(e, dict)
+            and not e.get("preview_only") and not e.get("_preview_only")
+            and valid_price(e)
+        ),
+        key=lambda e: (str(e.get("date") or ""), str(e.get("supplier") or "")),
+    )
     grouped: dict[tuple[str, str], list[dict]] = {}
     for entry in ordered:
-        points = grouped.setdefault((str(entry.get("supplier") or "Fornitore"), entry["unit"]), [])
+        unit = str(entry.get("unit") or "pz").lower()
+        points = grouped.setdefault((str(entry.get("supplier") or "Fornitore"), unit), [])
         points.append(_point(entry, points[-1]["price"] if points else None))
     if not grouped:
         return None

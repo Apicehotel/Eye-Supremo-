@@ -8,19 +8,21 @@ from sqlalchemy import or_, select, func
 from sqlalchemy.orm import Session
 
 from .central_service import central_invoice_page
-from .product_identity_integration import validate_central_identity_contract
 from .database import SessionLocal
 from .models import AppSetting, CentralInvoiceCache
 from .normalization import fill_normalized_price
 from .product_identity import get_product_identity_mode
-from .product_identity_integration import identity_mode_semantics, validate_central_identity_contract
+from .product_identity_integration import (
+    central_identity_badge,
+    central_search_identity_meta,
+    diversify_by_supplier_normalized,
+    identity_mode_semantics,
+)
 from .product_taxonomy import (
     QUESTION_FILLERS,
-    diversify_by_supplier,
     extract_product_query,
     product_stem,
     search_terms,
-    supplier_breakdown,
 )
 
 
@@ -63,7 +65,21 @@ def cached_search(db: Session, query: str, limit: int, offset: int = 0) -> dict:
                 )
                 for pattern in patterns
             ]))
-    return {"enabled": True, "local": True, "items": items, "count": len(items), "total": db.scalar(total_stmt) or 0, "offset": max(0, offset), "limit": limit}
+    mode = get_product_identity_mode(db)
+    return {
+        "enabled": True, "local": True, "items": items, "count": len(items),
+        "total": db.scalar(total_stmt) or 0, "offset": max(0, offset),
+        "limit": limit,
+        # Elenco fatture (non righe): nessun conteggio reliable di riga,
+        # ma modo/ordinamento dichiarati come nella ricerca righe.
+        "suppliers_reliable": [], "supplier_count_reliable": 0,
+        "suppliers_would_include": [], "supplier_count_would_include": 0,
+        "identity": {
+            **identity_mode_semantics(mode),
+            "ordering": "legacy_invoice_date_desc",
+            "counts_basis": "invoice_list_no_row_identity",
+        },
+    }
 
 
 def _query_tokens(query: str) -> list[str]:
@@ -194,8 +210,6 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
             score = _row_matches(hay, words)
             if score is None:
                 continue
-            validated = validate_central_identity_contract(contract) if contract else {}
-            tier = 0 if validated.get("reliable") else 1 if validated.get("would_be_reliable") else 2
             item = {
                 "id": f"{record.source_hash}:{idx}",
                 "source_hash": record.source_hash,
@@ -214,58 +228,40 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
                 "original_unit": row.get("original_unit"),
                 "supplier_code": supplier_code,
                 "codice_articolo_fornitore": supplier_code,
-                # Solo contratto da validare a valle: nessun dict identity
-                # autodichiarato viene propagato come prova.
+                # Solo contratto da validare: nessun dict identity
+                # autodichiarato viene propagato come prova. Il badge è
+                # costruito dal validatore, coerente col modo consumatore:
+                # shadow would-be = would_include preview senza ragione,
+                # mai economico in shadow né in on da produttore shadow.
                 "product_identity": contract,
                 "local_cache": True,
-                # Badge centrale: codice e contratto conservati, identità
-                # solo da validatore contratto (mai autodichiarata dalla
-                # riga cache: ``identity`` grezza viene ignorata).
-                "supplier_code": row.get("supplier_code") or row.get("codice_articolo_fornitore"),
-                "product_identity": row.get("product_identity") if isinstance(row.get("product_identity"), dict) else None,
             }
-            if identity_mode != "off":
-                validated = validate_central_identity_contract(item["product_identity"])
-                contract = item["product_identity"] or {}
-                provisional = contract.get("identity_state") in {"provisional", "legacy"}
-                item["identity"] = {
-                    **identity_mode_semantics(identity_mode),
-                    **validated,
-                    "state": (
-                        "provisional" if contract.get("identity_state") == "provisional"
-                        else "legacy_unknown" if contract.get("identity_state") == "legacy"
-                        else validated["state"]
-                    ),
-                    "reliable": validated["reliable"] if identity_mode == "on" and not provisional else False,
-                    "would_be_reliable": bool((validated["reliable"] or validated["would_be_reliable"]) and not provisional),
-                    "would_include_in_on": bool(validated["reliable"] and not provisional),
-                    "product_uuid": validated["product_uuid"] if not provisional else None,
-                    "canonical_name": validated["canonical_name"] if not provisional else None,
-                    "exclusion_reason": (
-                        "identity_provisional" if contract.get("identity_state") == "provisional"
-                        else "identity_legacy_unknown" if contract.get("identity_state") == "legacy"
-                        else validated["exclusion_reason"]
-                    ),
-                    "supplier_code": item["supplier_code"] or validated.get("supplier_code"),
-                }
+            badge = central_identity_badge(
+                contract, consumer_mode=identity_mode, supplier_code=supplier_code
+            )
+            if badge is not None:
+                item["identity"] = badge
+            # Tier solo in on: off/shadow mantengono l'ordine legacy
+            # (score, poi diversificazione fornitori) dichiarato sotto.
+            if identity_mode == "on" and badge and badge["reliable"]:
+                tier = 0
+            elif identity_mode == "on" and badge and badge["would_be_reliable"]:
+                tier = 1
+            else:
+                tier = 2 if identity_mode == "on" else 0
             # Il centrale non conserva il prezzo normalizzato: si calcola qui, in lettura.
             ranked.append(((tier, -float(score)), fill_normalized_price(item)))
 
     ranked.sort(key=lambda pair: pair[0])
-    # Diversifica i fornitori dentro il tier identità: un cap/pagina non
-    # deve espellere righe con contratto affidabile/would-be.
+    # Diversifica i fornitori dentro il tier (on: affidabili prima del
+    # limit) o sull'intero match set legacy (off/shadow).
     items = []
-    for tier in (0, 1, 2):
-        items.extend(diversify_by_supplier(
+    for tier in sorted({key[0] for key, _item in ranked}):
+        items.extend(diversify_by_supplier_normalized(
             [item for key, item in ranked if key[0] == tier],
             supplier_key="supplier_name",
         ))
     total = len(items)
-    suppliers = supplier_breakdown(items, supplier_key="supplier_name")
-    reliable_items = [item for item in items if (item.get("identity") or {}).get("reliable") is True]
-    would_items = [item for item in items if (item.get("identity") or {}).get("would_include_in_on")]
-    suppliers_reliable = supplier_breakdown(reliable_items, supplier_key="supplier_name")
-    suppliers_would_include = supplier_breakdown(would_items, supplier_key="supplier_name")
     if unlimited:
         page = items
         page_size = total
@@ -277,16 +273,10 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         "total": total,
         "offset": offset,
         "limit": page_size,
-        "suppliers": suppliers,
-        "supplier_count": len(suppliers),
-        "suppliers_reliable": suppliers_reliable,
-        "supplier_count_reliable": len(suppliers_reliable),
-        "suppliers_would_include": suppliers_would_include,
-        "supplier_count_would_include": len(suppliers_would_include),
-        "identity": {**identity_mode_semantics(identity_mode), "ordering": (
-            "reliable_first_then_supplier_diversified" if identity_mode == "on"
-            else "legacy_supplier_diversified"
-        )},
+        # Conteggi su tutto il match set, prima di offset/limit.
+        **central_search_identity_meta(
+            items, consumer_mode=identity_mode, counts_basis="full_cache_match_set"
+        ),
         "local": True,
         "scope": "full-cache-unlimited",
     }

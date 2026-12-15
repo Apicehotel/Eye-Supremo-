@@ -110,6 +110,7 @@ def _invoice(rows, number="1"):
         "supplier_id": 7, "supplier_name": "Fornitore Area B",
         "invoice_number": number, "invoice_date": "2026-01-10",
         "total": sum(r["line_total"] for r in rows), "rows": rows,
+        "source": "local", "identity_provenance": "local_code",
     }
 
 

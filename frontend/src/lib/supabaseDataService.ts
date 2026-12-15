@@ -5,6 +5,7 @@
 import type { ApiArea, DataService } from "./dataService.ts";
 import { HOTELS } from "./reviewLexicon.ts";
 import * as reviewsEngine from "./reviewsEngine.ts";
+import { centralContractIdentity } from "./productIdentity.ts";
 
 const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env || {};
 const baseUrl = String(env.VITE_SUPABASE_URL || "").replace(/\/+$/, "");
@@ -213,28 +214,57 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
       const fetched = r.data.items || [];
       const truncated = fetched.length > limit;
       const items = fetched.slice(0, limit);
-      const supplierCounts = new Map<string, number>();
-      const modes = new Set<string>();
-      for (const item of items) {
-        const supplier = String(item.supplier_name || "—");
-        supplierCounts.set(supplier, (supplierCounts.get(supplier) || 0) + 1);
-        const mode = item.identity?.mode || item.product_identity?.mode;
-        if (mode) modes.add(String(mode));
+      // Conteggi identità: preferisci quelli propagati dal gateway; in
+      // assenza calcolali solo sulla pagina restituita, validando il
+      // contratto in UI (mai identity autodichiarata, mai economico shadow).
+      const breakdown = (rows: any[]) => {
+        const counts = new Map<string, number>();
+        for (const item of rows) {
+          const supplier = String(item.supplier_name || "—");
+          counts.set(supplier, (counts.get(supplier) || 0) + 1);
+        }
+        return [...counts.entries()]
+          .map(([supplier, rowsCount]) => ({ supplier, rows: rowsCount }))
+          .sort((a, b) => b.rows - a.rows || a.supplier.localeCompare(b.supplier));
+      };
+      const validated = items.map((item: any) => centralContractIdentity(item));
+      const modes = new Set(validated.map((identity: any) => identity?.mode).filter(Boolean));
+      const gatewayMode = r.data.identity?.mode;
+      const mode = gatewayMode || (modes.size === 1 ? [...modes][0] : undefined);
+      const reliableItems = items.filter((_: any, i: number) => validated[i]?.reliable === true);
+      const wouldItems = items.filter((_: any, i: number) => validated[i]?.would_include_in_on === true && validated[i]?.reliable !== true);
+      const stateCounts: Record<string, number> = {};
+      for (const identity of validated) {
+        if (identity?.state) stateCounts[identity.state] = (stateCounts[identity.state] || 0) + 1;
       }
-      const suppliers = [...supplierCounts.entries()]
-        .map(([supplier, rows]) => ({ supplier, rows }))
-        .sort((a, b) => b.rows - a.rows || a.supplier.localeCompare(b.supplier));
+      const suppliers = r.data.suppliers || breakdown(items);
+      const suppliersReliable = r.data.suppliers_reliable || breakdown(reliableItems);
+      const suppliersWould = r.data.suppliers_would_include || breakdown(wouldItems);
+      const ordering = r.data.identity?.ordering || r.data.ordering ||
+        (mode === "on" ? "reliable_tiers_first_diversified_by_supplier_within_tier"
+          : mode === "shadow" || mode === "off" ? "legacy_supplier_diversified" : undefined);
       return reply({
-        enabled: true, items, count: items.length, total: items.length,
+        enabled: true, items, count: items.length, total: r.data.total ?? items.length,
         offset: 0, limit, truncated, source: "supabase",
-        scope: "central-online-page-cap",
-        suppliers, supplier_count: suppliers.length,
-        identity: modes.size === 1 ? { mode: [...modes][0] } : undefined,
+        scope: "central-online-page-cap", counts_scope: "returned_page",
+        suppliers, supplier_count: r.data.supplier_count ?? suppliers.length,
+        supplier_count_all: r.data.supplier_count_all ?? suppliers.length,
+        suppliers_reliable: suppliersReliable,
+        supplier_count_reliable: r.data.supplier_count_reliable ?? suppliersReliable.length,
+        suppliers_would_include: suppliersWould,
+        supplier_count_would_include: r.data.supplier_count_would_include ?? suppliersWould.length,
+        reliable_rows: r.data.reliable_rows ?? reliableItems.length,
+        would_include_rows: r.data.would_include_rows ?? wouldItems.length,
+        identity: mode ? {
+          ...(r.data.identity || {}), mode, ordering,
+          counts: r.data.identity?.counts || stateCounts,
+          counts_scope: "returned_page",
+        } : r.data.identity,
       });
     }
     const r = await gateway({ action: "invoice_page", limit, offset });
     if (r.status !== 200) return failure(r);
-    return reply({ enabled: true, items: r.data.items || [], count: (r.data.items || []).length, total: r.data.total, offset, limit, source: "supabase" });
+    return reply({ enabled: true, items: r.data.items || [], count: (r.data.items || []).length, total: r.data.total, offset, limit, source: "supabase", identity: r.data.identity, suppliers: r.data.suppliers, supplier_count: r.data.supplier_count, supplier_count_all: r.data.supplier_count_all, suppliers_reliable: r.data.suppliers_reliable, supplier_count_reliable: r.data.supplier_count_reliable, suppliers_would_include: r.data.suppliers_would_include, supplier_count_would_include: r.data.supplier_count_would_include, reliable_rows: r.data.reliable_rows, would_include_rows: r.data.would_include_rows });
   }
   return unavailable();
 }
@@ -245,8 +275,20 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
   const route = url.pathname.replace(/\/+$/, "");
   if ((options?.method || "GET").toUpperCase() !== "GET") return unavailable();
   if (route === "/products") {
-    const r = await rpc("eye_central_product_page", { p_query: url.searchParams.get("q") || "", p_limit: Math.min(Number(url.searchParams.get("limit")) || 200, 500) });
-    return r.ok ? reply((await r.json()).items || []) : r;
+    const limit = Math.min(Number(url.searchParams.get("limit")) || 200, 500);
+    const r = await rpc("eye_central_product_page", { p_query: url.searchParams.get("q") || "", p_limit: limit });
+    if (!r.ok) return r;
+    const data = await r.json();
+    const items = data.items || [];
+    if (!url.searchParams.get("meta")) return reply(items);
+    const centralTotal = typeof data.total === "number" ? data.total : null;
+    const fetchTruncated = items.length >= limit && (centralTotal == null || centralTotal > items.length);
+    return reply({
+      items, total: items.length, pool_total: items.length, returned: items.length,
+      skip: 0, limit, source: "supabase-online", fetch_limit: limit,
+      fetch_truncated: fetchTruncated, central_total: centralTotal,
+      total_basis: "online_page_only", has_more: fetchTruncated,
+    });
   }
   if (route === "/product-config" || route === "/product-tracking") return reply({});
   return unavailable();

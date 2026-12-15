@@ -7,7 +7,13 @@ from rapidfuzz import fuzz
 from .config import settings
 from .central_identity import current_identity
 from .normalization import fill_normalized_price
-from .product_identity_integration import validate_central_identity_contract
+from .product_identity_integration import (
+    central_identity_badge,
+    central_search_identity_meta,
+    diversify_by_supplier_normalized,
+    finite_float,
+    occurrence_key,
+)
 from datetime import UTC, datetime
 
 
@@ -48,9 +54,112 @@ def configured() -> bool:
     return bool(settings.supabase_url and settings.supabase_publishable_key and _credentials()[0] and _credentials()[1])
 
 
-async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
+def _identity_mode(explicit: str | None = None) -> str:
+    """Modo consumatore locale; fallback legacy se il DB non è leggibile."""
+    if explicit in {"off", "shadow", "on"}:
+        return explicit
+    try:
+        from .database import SessionLocal
+        from .product_identity import get_product_identity_mode
+
+        db = SessionLocal()
+        try:
+            return get_product_identity_mode(db)
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        return "off"
+
+
+def _decorate_central_items(items: list[dict], mode: str) -> list[dict]:
+    """Badge solo da contratto validato; ``identity`` grezza scartata."""
+    decorated = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        copy = dict(item)
+        copy.pop("identity", None)
+        badge = central_identity_badge(
+            copy.get("product_identity") if isinstance(copy.get("product_identity"), dict) else None,
+            consumer_mode=mode,
+            supplier_code=copy.get("supplier_code") or copy.get("codice_articolo_fornitore"),
+        )
+        if badge is not None:
+            copy["identity"] = badge
+        # Il centrale non conserva il prezzo normalizzato: si calcola in
+        # lettura (nessuna scrittura su Supabase).
+        decorated.append(fill_normalized_price(copy))
+    return decorated
+
+
+def _central_search_result(
+    items_all: list[dict], *, cap: int, mode: str, query: str,
+    extra: dict | None = None,
+) -> dict:
+    """Ordina (tier affidabili prima solo in on), conta, poi limita.
+
+    Conteggi fornitori/reliable/would-include su tutto l'insieme
+    scaricato e deduplicato, prima del limit di pagina.
+    """
+    if mode == "on":
+        ordered: list[dict] = []
+        for tier in (0, 1, 2):
+            ordered.extend(diversify_by_supplier_normalized(
+                [
+                    item for item in items_all
+                    if (
+                        0 if (item.get("identity") or {}).get("reliable") is True
+                        else 1 if (item.get("identity") or {}).get("would_be_reliable") is True
+                        else 2
+                    ) == tier
+                ],
+                supplier_key="supplier_name",
+            ))
+    else:
+        # Off/shadow: ordine legacy diversificato per fornitore, nessun
+        # tier identità (shadow è solo preview dichiarata).
+        ordered = diversify_by_supplier_normalized(
+            items_all, supplier_key="supplier_name"
+        )
+    page = ordered[:cap]
+    return {
+        "enabled": True,
+        "items": page,
+        "count": len(page),
+        "total": len(items_all),
+        "offset": 0,
+        "limit": cap,
+        "query": query,
+        **central_search_identity_meta(
+            items_all, consumer_mode=mode,
+            counts_basis="fetched_deduped_before_limit",
+        ),
+        **(extra or {}),
+    }
+
+
+def _central_search_empty(mode: str, *, enabled: bool, message: str) -> dict:
+    return {
+        "enabled": enabled,
+        "items": [],
+        "count": 0,
+        "total": 0,
+        "offset": 0,
+        "message": message,
+        **central_search_identity_meta(
+            [], consumer_mode=mode, counts_basis="fetched_deduped_before_limit"
+        ),
+    }
+
+
+async def central_invoice_search(
+    query: str = "", limit: int = 50, identity_mode: str | None = None
+) -> dict:
+    mode = _identity_mode(identity_mode)
     if not configured():
-        return {"enabled": False, "items": [], "message": "Supabase centrale non configurato"}
+        return _central_search_empty(
+            mode, enabled=False, message="Supabase centrale non configurato"
+        )
     from .product_taxonomy import extract_product_query, search_terms
 
     # Domande NL («chi mi vende meglio i bomboloni») → cerca solo il prodotto.
@@ -66,9 +175,13 @@ async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
     url = settings.supabase_url.rstrip("/") + f"/functions/v1/{settings.central_function}"
     headers = {"apikey": settings.supabase_publishable_key or "", "Content-Type": "application/json"}
     cap = max(1, min(limit, 500))
+    # In shadow/on si scarica il massimo per termine prima di ordinare
+    # per tier e contare: un limit piccolo non deve espellere righe
+    # affidabili/would-include né falsare i conteggi fornitori.
+    fetch_limit = 500 if mode != "off" else cap
     try:
         items: list[dict] = []
-        seen: set[tuple[str, int]] = set()
+        seen: set[tuple[tuple, int]] = set()
         async with httpx.AsyncClient(timeout=20) as client:
             async def fetch(needle: str) -> list[dict]:
                 payload = {
@@ -76,7 +189,7 @@ async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
                     "username": _credentials()[0],
                     "pin": _credentials()[1],
                     "query": needle,
-                    "limit": cap,
+                    "limit": fetch_limit,
                 }
                 response = await client.post(url, json=payload, headers=headers)
                 _check(response)
@@ -93,29 +206,26 @@ async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
         for batch in batches:
             if isinstance(batch, Exception):
                 continue
-            occurrences: dict[str, int] = {}
+            occurrences: dict[tuple, int] = {}
             for item in batch:
                 if not isinstance(item, dict):
                     continue
                 # Dedupe a occorrenze tra batch/termini: linee identiche
                 # distinte nella stessa risposta restano distinte, la stessa
-                # linea ripetuta da un altro termine si assorbe.
-                dedupe = "|".join(str(item.get(key) or "") for key in (
-                    "invoice_number", "invoice_date",
-                    "supplier_name", "original_description", "quantity",
-                    "unit_price", "line_total", "supplier_code",
-                    "codice_articolo_fornitore",
-                ))
+                # linea ripetuta da un altro termine si assorbe. Fornitore
+                # senza forma societaria (S.R.L.=SRL=S.p.A.).
+                dedupe = (
+                    occurrence_key(item),
+                    finite_float(item.get("quantity")),
+                    finite_float(item.get("unit_price")),
+                )
                 occurrence = occurrences.get(dedupe, 0)
                 occurrences[dedupe] = occurrence + 1
                 if (dedupe, occurrence) in seen:
                     continue
                 seen.add((dedupe, occurrence))
                 items.append(item)
-        def _tier(item: dict) -> int:
-            validated = validate_central_identity_contract(item.get("product_identity"))
-            return 0 if validated.get("reliable") else 1 if validated.get("would_be_reliable") else 2
-        items = sorted(items, key=_tier)[:cap]
+        items = _decorate_central_items(items, mode)
         if not items and product and len(product) >= 3:
             # Retry sul prefisso prodotto (bo…), non sulla frase NL (Ch…).
             prefix = product[:2]
@@ -140,12 +250,19 @@ async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
                     score = max((fuzz.WRatio(needle, field) for field in fields if field and len(field) >= len(needle) * .75), default=0)
                     if score >= 70:
                         ranked.append((score, item))
-                items = [item for _, item in sorted(ranked, key=lambda pair: pair[0], reverse=True)[:cap]]
-        # Il centrale non conserva il prezzo normalizzato: si calcola in lettura (nessuna scrittura su Supabase).
-        items = [fill_normalized_price(dict(item)) for item in items]
-        return {"enabled": True, "items": items, "count": len(items), "query": product or query}
+                # Score legacy come ordine base; tier/conteggi/limit
+                # sono applicati da _central_search_result come sopra.
+                items = _decorate_central_items(
+                    [item for _, item in sorted(
+                        ranked, key=lambda pair: pair[0], reverse=True
+                    )],
+                    mode,
+                )
+        return _central_search_result(
+            items, cap=cap, mode=mode, query=product or query
+        )
     except Exception as exc:
-        return {"enabled": True, "items": [], "message": str(exc)}
+        return _central_search_empty(mode, enabled=True, message=str(exc))
 
 
 async def central_invoice_page(offset: int = 0, limit: int = 500, since: str | None = None) -> dict:
@@ -178,6 +295,13 @@ async def central_invoice_page(offset: int = 0, limit: int = 500, since: str | N
                         "normalized_description": row.get("normalized_description"),
                         "quantity": row.get("quantity"), "unit_price": row.get("unit_price"),
                         "line_total": row.get("line_total"), "analysis_status": row.get("analysis_status"),
+                        "normalized_price": row.get("normalized_price"),
+                        "normalized_unit": row.get("normalized_unit"),
+                        "original_unit": row.get("original_unit"),
+                        "supplier_code": row.get("supplier_code") or row.get("codice_articolo_fornitore"),
+                        "codice_articolo_fornitore": row.get("codice_articolo_fornitore") or row.get("supplier_code"),
+                        # Contratto identità conservato per la cache locale.
+                        "product_identity": row.get("product_identity") if isinstance(row.get("product_identity"), dict) else None,
                     })
             return {"items": list(grouped.values()), "offset": offset, "limit": limit, "total": len(grouped), "fallback": True}
         _check(response)

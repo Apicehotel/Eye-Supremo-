@@ -32,6 +32,8 @@ from .product_identity_integration import (
     reliability_summary,
     sanitized_exclusion_reason,
     selector_totals,
+    supplier_breakdown_normalized,
+    supplier_occurrence_key,
     valid_match_score,
     validate_central_identity_contract,
 )
@@ -40,7 +42,6 @@ from .review_cache import cached_review_search
 from .product_taxonomy import (
     extract_product_query,
     row_matches_product_query,
-    supplier_breakdown,
 )
 from .search_index import identity_preview_rows, invoice_search
 
@@ -59,7 +60,8 @@ def _diversify_by_supplier(records: list[dict], *, supplier_key: str = "supplier
     buckets: dict[str, deque] = {}
     order: list[str] = []
     for row in records:
-        key = str(row.get(supplier_key) or "—")
+        # Forma societaria unita: S.R.L./SRL/S.p.A. stesso fornitore.
+        key = supplier_occurrence_key(row.get(supplier_key)) or "—"
         if key not in buckets:
             buckets[key] = deque()
             order.append(key)
@@ -310,10 +312,18 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
             ),
             "canonical_name": (
                 validated["canonical_name"] if verified
-                else validated["candidate_canonical_name"]
+                else validated["candidate_canonical_name"] or validated["canonical_name"]
             ),
-            "candidate_canonical_name": validated["candidate_canonical_name"],
-            "exclusion_reason": None if would_include else validated["exclusion_reason"],
+            "candidate_canonical_name": (
+                validated["candidate_canonical_name"]
+                or (validated["canonical_name"] if would_include else None)
+            ),
+            # Produttore shadow consumato in on: would-include preview
+            # non è economico e la ragione resta dichiarata.
+            "exclusion_reason": (
+                None if would_include
+                else validated["exclusion_reason"] or "central_identity_unverified"
+            ),
             "source": "central_contract",
         }
     if identity and _is_local_authoritative(row, identity):
@@ -455,31 +465,64 @@ def _slim_invoice_rows(rows: list[dict[str, Any]], limit: int = ASK_ROW_LIMIT, *
 
 
 def _slim_selector_matches(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Selettore slim solo con canonico/UUID/media/unità coerenti."""
     matches = []
     for item in (report.get("identity_matches") or report.get("matches") or [])[:12]:
         if not isinstance(item, dict):
             continue
         purchases = item.get("purchases")
-        if type(purchases) is not int or purchases <= 0:
-            continue
-        if finite_float(item.get("avg_price")) is None:
-            continue
+        observations = item.get("observations", purchases)
+        # Numeri JSON veri: stringhe numeriche/bool non sono medie/spese.
+        def _number(value: Any) -> float | None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return finite_float(value)
+
+        avg_price = _number(item.get("avg_price"))
+        total_spend = _number(item.get("total_spend_eur"))
+        absolute_spend = _number(item.get("absolute_spend_eur"))
+        canonical_name = item.get("canonical_name")
+        product_uuid = canonical_uuid(item.get("product_uuid"))
         unit = item.get("unit") or item.get("price_unit") or item.get("unit_label")
+        if (
+            type(purchases) is not int or purchases <= 0
+            or type(observations) is not int or observations <= 0
+            or avg_price is None or avg_price <= 0
+            or total_spend is None
+            or (item.get("absolute_spend_eur") is not None
+                and (absolute_spend is None or absolute_spend < 0))
+            or not isinstance(canonical_name, str) or not canonical_name.strip()
+            or product_uuid is None
+            or not isinstance(unit, str) or not unit.strip()
+        ):
+            continue
+        unit = unit.strip().lower()
+        units = item.get("units")
+        if isinstance(units, list) and units:
+            normalized_units = {
+                str(value).strip().lower()
+                for value in units if isinstance(value, str) and value.strip()
+            }
+            if normalized_units != {unit}:
+                continue
         matches.append({
-            "canonical_name": item.get("canonical_name"),
-            "product_uuid": canonical_uuid(item.get("product_uuid")),
+            "canonical_name": canonical_name.strip(),
+            "product_uuid": product_uuid,
             "purchases": purchases,
-            "observations": item.get("observations", purchases),
-            "avg_price": item.get("avg_price"),
+            "observations": observations,
+            "avg_price": avg_price,
             "unit": unit,
             "price_unit": unit,
             "unit_label": unit,
-            "units": [unit] if unit else [],
-            "total_spend_eur": item.get("total_spend_eur"),
-            "absolute_spend_eur": item.get("absolute_spend_eur"),
+            "units": [unit],
+            "total_spend_eur": total_spend,
+            "absolute_spend_eur": absolute_spend,
             "exclusion_reason": sanitized_exclusion_reason(item.get("exclusion_reason"))
             if item.get("exclusion_reason") else None,
-            "label": item.get("label"),
+            "label": item.get("label") if item.get("label") in {
+                "identity_preview", "identity_multiple_candidates",
+                "identity_selected",
+            } else None,
         })
     return matches
 
@@ -1048,6 +1091,9 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         )
         if identity is not None and mode == "shadow":
             identity["preview_product_uuids"] = preview_uuids
+            identity["preview_comparison_unit"] = (
+                preview_unit if len(preview_uuids) == 1 else None
+            )
         return {
             "query": product_needle, "summary": None, "suppliers": [], "units": [], "dates": [],
             "identity": identity, "identity_matches": matches, "matches": matches,
@@ -1142,10 +1188,13 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             "supplier_code": row.get("supplier_code"),
             "identity": entries[item["index"]]["identity"] if mode != "off" else None,
         }
-        by_supplier_unit.setdefault((point["supplier"], item["unit"]), []).append(point)
+        # Chiave senza forma societaria, nome esposto = prima forma vista.
+        supplier_key = supplier_occurrence_key(point["supplier"]) or point["supplier"]
+        by_supplier_unit.setdefault((supplier_key, item["unit"]), []).append(point)
 
     supplier_blocks = []
-    for (name, unit), points in by_supplier_unit.items():
+    for (_supplier_key, unit), points in by_supplier_unit.items():
+        name = points[0]["supplier"]
         points.sort(key=lambda point: (str(point.get("date") or ""), str(point.get("row_id") or "")))
         previous = None
         for point in points:
@@ -1205,6 +1254,9 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         )
         if identity is not None:
             identity["preview_product_uuids"] = declared_uuids
+            identity["preview_comparison_unit"] = (
+                preview_dominant_unit if len(declared_uuids) == 1 else None
+            )
     return {
         "query": product_needle,
         "summary": summary,
@@ -1287,6 +1339,183 @@ def _merged_excluded_total(sources: list[dict[str, Any]], excluded_by_key: dict)
     return _union_excluded_points(sources)[1]["excluded_points_total"]
 
 
+def _selector_preview_entry_map(
+    sources: list[dict[str, Any]], *, identity_mode: str
+) -> dict[tuple, list[dict[str, Any]]]:
+    """Entry identity dal selettore preview shadow, a occorrenze.
+
+    Le righe solo-alias/centrale incluse nella preview non sono punti
+    fornitore legacy né esclusi: senza queste entry ``included_rows``
+    le perdeva nel merge. Singolo UUID: inclusa solo l'unità dominante
+    preview (le altre ``unit_incompatible``); multi-UUID: nessuna
+    inclusione fusa (``identity_multiple_candidates``). In ``on`` il
+    selettore resta escluso dichiarato.
+    """
+    # Raccolta per sorgente, poi unione a occorrenze (max conteggio).
+    per_source: list[dict[tuple, list[dict[str, Any]]]] = []
+    preview_uuids: set[str] = set()
+    preferred_units: list[str] = []
+    for source in sources:
+        identity_meta = source.get("identity") if isinstance(source.get("identity"), dict) else {}
+        preferred = identity_meta.get("preview_comparison_unit")
+        if isinstance(preferred, str) and preferred.strip():
+            preferred_units.append(preferred.strip().lower())
+        grouped: dict[tuple, list[dict[str, Any]]] = {}
+        for match in source.get("identity_matches") or source.get("matches") or []:
+            if not isinstance(match, dict):
+                continue
+            label = match.get("label") or (match.get("identity") or {}).get("label")
+            if identity_mode == "shadow" and label not in {
+                "identity_preview", "identity_multiple_candidates",
+            }:
+                continue
+            uuid_value = canonical_uuid(match.get("product_uuid"))
+            canonical_name = match.get("canonical_name")
+            unit_value = match.get("unit") or match.get("price_unit") or match.get("unit_label")
+            match_identity = match.get("identity") if isinstance(match.get("identity"), dict) else {}
+            state = match_identity.get("state")
+            if (
+                uuid_value is None
+                or type(match.get("purchases")) is not int or match["purchases"] <= 0
+                or not isinstance(match.get("avg_price"), (int, float))
+                or isinstance(match.get("avg_price"), bool)
+                or finite_float(match.get("avg_price")) is None
+                or finite_float(match.get("avg_price")) <= 0
+                or not isinstance(match.get("total_spend_eur"), (int, float))
+                or isinstance(match.get("total_spend_eur"), bool)
+                or finite_float(match.get("total_spend_eur")) is None
+                or not isinstance(canonical_name, str) or not canonical_name.strip()
+                or not isinstance(unit_value, str) or not unit_value.strip()
+                or state in {
+                    "suggested", "conflict", "rejected", "archived",
+                    "legacy_unknown", "provisional", "legacy", "unknown",
+                }
+                or match_identity.get("identity_state") in {"provisional", "legacy"}
+                or match_identity.get("product_status") in {"archived", "merged"}
+            ):
+                continue
+            unit_value = unit_value.strip().lower()
+            preview_uuids.add(uuid_value)
+            entry_identity = {
+                "mode": identity_mode,
+                "state": state if state in {"confirmed", "auto_high"} else "confirmed",
+                "band": state if state in {"confirmed", "auto_high"} else "confirmed",
+                "match_status": state if state in {"confirmed", "auto_high"} else "confirmed",
+                "match_score": valid_match_score(match_identity.get("match_score")),
+                "identity_state": "confirmed",
+                "product_status": "active",
+                "reliable": False,
+                "would_be_reliable": True,
+                "would_include_in_on": False,
+                "product_uuid": None,
+                "candidate_product_uuid": uuid_value,
+                "canonical_name": canonical_name.strip(),
+                "candidate_canonical_name": canonical_name.strip(),
+                "exclusion_reason": None,
+                "source": "identity_selector",
+                "_selector_unit": unit_value,
+                "_selector_uuid": uuid_value,
+            }
+            occurrences = match.get("occurrences")
+            if isinstance(occurrences, list) and occurrences:
+                for occurrence in occurrences:
+                    if not isinstance(occurrence, dict):
+                        continue
+                    price = finite_float(occurrence.get("price"))
+                    if price is None or price <= 0:
+                        continue
+                    key_raw = occurrence.get("key")
+                    key = tuple(key_raw) if isinstance(key_raw, list) and key_raw else (
+                        "__selector__", uuid_value, unit_value, price,
+                        finite_float(occurrence.get("spend_eur")),
+                    )
+                    grouped.setdefault(key, []).append({
+                        "spend_eur": finite_float(occurrence.get("spend_eur")) or 0,
+                        "identity": dict(entry_identity),
+                    })
+            else:
+                purchases = match.get("purchases")
+                avg_price = finite_float(match.get("avg_price"))
+                total_spend = finite_float(match.get("total_spend_eur"))
+                if (
+                    type(purchases) is not int or purchases <= 0
+                    or avg_price is None or avg_price <= 0 or total_spend is None
+                ):
+                    continue
+                key = (
+                    "__selector_aggregate__", uuid_value, unit_value,
+                    purchases, avg_price, total_spend,
+                )
+                grouped.setdefault(key, []).append({
+                    "spend_eur": total_spend,
+                    "rows_count": purchases,
+                    "identity": dict(entry_identity),
+                })
+        per_source.append(grouped)
+    union: dict[tuple, list[dict[str, Any]]] = {}
+    for grouped in per_source:
+        for key, entries in grouped.items():
+            if len(entries) > len(union.get(key, [])):
+                union[key] = list(entries)
+    if not union:
+        return {}
+    # Unità dominante preview sul pool deduplicato (singolo UUID).
+    unit_counts: Counter = Counter()
+    for entries in union.values():
+        for entry in entries:
+            unit_counts[entry["identity"]["_selector_unit"]] += entry.get("rows_count", 1)
+    dominant_unit = None
+    if len(preview_uuids) == 1 and unit_counts:
+        dominant_unit = next(
+            (unit for unit in preferred_units if unit in unit_counts), None
+        ) or max(sorted(unit_counts), key=lambda unit: unit_counts[unit])
+    for entries in union.values():
+        for entry in entries:
+            identity = entry["identity"]
+            unit_value = identity.pop("_selector_unit")
+            identity.pop("_selector_uuid", None)
+            included = bool(
+                identity_mode == "shadow"
+                and len(preview_uuids) == 1
+                and unit_value == dominant_unit
+            )
+            identity["would_include_in_on"] = included
+            identity["exclusion_reason"] = (
+                None if included
+                else "identity_multiple_candidates"
+                if len(preview_uuids) > 1 or identity_mode == "on"
+                else "unit_incompatible"
+            )
+    return union
+
+
+def _merge_selector_entries_into(
+    grouped: dict[tuple, list[dict[str, Any]]],
+    selector_map: dict[tuple, list[dict[str, Any]]],
+) -> dict[tuple, list[dict[str, Any]]]:
+    """Fonde entry selettore senza raddoppiare la stessa occorrenza."""
+    for key, selector_entries in selector_map.items():
+        existing = grouped.get(key, [])
+        merged = list(existing)
+        for index, selector_entry in enumerate(selector_entries):
+            if index < len(merged):
+                current_included = bool(
+                    merged[index]["identity"].get("would_include_in_on")
+                )
+                selector_included = bool(
+                    selector_entry["identity"].get("would_include_in_on")
+                )
+                # Il selettore decide inclusione preview/esclusione
+                # dichiarata per quella occorrenza; pari esito: resta
+                # l'entry già presente (punto fornitore/escluso).
+                if current_included != selector_included:
+                    merged[index] = selector_entry
+            else:
+                merged.append(selector_entry)
+        grouped[key] = merged
+    return grouped
+
+
 def _union_identity_entries(
     sources: list[dict[str, Any]], *, identity_mode: str, unit: str | None,
 ) -> list[dict[str, Any]]:
@@ -1364,7 +1593,107 @@ def _union_identity_entries(
                         # Solo se escluso dichiarato, non semplice legacy.
                         if entry["identity"].get("exclusion_reason"):
                             current[index] = entry
+    # Preview solo-alias/centrale: inclusa dal selettore anche se non è
+    # un punto fornitore legacy (unità diversa dal summary legacy).
+    if identity_mode == "shadow":
+        union = _merge_selector_entries_into(
+            union, _selector_preview_entry_map(sources, identity_mode=identity_mode)
+        )
     return [entry for entries in union.values() for entry in entries]
+
+def _filter_included_selector_excluded(
+    capped: list[dict[str, Any]], sources: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Esclusi copia di occorrenze incluse in preview non sono esclusi."""
+    selector_map = _selector_preview_entry_map(sources, identity_mode="shadow")
+    included_counts: Counter = Counter()
+    for key, entries in selector_map.items():
+        included_counts[key] = sum(
+            1 for entry in entries
+            if entry["identity"].get("would_include_in_on")
+        )
+    out = []
+    for point in capped:
+        key = _point_key(point)
+        if included_counts[key] > 0:
+            included_counts[key] -= 1
+            continue
+        out.append(point)
+    return out
+
+
+def _merge_shadow_preview_into_summary(
+    base: dict[str, Any], other: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Summary legacy di una sorgente + preview solo-alias dell'altra.
+
+    Caso solo-centrale: legacy kg (media 100) in locale e preview pz
+    (media 10) solo da cache/centrale alias-only. Il summary legacy
+    resta invariato; selettore, ``included_rows`` preview ed esclusi
+    sono l'unione a occorrenze delle due sorgenti.
+    """
+    if not base.get("summary"):
+        return None
+    sources = [base, other]
+    has_preview = bool(
+        other.get("identity_matches") or other.get("matches")
+        or other.get("excluded_identity_points")
+    )
+    if not has_preview:
+        return None
+    unit = (base.get("summary") or {}).get("unit")
+    matches: list[dict[str, Any]] = []
+    if any(source.get("identity_matches") or source.get("matches") for source in sources):
+        merged_preview = _merge_selector_reports(
+            base, other, identity_mode="shadow"
+        )
+        matches = merged_preview.get("identity_matches") or []
+    entries = _union_identity_entries(sources, identity_mode="shadow", unit=unit)
+    capped, meta = _union_excluded_points(sources)
+    before_filter = len(capped)
+    capped = _filter_included_selector_excluded(capped, sources)
+    meta["excluded_points_total"] = max(
+        len(capped), meta["excluded_points_total"] - (before_filter - len(capped))
+    )
+    meta["excluded_points_returned"] = len(capped)
+    meta["excluded_points_truncated"] = meta["excluded_points_total"] > len(capped)
+    preview_uuids = sorted({
+        match["product_uuid"] for match in matches if match.get("product_uuid")
+    })
+    identity = {
+        **(base.get("identity") or {}),
+        **reliability_summary(entries, mode="shadow"),
+        "product_uuid": preview_uuids[0] if len(preview_uuids) == 1 else None,
+        "preview_product_uuids": preview_uuids,
+        "canonical_name": (
+            matches[0]["canonical_name"] if len(preview_uuids) == 1 and matches
+            else (base.get("identity") or {}).get("canonical_name")
+            or (base.get("summary") or {}).get("product")
+        ),
+        "comparison_unit": unit,
+        "preview_comparison_unit": (
+            matches[0]["unit"] if len(preview_uuids) == 1 and matches else None
+        ),
+        "source": "local+cache/central",
+        "excluded_points_total": meta["excluded_points_total"],
+        "excluded_points_truncated": meta["excluded_points_truncated"],
+        "excluded_points_total_is_upper_bound": meta["excluded_points_total_is_upper_bound"],
+    }
+    if len(preview_uuids) > 1:
+        identity["exclusion_reason"] = "identity_multiple_candidates"
+        identity["label"] = "identity_multiple_candidates"
+    else:
+        identity.pop("exclusion_reason", None)
+        identity.pop("label", None)
+    return {
+        **base,
+        "identity": identity,
+        "identity_matches": matches,
+        "matches": matches,
+        "excluded_identity_points": capped,
+        **meta,
+    }
+
 
 def _merge_ask_reports(report: dict[str, Any], row_report: dict[str, Any], *, identity_mode: str) -> dict[str, Any] | None:
     """Unisce cache/centrale allo storico locale senza perdere fornitori.
@@ -1373,6 +1702,11 @@ def _merge_ask_reports(report: dict[str, Any], row_report: dict[str, Any], *, id
     stessa unità legacy. Media/initial/latest/best, identity ed esclusi
     sono ricalcolati dai punti deduplicati.
     """
+    if identity_mode == "shadow" and bool(report.get("summary")) != bool(row_report.get("summary")):
+        base, other = (
+            (report, row_report) if report.get("summary") else (row_report, report)
+        )
+        return _merge_shadow_preview_into_summary(base, other)
     if not report.get("summary") or not row_report.get("summary"):
         return None
     unit = (report.get("summary") or {}).get("unit")
@@ -1387,7 +1721,10 @@ def _merge_ask_reports(report: dict[str, Any], row_report: dict[str, Any], *, id
     blocks: dict[tuple[str, str], dict[str, Any]] = {}
     for source_report in (report, row_report):
         for block in source_report.get("suppliers") or []:
-            key = (str(block.get("supplier") or "—").strip().lower(), str(block.get("unit") or "pz").lower())
+            key = (
+                supplier_occurrence_key(block.get("supplier")) or "—",
+                str(block.get("unit") or "pz").lower(),
+            )
             current = blocks.get(key)
             points_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
             semantic_keys: Counter = Counter()
@@ -1532,20 +1869,6 @@ def _merge_ask_reports(report: dict[str, Any], row_report: dict[str, Any], *, id
             if not (point.get("identity") or {}).get("would_include_in_on")
         ]
         meta["excluded_points_returned"] = len(capped)
-    identity = report.get("identity")
-    if identity_mode != "off" and entries:
-        identity = {
-            **(report.get("identity") or {}),
-            **reliability_summary(entries, mode=identity_mode),
-            "product_uuid": canonical_uuid((report.get("identity") or {}).get("product_uuid"))
-            or canonical_uuid((row_report.get("identity") or {}).get("product_uuid")),
-            "canonical_name": (report.get("identity") or {}).get("canonical_name") or summary.get("product"),
-            "comparison_unit": unit,
-            "source": "local+cache/central",
-            "excluded_points_total": meta["excluded_points_total"],
-            "excluded_points_truncated": meta["excluded_points_truncated"],
-            "excluded_points_total_is_upper_bound": meta["excluded_points_total_is_upper_bound"],
-        }
     matches = []
     if identity_mode == "shadow":
         # Selector preview unito a occorrenze senza toccare summary legacy.
@@ -1560,6 +1883,51 @@ def _merge_ask_reports(report: dict[str, Any], row_report: dict[str, Any], *, id
                 identity_mode="shadow",
             )
             matches = merged_preview.get("identity_matches") or []
+        before_filter = len(capped)
+        capped = _filter_included_selector_excluded(capped, [report, row_report])
+        meta["excluded_points_total"] = max(
+            len(capped),
+            meta["excluded_points_total"] - (before_filter - len(capped)),
+        )
+        meta["excluded_points_returned"] = len(capped)
+        meta["excluded_points_truncated"] = meta["excluded_points_total"] > len(capped)
+    identity = report.get("identity")
+    if identity_mode != "off" and entries:
+        preview_uuids = sorted({
+            match["product_uuid"] for match in matches if match.get("product_uuid")
+        })
+        identity = {
+            **(report.get("identity") or {}),
+            **reliability_summary(entries, mode=identity_mode),
+            "product_uuid": (
+                preview_uuids[0] if identity_mode == "shadow" and len(preview_uuids) == 1
+                else None if identity_mode == "shadow" and len(preview_uuids) > 1
+                else canonical_uuid((report.get("identity") or {}).get("product_uuid"))
+                or canonical_uuid((row_report.get("identity") or {}).get("product_uuid"))
+            ),
+            "canonical_name": (
+                matches[0]["canonical_name"]
+                if identity_mode == "shadow" and len(preview_uuids) == 1 and matches
+                else (report.get("identity") or {}).get("canonical_name")
+                or summary.get("product")
+            ),
+            "comparison_unit": unit,
+            "source": "local+cache/central",
+            "excluded_points_total": meta["excluded_points_total"],
+            "excluded_points_truncated": meta["excluded_points_truncated"],
+            "excluded_points_total_is_upper_bound": meta["excluded_points_total_is_upper_bound"],
+        }
+        if identity_mode == "shadow":
+            identity["preview_product_uuids"] = preview_uuids
+            identity["preview_comparison_unit"] = (
+                matches[0]["unit"] if len(preview_uuids) == 1 and matches else None
+            )
+            if len(preview_uuids) > 1:
+                identity["exclusion_reason"] = "identity_multiple_candidates"
+                identity["label"] = "identity_multiple_candidates"
+            else:
+                identity.pop("exclusion_reason", None)
+                identity.pop("label", None)
     return {
         **report,
         "summary": summary,
@@ -1715,24 +2083,45 @@ def _merge_selector_reports(
             "occurrences": occurrences,
         })
     capped, meta = _union_excluded_points([report, row_report])
-    entries = [
-        {
+    if mode == "shadow":
+        before_filter = len(capped)
+        capped = _filter_included_selector_excluded(capped, [report, row_report])
+        meta["excluded_points_total"] = max(
+            len(capped),
+            meta["excluded_points_total"] - (before_filter - len(capped)),
+        )
+        meta["excluded_points_returned"] = len(capped)
+        meta["excluded_points_truncated"] = meta["excluded_points_total"] > len(capped)
+    # included_rows dal selettore preview (solo-alias inclusa), esclusi
+    # dichiarati a parte: stessa occorrenza mai contata due volte.
+    entry_map: dict[tuple, list[dict[str, Any]]] = {}
+    for point in capped:
+        entry_map.setdefault(_point_key(point), []).append({
             "spend_eur": finite_float(point.get("spend_eur")) or 0,
             "identity": {
                 **(point.get("identity") or {}),
                 "would_include_in_on": False,
             },
-        }
-        for point in capped
-    ]
+        })
+    entry_map = _merge_selector_entries_into(
+        entry_map,
+        _selector_preview_entry_map([report, row_report], identity_mode=mode),
+    )
+    entries = [entry for values in entry_map.values() for entry in values]
+    selector_uuids = sorted({uuid for uuid, _unit in grouped})
     identity = {
         **(report.get("identity") or {}),
         **reliability_summary(entries, mode=mode),
         "source": "identity_selector",
-        "product_uuid": None,
-        "preview_product_uuids": sorted({uuid for uuid, _unit in grouped}) if mode == "shadow" else [],
-        "exclusion_reason": "identity_multiple_candidates" if len(grouped) > 1 or mode == "on" else None,
-        "label": "identity_multiple_candidates" if len(grouped) > 1 or mode == "on" else "identity_preview",
+        "product_uuid": (
+            selector_uuids[0] if mode == "shadow" and len(selector_uuids) == 1 else None
+        ),
+        "preview_product_uuids": selector_uuids if mode == "shadow" else [],
+        "preview_comparison_unit": (
+            matches[0]["unit"] if mode == "shadow" and len(selector_uuids) == 1 and matches else None
+        ),
+        "exclusion_reason": "identity_multiple_candidates" if len(selector_uuids) > 1 or mode == "on" else None,
+        "label": "identity_multiple_candidates" if len(selector_uuids) > 1 or mode == "on" else "identity_preview",
         "excluded_points_total": meta["excluded_points_total"],
         "excluded_points_truncated": meta["excluded_points_truncated"],
         "excluded_points_total_is_upper_bound": meta["excluded_points_total_is_upper_bound"],
@@ -1902,12 +2291,12 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
             if _row_declared_identity(row, identity_mode=identity_mode).get("would_include_in_on")
         ]
         rows = _diversify_by_supplier(all_rows, supplier_key="supplier", limit=ASK_ROW_LIMIT)
-        suppliers = supplier_breakdown(
+        suppliers = supplier_breakdown_normalized(
             reliable_rows if identity_mode == "on" else legacy_rows, supplier_key="supplier"
         )
-        suppliers_all = supplier_breakdown(legacy_rows, supplier_key="supplier")
-        suppliers_reliable = supplier_breakdown(reliable_rows, supplier_key="supplier")
-        suppliers_unverified = supplier_breakdown(unverified_rows, supplier_key="supplier")
+        suppliers_all = supplier_breakdown_normalized(legacy_rows, supplier_key="supplier")
+        suppliers_reliable = supplier_breakdown_normalized(reliable_rows, supplier_key="supplier")
+        suppliers_unverified = supplier_breakdown_normalized(unverified_rows, supplier_key="supplier")
 
         report = None
         # Per OGNI prodotto trovato: confronta i fornitori su tutto il match set
@@ -1931,15 +2320,30 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
             ):
                 report = _merge_selector_reports(report, row_report)
             elif identity_mode == "shadow" and report and row_report:
-                if row_report.get("summary") and (report.get("identity_matches") or report.get("matches")):
-                    # Summary legacy + selector preview dalle righe unite.
-                    if row_report.get("identity_matches"):
-                        report = row_report
+                # Unione summary legacy + preview solo-alias/centrale:
+                # anche se una sorgente ha solo preview (summary None)
+                # o solo legacy, selettore/included_rows non si perdono.
+                merged_shadow = _merge_ask_reports(
+                    report, row_report, identity_mode="shadow"
+                )
+                if merged_shadow is not None:
+                    report = merged_shadow
                 elif (
                     not report.get("summary") and not row_report.get("summary")
                     and (report.get("identity_matches") or row_report.get("identity_matches"))
                 ):
                     report = _merge_selector_reports(report, row_report, identity_mode="shadow")
+                elif row_report.get("summary") and (
+                    report.get("identity_matches") or report.get("matches")
+                    or report.get("excluded_identity_points")
+                ):
+                    # Unità legacy diverse: summary dalle righe unite,
+                    # preview/esclusi locali uniti senza fonderli.
+                    report = _merge_shadow_preview_into_summary(
+                        row_report, report
+                    ) or row_report
+                elif row_report.get("summary") and not report.get("summary"):
+                    report = row_report
             elif not (report and report.get("summary")):
                 # Un report locale vuoto per esclusioni/selettore non viene
                 # sostituito da un altro prodotto cache/centrale.
