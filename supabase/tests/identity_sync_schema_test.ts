@@ -29,10 +29,17 @@ Deno.test({ name: "identity-sync C1: schema additivo ripetibile, RLS e vincoli",
     await sql.unsafe(migration);
     await sql.unsafe(migration); // Ripetibile sullo schema già aggiornato.
 
+    // Elenco esatto C1: le tabelle sessioni/limiti del test di integrazione
+    // condividono il prefisso e non devono alterare questo conteggio.
     const tables = await sql`
       select relname, relrowsecurity from pg_class c
       join pg_namespace n on n.oid = c.relnamespace
-      where n.nspname = 'eye_supremo' and relname like 'eye_identity_%' and relkind = 'r'
+      where n.nspname = 'eye_supremo' and relkind = 'r' and relname in (
+        'eye_identity_aliases', 'eye_identity_changes', 'eye_identity_conflicts',
+        'eye_identity_decisions', 'eye_identity_devices',
+        'eye_identity_product_catalog', 'eye_identity_product_configs',
+        'eye_identity_product_tracking', 'eye_identity_products',
+        'eye_identity_relationships', 'eye_identity_uuid_map')
       order by relname`;
     assert(tables.length === 11, `Tabelle identità attese 11, trovate ${tables.length}`);
     assert(tables.every((t: any) => t.relrowsecurity), "RLS deve essere attiva su tutte le tabelle identità");

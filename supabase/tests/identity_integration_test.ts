@@ -1,4 +1,8 @@
 // Eseguire solo contro il database di test locale, mai contro Supabase produzione.
+// La CI esistente esegue questo file: gli import registrano anche i test C1
+// (validatore sempre; schema ignorato senza EYE_IDENTITY_TEST_DB), una sola volta.
+import "./identity_sync_schema_test.ts";
+import "./identity_sync_validator_test.ts";
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
 

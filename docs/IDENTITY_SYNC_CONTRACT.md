@@ -112,7 +112,9 @@ condivisa.
 - `supabase/tests/identity_sync_schema_test.ts`: su Postgres locale di test
   (`eye_identity_test`) migrazione applicata due volte, RLS/privilegi, omonimi
   distinti, alias confermato divergente bloccato, colonne riga presenti.
-- CI `central-identity`: `deno check` gateway e `deno test supabase/tests/`.
+- CI `central-identity`: `deno check` gateway e il comando esistente su
+  `supabase/tests/identity_integration_test.ts`, che importa e registra anche
+  i due test C1 qui sopra (schema ignorato senza database locale di test).
 
 Limiti dichiarati: nessun test su Supabase produzione, gateway deployato o PC
 reale; nessuna outbox/pull/conflitti applicativi in C1; catalogo online resta
