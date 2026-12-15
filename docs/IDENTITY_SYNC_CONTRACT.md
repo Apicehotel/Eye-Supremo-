@@ -1,0 +1,119 @@
+# Contratto sincronizzazione centrale identità (`identity-sync-v1`)
+
+Stato C1: **schema e validatore preparati nel repository, non applicati a
+Supabase produzione e gateway non deployato**. L'applicazione dello schema e il
+deploy con azioni abilitate richiedono il gate G1 con approvazione esplicita.
+
+## Principi
+
+- Local-first: il PC resta operativo offline; il centrale è registro di
+  convergenza delle sole identità stabili.
+- Si sincronizzano prodotti confermati, alias `confirmed`/`rejected` (e stati
+  terminali `superseded`/`expired`), relazioni confermate, decisioni umane,
+  configurazione/monitoraggio condivisi e asserzioni riga affidabili applicate.
+- I candidati `suggested` del matcher restano locali e vengono rifiutati dal
+  validatore. Candidato shadow/suggerito non è mai identità persistita.
+- Nessuna fusione automatica e nessun last-writer-wins: divergenze note
+  violano vincoli o diventano conflitti espliciti nelle PR successive.
+- Decisioni umane e change log sono append-only; undo è una nuova decisione.
+- Snooze e coda «Da verificare» restano locali per PC. Solo il PC primario
+  decide; gli altri propongono (bootstrap/attivazione nelle PR successive).
+
+## Schema C1
+
+Migrazione additiva ripetibile
+`supabase/migrations/20261215170000_central_identity_sync_c1.sql`:
+
+- tabelle `eye_supremo.eye_identity_devices`, `_products`, `_aliases`,
+  `_relationships`, `_decisions`, `_product_configs`, `_product_tracking`,
+  `_changes`, `_conflicts`, `_uuid_map`, `_product_catalog`;
+- prodotti chiave UUID: omonimi con stesso nome normalizzato restano distinti;
+- un solo alias confermato per ambito/fornitore/descrizione normalizzata e per
+  fornitore/codice normalizzato (indici univoci parziali);
+- colonne additive su `eye_central_invoice_rows`: `row_key`, `row_index`,
+  `row_fingerprint`, codice fornitore, `product_uuid`, stato/banda/metodo,
+  `identity_reliable`, versione contratto, revisione e `row_status`;
+- RLS attiva, nessuna policy `anon`/`authenticated`, revoche dirette e grant
+  solo `service_role` se il ruolo esiste; decisioni/change log senza
+  `UPDATE`/`DELETE` per `service_role` applicativo;
+- catalogo v2 solo tabella derivata vuota: popolamento e switch UI online sono
+  C7/gate G5, dopo un periodo di sync stabile.
+
+La migrazione non cancella né riscrive tabelle esistenti. Rollback applicativo:
+flag server spento. Eventuale rollback schema distruttivo è possibile solo
+prima dell'attivazione e con decisione separata.
+
+## Gateway e flag server
+
+Azioni riconosciute: `identity_register_device`, `identity_push`,
+`identity_pull`, `identity_snapshot`, `identity_conflicts`,
+`identity_shadow_check`.
+
+- `EYE_IDENTITY_SYNC_ENABLED` assente o diverso da `true` (default): azioni
+  identità rifiutate con lo stesso `403` legacy delle azioni non consentite,
+  dopo la stessa autenticazione esistente. Comportamento attuale invariato.
+- Flag `true`: in C1 solo `identity_shadow_check` è operativo e **valida in
+  dry-run senza persistere nulla** (`dry_run=true`, `persisted=false`).
+  Le altre azioni rispondono `501 identity_sync_not_implemented` senza
+  scritture: push/pull/snapshot/conflitti arrivano in C2–C4.
+- Ruoli ammessi: `developer`/`supremo`, come le scritture gateway esistenti.
+  L'`actor` autorevole è l'utente autenticato; actor payload diverso = rifiuto.
+
+## Envelope e limiti
+
+```json
+{
+  "contract_version": "identity-sync-v1",
+  "device_id": "00000000-0000-4000-8000-0000000000aa",
+  "events": [{
+    "contract_version": "identity-sync-v1",
+    "event_uuid": "00000000-0000-4000-8000-000000000001",
+    "device_id": "00000000-0000-4000-8000-0000000000aa",
+    "device_counter": 1,
+    "entity_type": "alias",
+    "entity_uuid": "00000000-0000-4000-8000-0000000000cc",
+    "change_type": "upsert",
+    "base_revision": 0,
+    "actor": "utente-inventato",
+    "occurred_at": "2026-12-15T10:00:00Z",
+    "payload": { "stato": "completo post-modifica" }
+  }]
+}
+```
+
+Esempio con soli dati inventati. Limiti validatore: max 200 eventi, max
+1.000.000 byte per batch, max 8.192 byte per evento. Payload = stato completo,
+non diff. `occurred_at` è diagnostico; l'ordine condiviso futuro è la sequenza
+centrale, mai l'orologio del PC. `base_revision` è obbligatoria (0 creazione).
+
+Validazione fail-closed: UUID canonici non nil, enum chiuse, numeri finiti nei
+range, stringhe con lunghezze massime, date coerenti, UUID entità coerente col
+payload, alias supplier con chiave fornitore centrale (mai id locale), prodotto
+solo `identity_state=confirmed`, relazione confermata tra UUID diversi,
+snapshot decisione ridotti senza evidenze/testo libero annidato, asserzione riga
+solo `mode=on`, `reliable=true`, `applied=true`, match
+`confirmed`/`auto_high` con banda uguale, identità confermata e prodotto
+attivo. Campi di autorità autodichiarati (`local_authoritative`,
+`supplier_id_local`, `source="local"`, segreti/evidenze grezze) rifiutano
+l'evento. Campi extra innocui sono ignorati e contati in
+`extra_fields_ignored`; contratto diverso da `identity-sync-v1` è rifiutato con
+`contract_unsupported` e risposta `server_contract_versions`.
+
+Esito dry-run per evento: `accepted` con codice `valid_dry_run`, oppure
+`rejected` con codice motivo. Accettato in C1 significa solo «shape valida»:
+non è ack centrale, non assegna sequenza/revisione e non rende l'identità
+condivisa.
+
+## Test C1
+
+- `supabase/tests/identity_sync_validator_test.ts`: shape reale valida,
+  suggeriti/candidati/autorità autodichiarata rifiutati, actor/device/duplicati/
+  limiti fail-closed, flag spento di default.
+- `supabase/tests/identity_sync_schema_test.ts`: su Postgres locale di test
+  (`eye_identity_test`) migrazione applicata due volte, RLS/privilegi, omonimi
+  distinti, alias confermato divergente bloccato, colonne riga presenti.
+- CI `central-identity`: `deno check` gateway e `deno test supabase/tests/`.
+
+Limiti dichiarati: nessun test su Supabase produzione, gateway deployato o PC
+reale; nessuna outbox/pull/conflitti applicativi in C1; catalogo online resta
+per nome dichiarato non verificato finché C7/G5.

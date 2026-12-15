@@ -1,5 +1,6 @@
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
+import { IDENTITY_SYNC_ACTIONS, identitySyncEnabled, validateIdentitySyncBatch } from "./identity_sync.ts";
 
 const DB_URL = Deno.env.get("SUPABASE_DB_URL")!;
 const sql = postgres(DB_URL, { prepare: false, max: 3, idle_timeout: 20, connect_timeout: 10 });
@@ -177,6 +178,19 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
     const a = await actor(body);
     if (!a) return json({ error: "Credenziali centrali non valide" }, 401);
     const action = String(body.action || "");
+    if (IDENTITY_SYNC_ACTIONS.has(action)) {
+      // C1: flag server spento di default = comportamento legacy esatto (403).
+      // Anche da acceso, C1 valida soltanto in dry-run: nessuna persistenza
+      // identità finché C2/C3 non implementano push/pull applicativi.
+      if (!identitySyncEnabled(Deno.env.get("EYE_IDENTITY_SYNC_ENABLED")) || !["developer","supremo"].includes(a.role)) {
+        return json({ error: "Azione non consentita" }, 403);
+      }
+      if (action === "identity_shadow_check") {
+        const validation = validateIdentitySyncBatch(body, String(a.username || ""));
+        return json({ ok: validation.ok, ...validation }, validation.ok ? 200 : 422);
+      }
+      return json({ error: "Sincronizzazione identità non ancora implementata", code: "identity_sync_not_implemented", persisted: false }, 501);
+    }
     if (action === "invoice_page") return json({ ok: true, ...(await invoicePage(body)) });
     if (action === "review_page") return json({ ok: true, ...(await reviewPage(body)) });
     if (action === "search_invoices") return json({ ok: true, ...(await search(body)) });
