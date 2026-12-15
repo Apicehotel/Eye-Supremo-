@@ -161,7 +161,9 @@ const STATE_LABELS: Record<string, string> = {
   unknown: "Senza identità verificata · da verificare",
   unmatched: "Senza identità verificata · da verificare",
   provisional: "Provvisorio · da verificare",
-  legacy: "Legacy",
+  legacy: "Legacy non confermato · da verificare",
+  mixed_reliable: "Confermato/automatico affidabile",
+  mixed_preview: "Confermato/automatico in anteprima · non applicato",
   active: "Attivo",
   valid: "Valido",
   current: "Validità corrente",
@@ -189,6 +191,12 @@ const REASON_LABELS: Record<string, string> = {
   unmatched: "identità ignota",
   identity_legacy_unknown: "legacy non verificato",
   legacy_unknown: "legacy non verificato",
+  identity_provisional: "prodotto provvisorio non confermato",
+  provisional: "prodotto provvisorio non confermato",
+  identity_legacy_not_confirmed: "prodotto legacy non confermato",
+  legacy: "prodotto legacy non confermato",
+  empty_description: "descrizione vuota",
+  analysis_status_not_product: "riga non prodotto",
   identity_conflict: "conflitto identità",
   conflict: "conflitto identità",
   identity_mixed: "identità mista",
@@ -270,6 +278,8 @@ function hasSuggestedState(identity?: ProductIdentity | null): boolean {
 
 export function isAppliedReliableIdentity(identity?: ProductIdentity | null): boolean {
   if (!identity || identity.mode !== "on" || identity.reliable !== true) return false;
+  if (identity.identity_state && identity.identity_state !== "confirmed") return false;
+  if (identity.product_status && identity.product_status !== "active") return false;  if (hasRawState(identity, ["provisional", "legacy"])) return false;
   if (hasSuggestedState(identity)) return false;
   const raw = identityRawStates(identity);
   return raw.includes("confirmed") || raw.includes("auto_high");
@@ -321,6 +331,8 @@ export function identityDisplayState(identity?: ProductIdentity | null): string 
   ) {
     return "future";
   }
+  if (raw.includes("provisional")) return "provisional";
+  if (raw.includes("legacy") && !raw.includes("legacy_unknown")) return "legacy";
   if (hasSuggestedState(identity)) {
     return raw.includes("auto_high") || raw.includes("suggested_auto_high") || raw.includes("identity_suggested_auto_high")
       ? "suggested_auto_high"
@@ -413,6 +425,7 @@ const REVIEW_STATES = new Set([
   "legacy_unknown",
   "identity_legacy_unknown",
   "provisional",
+  "legacy",
   "merged",
   "identity_merged",
   "archived",
@@ -449,6 +462,10 @@ export function formatEuro(value?: number | null): string {
 export function identityReliabilityLabel(identity?: ProductIdentity | null): string {
   if (!isIdentityVisible(identity)) return "";
   const wouldInclude = identity?.would_include_in_on ?? identity?.would_be_reliable;
+  const displayState = identityDisplayState(identity);
+  if (displayState === "provisional" || displayState === "legacy") {
+    return "candidato non confermato · escluso dai confronti affidabili finché non confermato";
+  }
   const suggested = hasSuggestedState(identity);
   if (identity?.mode === "shadow") {
     if (suggested) return "proposta non applicata · esclusa dai confronti affidabili";
@@ -585,11 +602,19 @@ export function identityCsvValues(
     : itemExcluded
       ? `ambito riga/articolo — ${itemExcluded}`
       : "";
+  const appliedUuid = isAppliedReliableIdentity(effectiveIdentity)
+    ? item.product_uuid || identity?.product_uuid || ""
+    : "";
+  const candidateName = item.candidate_canonical_name || identity?.candidate_canonical_name || "";
+  const candidateUuid = item.candidate_product_uuid || identity?.candidate_product_uuid || "";
+  const canonical = item.canonical_name || identity?.canonical_name || "";
   return [
-    item.canonical_name || identity?.canonical_name || item.candidate_canonical_name || identity?.candidate_canonical_name || "",
+    // Candidato sempre dichiarato come tale: mai nella colonna canonico
+    // come se fosse già il prodotto applicato.
+    appliedUuid ? canonical : candidateName ? `candidato: ${candidateName}` : canonical ? `dichiarato non applicato: ${canonical}` : "",
     effectiveIdentity ? identityStateLabelFor(effectiveIdentity) : "",
     effectiveIdentity ? identityReliabilityLabel(effectiveIdentity) : "",
-    item.product_uuid || identity?.product_uuid || item.candidate_product_uuid || identity?.candidate_product_uuid || "",
+    appliedUuid || (candidateUuid ? `candidato: ${candidateUuid}` : item.product_uuid || identity?.product_uuid ? `dichiarato non applicato: ${item.product_uuid || identity?.product_uuid}` : ""),
     identityModeLabel(mode),
     excluded,
   ];
@@ -684,11 +709,14 @@ export function stableConfigFor(
 ): any {
   const effectiveMode = mode || item.identity?.mode;
   const name = item.nome_canonico || item.canonical_name;
+  // Modalità prima dell'ambiguità: shadow solo nome legacy; off nome
+  // legacy prima, poi chiave stabile esplicita.
+  if (effectiveMode === "shadow") return name ? configs[name] : undefined;
+  if (effectiveMode === "off" && name && configs[name]) return configs[name];
   if ((item as any).canonical_name_ambiguous || item.identity?.canonical_name_ambiguous) {
     const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
     return uuid ? configs[`product:${uuid}`] : undefined;
   }
-  if (effectiveMode !== "on") return name ? configs[name] : undefined;
   const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
   if (uuid && configs[`product:${uuid}`]) return configs[`product:${uuid}`];
   const legacy = name ? configs[name] : undefined;
@@ -703,14 +731,17 @@ export function stableTrackingFor(
 ): boolean {
   const effectiveMode = mode || item.identity?.mode;
   const name = item.nome_canonico || item.canonical_name;
+  const legacy = name ? tracking[name] : undefined;
+  if (effectiveMode === "shadow") {
+    return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
+  }
+  if (effectiveMode === "off" && legacy !== undefined) {
+    return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
+  }
   if ((item as any).canonical_name_ambiguous || item.identity?.canonical_name_ambiguous) {
     const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
     const stable = uuid ? tracking[`product:${uuid}`] : undefined;
     return typeof stable === "boolean" ? stable : Boolean(stable?.enabled);
-  }
-  const legacy = name ? tracking[name] : undefined;
-  if (effectiveMode !== "on") {
-    return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
   }
   const uuid = item.product_uuid || item.uuid || item.identity?.product_uuid;
   if (uuid) {
@@ -719,8 +750,11 @@ export function stableTrackingFor(
     if (stable && typeof stable === "object") return Boolean(stable.enabled);
   }
   if (legacy === undefined || conflictingNameValue(item, legacy)) return false;
+  // Boolean legacy esposto dal backend in `on` solo se nome univoco
+  // (omonimi/archiviati potati): è la dichiarazione di unicità.
+  if (typeof legacy === "boolean") return legacy;
   if (!declaredNameUnique(item, legacy)) return false;
-  return typeof legacy === "boolean" ? legacy : Boolean(legacy?.enabled);
+  return Boolean(legacy?.enabled);
 }
 
 export function productIdentityPayload(
@@ -729,6 +763,9 @@ export function productIdentityPayload(
 ): { product_id: number | null; product_uuid: string | null } {
   const effectiveMode = mode || detail.identity?.mode;
   if (effectiveMode !== "on" || isProposedIdentity(detail.identity)) return { product_id: null, product_uuid: null };
+  const candidateUuid = detail.identity?.candidate_product_uuid;
+  const ownUuid = detail.productUuid || detail.identity?.product_uuid;
+  if (candidateUuid && ownUuid && candidateUuid !== ownUuid) return { product_id: null, product_uuid: null };
   return {
     product_id: detail.productId ?? detail.identity?.product_id ?? null,
     product_uuid: detail.productUuid || detail.identity?.product_uuid || null,
@@ -764,12 +801,15 @@ export function mergeSavedProductConfig(
   configs: Record<string, any>,
   sourceName: string,
   saved: any,
-  options: { nameAmbiguous?: boolean } = {},
+  options: { nameAmbiguous?: boolean; mode?: string | null } = {},
 ): Record<string, any> {
   const next = { ...configs };
   const stableKey = savedStableKey(saved);
   if (stableKey) next[stableKey] = saved;
-  if (savedNameUnique(saved) || (!stableKey && !options.nameAmbiguous)) {
+  if (options.mode === "shadow") {
+    // Shadow/off: salvataggio legacy per nome, chiave stabile intatta.
+    next[sourceName] = saved;
+  } else if (savedNameUnique(saved) || (!stableKey && !options.nameAmbiguous)) {
     next[sourceName] = saved;
   } else {
     delete next[sourceName];
@@ -782,12 +822,14 @@ export function mergeSavedProductTracking(
   sourceName: string,
   saved: any,
   enabled: boolean,
-  options: { nameAmbiguous?: boolean } = {},
+  options: { nameAmbiguous?: boolean; mode?: string | null } = {},
 ): Record<string, any> {
   const next = { ...tracking };
   const stableKey = savedStableKey(saved);
   if (stableKey) next[stableKey] = saved && typeof saved === "object" ? saved : { enabled };
-  if (savedNameUnique(saved) || (!stableKey && !options.nameAmbiguous)) {
+  if (options.mode === "shadow") {
+    next[sourceName] = enabled;
+  } else if (savedNameUnique(saved) || (!stableKey && !options.nameAmbiguous)) {
     next[sourceName] = enabled;
   } else {
     delete next[sourceName];
@@ -845,37 +887,240 @@ export function searchReasonLabel(reason?: string | null): string {
   return SEARCH_REASON_LABELS[reason] || reason;
 }
 
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function canonicalUuid(value: unknown): string | null {
+  return typeof value === "string" && CANONICAL_UUID.test(value) && !/^0{8}-0{4}-0{4}-0{4}-0{12}$/.test(value)
+    ? value
+    : null;
+}
+
+/**
+ * Identità da contratto centrale/cache (`product_identity`), validata in
+ * UI con le stesse regole strette del backend: affidabile solo contratto
+ * v1 mode=on, match applicato confirmed/auto_high (status=banda), UUID
+ * canonico, prodotto attivo con identity_state=confirmed, canonico non
+ * vuoto, supplier_id_local positivo e score in [0,1]. Provisional/legacy,
+ * UUID bogus o autodichiarazioni restano dichiarati non verificati.
+ * Serve anche online, dove non c'è la risposta locale con la modalità:
+ * la modalità si ricava dal contratto stesso.
+ */
+export function centralContractIdentity(row: any, currentMode?: string | null): ProductIdentity | null {
+  const contract = row?.product_identity;
+  if (!contract || typeof contract !== "object") return null;
+  const mode = ["off", "shadow", "on"].includes(contract.mode) ? contract.mode : null;
+  if (!mode || mode === "off") return mode === "off" ? { mode: "off", state: "legacy", reliable: null } : null;
+  const productUuid = canonicalUuid(contract.product_uuid);
+  const candidateUuid = canonicalUuid(contract.candidate_product_uuid);
+  const matchStatus = typeof contract.match_status === "string" ? contract.match_status : "";
+  const matchBand = typeof contract.match_band === "string" ? contract.match_band : "";
+  const supplierId = contract.supplier_id_local;
+  const supplierValid = supplierId == null || (Number.isInteger(supplierId) && supplierId > 0);
+  const score = contract.match_score;
+  const scoreValid = score == null || (typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1);
+  const canonical = typeof contract.canonical_name === "string" ? contract.canonical_name.trim() : "";
+  const candidateName = typeof contract.candidate_canonical_name === "string" ? contract.candidate_canonical_name.trim() : "";
+  const reliable = Boolean(
+    contract.contract_version === "product-identity-v1" &&
+    mode === "on" && (!currentMode || currentMode === "on") && contract.reliable === true && productUuid &&
+    (contract.candidate_product_uuid == null || candidateUuid === productUuid) &&
+    ["confirmed", "auto_high"].includes(matchStatus) && matchBand === matchStatus &&
+    contract.identity_state === "confirmed" && contract.product_status === "active" &&
+    canonical && supplierValid && scoreValid,
+  );
+  const wouldBeShape =
+    (mode === "shadow" && ["confirmed", "auto_high"].includes(matchStatus) && matchBand === matchStatus) ||
+    (["shadow", "on"].includes(mode) && matchStatus === "suggested" && matchBand === "auto_high");
+  const wouldBe = Boolean(
+    !reliable && contract.contract_version === "product-identity-v1" &&
+    contract.reliable !== true && contract.would_be_reliable === true && wouldBeShape &&
+    candidateUuid && (contract.product_uuid == null || productUuid === candidateUuid) &&
+    contract.product_status === "active" && contract.identity_state === "confirmed" &&
+    candidateName && supplierValid && scoreValid,
+  );
+  const provisional = contract.identity_state === "provisional";
+  const legacy = contract.identity_state === "legacy";
+  const state = provisional ? "provisional"
+    : legacy ? "legacy_unknown"
+    : contract.product_status === "archived" && ["confirmed", "auto_high"].includes(matchStatus) ? "archived"
+    : matchStatus === "suggested" || matchBand.startsWith("suggested") ? "suggested"
+    : ["confirmed", "auto_high", "conflict", "rejected", "legacy_unknown"].includes(matchBand) ? matchBand
+    : ["conflict", "rejected", "legacy_unknown"].includes(matchStatus) ? matchStatus
+    : "unknown";
+  const declaredCandidate = wouldBe || (state === "suggested" && candidateUuid && supplierValid && scoreValid)
+    ? candidateUuid
+    : provisional || legacy ? candidateUuid || productUuid : null;
+  return {
+    mode: currentMode === "shadow" || currentMode === "on" ? currentMode : mode,
+    state,
+    identity_state: typeof contract.identity_state === "string" ? contract.identity_state : null,
+    match_status: matchStatus || null,
+    match_band: matchBand || null,
+    reliable: mode === "on" ? reliable : false,
+    would_be_reliable: reliable || wouldBe,
+    would_include_in_on: reliable,
+    product_status: typeof contract.product_status === "string" ? contract.product_status : null,
+    product_uuid: reliable ? productUuid : null,
+    candidate_product_uuid: declaredCandidate,
+    canonical_name: reliable ? canonical : null,
+    candidate_canonical_name: declaredCandidate ? candidateName || canonical || null : null,
+    supplier_code: typeof contract.supplier_code === "string" ? contract.supplier_code : null,
+    exclusion_reason: reliable ? null : provisional ? "identity_provisional" : legacy ? "identity_legacy_unknown" : "central_identity_unverified",
+    source: "central_contract",
+  };
+}
+
 export function identityBadgeText(row: any, mode?: string | null): string {
-  const effectiveMode = mode || row?.identity?.mode;
+  const contractIdentity = row?.identity ? null : centralContractIdentity(row, mode);
+  const effectiveMode = mode || row?.identity?.mode || contractIdentity?.mode;
   if (effectiveMode !== "shadow" && effectiveMode !== "on") return "";
-  const identity = row?.identity || (row?.product_identity ? { mode: effectiveMode, state: "unknown", exclusion_reason: "central_identity_unverified" } : null);
+  const identity = row?.identity || contractIdentity || (row?.product_identity ? { mode: effectiveMode, state: "unknown", exclusion_reason: "central_identity_unverified" } : null);
   if (!identity) return "Senza identità verificata · da verificare";
   const parts = [identityStateLabelFor({ ...identity, mode: identity.mode || effectiveMode })];
   const reliability = identityReliabilityLabel({ ...identity, mode: identity.mode || effectiveMode });
   if (reliability) parts.push(reliability);
-  const code = row?.supplier_code || identity.supplier_code;
+  const code = row?.supplier_code || row?.codice_articolo_fornitore || identity.supplier_code;
   if (code) parts.push(`codice ${code}`);
-  const canonical = row?.canonical_name || identity.canonical_name || identity.candidate_canonical_name;
+  const canonical = isAppliedReliableIdentity({ ...identity, mode: identity.mode || effectiveMode })
+    ? row?.canonical_name || identity.canonical_name
+    : null;
+  const candidate = identity.candidate_canonical_name;
   if (canonical) parts.push(`canonico: ${canonical}`);
+  else if (candidate) parts.push(`candidato: ${candidate}`);
   const reason = searchReasonLabel(row?.search_reason || identity.search_reason);
   if (reason) parts.push(reason);
   return parts.filter(Boolean).join(" · ");
 }
 
-export function configSaveBlockedReason(detail: any, items?: any[]): string {
+export function configCandidateLabel(detail: any): string {
+  const identity = detail?.identity || {};
+  const state = identityDisplayState({ ...identity, mode: identity.mode || detail?.mode });
+  const candidate = identity.candidate_canonical_name || detail?.candidate_canonical_name;
+  const name = candidate || detail?.product?.nome_canonico || detail?.sourceName || "";
+  if (state === "provisional") return `Candidato provvisorio non confermato: ${name}`;
+  if (state === "legacy" || identity.identity_state === "legacy") return `Candidato legacy non confermato: ${name}`;
+  if (identity.identity_state === "provisional") return `Candidato provvisorio non confermato: ${name}`;
+  if (state === "suggested" || state === "suggested_auto_high") return `Candidato suggerito da verificare: ${name}`;
+  if (candidate) return `Candidato: ${candidate}`;
+  return "";
+}
+
+function isArchivedDetail(detail: any, items?: any[]): boolean {
+  const identity = detail?.identity || {};
+  const statuses = [
+    detail?.product?.status, detail?.product_status, detail?.status,
+    identity.product_status, identity.status,
+  ];
+  if (statuses.some((status) => status === "archived" || status === "merged")) return true;
+  if (detail?.archived || detail?.product?.archived || identity.archived || identity.state === "archived") return true;
+  // productId archiviato non sblocca: se l'item noto è archiviato, blocca.
+  const item = (items || []).find((row: any) =>
+    (detail?.productId && (row?.product_id === detail.productId || row?.id === detail.productId)) ||
+    (detail?.productUuid && (row?.product_uuid === detail.productUuid || row?.uuid === detail.productUuid)),
+  );
+  return Boolean(item && (item.status === "archived" || item.product_status === "archived" || item.archived || item.identity?.state === "archived"));
+}
+
+export function configSaveBlockedReason(detail: any, items?: any[], mode?: string | null): string {
   const identity = detail?.identity;
-  if (identity?.state === "archived" || identity?.archived || detail?.product?.status === "archived") {
+  if (isArchivedDetail(detail, items)) {
     return "Prodotto archiviato: configurazione/monitoraggio non modificabili da questa riga.";
   }
+  const effectiveMode = mode || detail?.mode || identity?.mode;
   const ambiguous =
     detail?.canonical_name_ambiguous ||
     identity?.canonical_name_ambiguous ||
     (detail?.sourceName ? canonicalNameAmbiguous(items, detail.sourceName) : false);
   const hasReference = Boolean(detail?.productUuid || detail?.productId || identity?.product_uuid);
+  if (ambiguous && effectiveMode === "shadow") {
+    return "Nome canonico ambiguo (omonimi attivo/archiviato): in shadow il salvataggio legacy per nome è bloccato.";
+  }
   if (ambiguous && !hasReference) {
     return "Nome canonico ambiguo (omonimi attivo/archiviato): serve un riferimento univoco, salvataggio bloccato.";
   }
+  const state = identityDisplayState({ ...identity, mode: identity?.mode || effectiveMode });
+  if ((state === "suggested" || state === "suggested_auto_high") && effectiveMode === "on") {
+    return "Candidato suggerito da verificare: configurazione/monitoraggio bloccati finché non confermato.";
+  }
   return "";
+}
+
+export function identityScopeLabel(scope?: string | null): string {
+  const labels: Record<string, string> = {
+    all_product_rows_in_invoice_including_empty_description_non_product_excluded:
+      "tutte le righe prodotto della fattura, incluse descrizioni vuote; righe non-prodotto escluse",
+    product_rows_with_description_in_movements: "righe prodotto con descrizione nei movimenti",
+    movements_with_description_only_register_covers_all_product_rows:
+      "movimenti con descrizione; il registro copre tutte le righe prodotto",
+    price_lines_by_invoice_number_movements_not_included:
+      "righe prezzo per numero fattura; movimenti non inclusi",
+    price_lines_by_invoice_number: "righe prezzo per numero fattura",
+    distinct_articles_by_internal_key_movements: "articoli distinti per chiave interna nei movimenti",
+  };
+  return scope ? labels[scope] || scope : "";
+}
+
+export interface UnitStats {
+  unit: string;
+  purchases: number;
+  pricedPurchases: number;
+  minPrice: number | null;
+  maxPrice: number | null;
+  avgPrice: number | null;
+  dominantUnit: string | null;
+  otherUnits: Array<{ unit: string; purchases: number }>;
+}
+
+export function selectUnitStats(detail: any, selectedUnit?: string | null, historyGroups?: Array<{ unit: string; rows: any[] }>): UnitStats {
+  const stats = detail?.stats_preview || detail?.stats || detail?.product || detail || {};
+  const byUnit = stats.stats_by_unit || detail?.stats_by_unit || {};
+  const units = Object.keys(byUnit);
+  const dominantUnit = stats.dominant_unit || detail?.dominant_unit ||
+    units.sort((a, b) => Number(byUnit[b]?.purchases || 0) - Number(byUnit[a]?.purchases || 0))[0] || null;
+  const unit = selectedUnit || dominantUnit || "";
+  const selected = byUnit[unit];
+  const group = (historyGroups || []).find((entry) => entry.unit === unit);
+  const groupPrices = (group?.rows || []).map((row: any) => Number(row.normalized_price ?? row.unit_price ?? row.price)).filter((price: number) => Number.isFinite(price) && price > 0);
+  const otherUnits = units
+    .filter((entry) => entry !== unit)
+    .map((entry) => ({ unit: entry, purchases: Number(byUnit[entry]?.purchases || 0) }))
+    .sort((a, b) => b.purchases - a.purchases);
+  if (selected) {
+    return {
+      unit,
+      purchases: Number(selected.purchases || 0),
+      pricedPurchases: Number(selected.priced_purchases ?? selected.purchases ?? 0),
+      minPrice: selected.min_price ?? null,
+      maxPrice: selected.max_price ?? null,
+      avgPrice: selected.avg_price ?? null,
+      dominantUnit,
+      otherUnits,
+    };
+  }
+  if (group) {
+    return {
+      unit,
+      purchases: group.rows.length,
+      pricedPurchases: groupPrices.length,
+      minPrice: groupPrices.length ? Math.min(...groupPrices) : null,
+      maxPrice: groupPrices.length ? Math.max(...groupPrices) : null,
+      avgPrice: groupPrices.length ? groupPrices.reduce((sum: number, price: number) => sum + price, 0) / groupPrices.length : null,
+      dominantUnit,
+      otherUnits,
+    };
+  }
+  return { unit, purchases: 0, pricedPurchases: 0, minPrice: null, maxPrice: null, avgPrice: null, dominantUnit, otherUnits };
+}
+
+export function catalogPageMetaText(meta: any, returned: number, page = 1, pageSize = 50): string {
+  if (!meta || typeof meta.total !== "number") return `${returned} prodotti`;
+  const start = returned ? (page - 1) * pageSize + 1 : 0;
+  const end = returned ? Math.min(meta.total, (page - 1) * pageSize + returned) : 0;
+  let text = `Prodotti ${start}–${end} di ${meta.total}`;
+  if (meta.fetch_truncated) text += ` · fetch centrale limitato a ${meta.fetch_limit || 2000}, restringi la ricerca`;
+  else if (meta.has_more) text += " · altre pagine disponibili";
+  if (meta.total_basis === "pool_before_legacy_page_grouping") text += " · totale stimato sulla pagina legacy raggruppata";
+  return text;
 }
 
 function validityRangeText(value: IdentityAlias | IdentitySupplierCode): string {
@@ -1059,13 +1304,25 @@ export function selectProductDetail<T = any>(
 
 export function invoiceIdentityToReview(invoice: any, mode?: string | null): boolean {
   if (!invoice || mode === "off") return false;
+  if (invoice.identity?.state === "mixed_reliable" && invoice.identity?.reliable) return false;
   const effectiveMode = mode || invoice.identity?.mode;
   if (effectiveMode !== "shadow" && effectiveMode !== "on") return false;
   if (invoice.identity && isIdentityToReview({ ...invoice.identity, mode: invoice.identity.mode || effectiveMode })) {
     return true;
   }
-  if (identityStatesToReview(invoice.identity_states) || identityStatesToReview(invoice.identity_state_counts)) {
-    return true;
+  const stateCounts = invoice.identity_states || invoice.identity_state_counts;
+  if (stateCounts && typeof stateCounts === "object") {
+    for (const [state, count] of Object.entries(stateCounts)) {
+      if (!Number(count)) continue;
+      if (state === "mixed_reliable") continue;
+      if (state === "auto_high") {
+        // Applicato affidabile in on: no. Shadow/proposto: da verificare.
+        if (!(effectiveMode === "on" && invoice.identity?.reliable)) return true;
+        continue;
+      }
+      if (identityStatesToReview({ [state]: Number(count) })) return true;
+      if (["unknown", "provisional", "legacy", "mixed", "archived"].includes(state)) return true;
+    }
   }
   const counts = [
     invoice.identity_review_rows,

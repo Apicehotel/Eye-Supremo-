@@ -92,7 +92,7 @@ type DataQuality = {
     would_include_rows?: number;
     would_exclude_rows?: number;
     coverage_basis?: string;
-    decisions?: { total: number; human: number; automatic: number; undo: number };
+    decisions?: { total: number; human: number; automatic: number; unknown_actor?: number; undo: number; undo_is_subset?: boolean };
   };
   descriptions: {
     distinct_original_descriptions: number;
@@ -373,7 +373,8 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
     : 0;
   const coverage = quality?.product_identity_coverage;
   const coverageVisible = isIdentityVisible(coverage as any);
-  const coveragePreview = isIdentityPreview(coverage as any);
+  const coverageOff = coverage?.mode === "off";
+  const coveragePreview = isIdentityPreview(coverage as any) || coverageOff;
 
   return <>
     <PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione">
@@ -420,7 +421,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
 
         <section className="dashboard-grid data-health-columns">
           <article className="panel">
-            <div className="panel-title"><h2>Identità prodotti</h2>{go&&coverageVisible&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={coverageVisible ? identityTone(coverage as any) : "ok"}>{coverage ? identityModeLabel(coverage.mode) : `${percent(quality.product_identity.with_product_id.percent_rows)} collegato`}</Status></div>{coverageVisible && <p className="health-note" role="status" aria-live="polite">{identitySummaryText(coverage as any)}{excludedSummaryText(coverage as any) ? ` · ${excludedSummaryText(coverage as any)}` : ""}</p>}
+            <div className="panel-title"><h2>Identità prodotti</h2>{go&&coverageVisible&&<button className="secondary-btn" onClick={()=>go("product-review")}>Apri Da verificare</button>}<Status tone={coverageVisible ? identityTone(coverage as any) : "ok"}>{coverage ? identityModeLabel(coverage.mode) : `${percent(quality.product_identity.with_product_id.percent_rows)} collegato`}</Status></div>{(coverageVisible || coverageOff) && <p className="health-note" role="status" aria-live="polite">{coverageOff ? "Identità disattivata: anteprima dichiarata se attivata, numeri economici legacy invariati. " : ""}{identitySummaryText(coverage as any)}{excludedSummaryText(coverage as any) ? ` · ${excludedSummaryText(coverage as any)}` : ""}</p>}
             <div className="health-list">
               <div><span>Righe prodotto</span><b>{number(quality.product_identity.total_product_rows)}</b></div>
               <div><span>Spesa righe prodotto</span><b>{euro(quality.product_identity.total_product_spend_eur)}</b></div>
@@ -432,7 +433,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
               <div><span>Alias confermati / totali</span><b>{number(quality.aliases.confirmed)} / {number(quality.aliases.total)}</b></div>
               <div><span>Alias non confermati</span><b>{number(quality.aliases.unconfirmed)}</b></div>
               <div><span>Prodotti senza alias</span><b>{number(quality.aliases.products_without_aliases)}</b></div>
-              {coverageVisible && quality.product_identity_coverage && <>
+              {(coverageVisible || coverageOff) && quality.product_identity_coverage && <>
                 <div><span>{coveragePreview ? "Righe confermate che includerebbe" : "Righe confermate incluse"}</span><b>{number(quality.product_identity_coverage.confirmed_rows)}</b></div>
                 <div><span>{coveragePreview ? "Righe automatiche applicate che includerebbe" : "Righe automatiche applicate incluse"}</span><b>{number(quality.product_identity_coverage.auto_high_rows)}</b></div>
                 {(coverage?.suggested_rows ?? coverage?.proposed_rows ?? coverage?.suggested_auto_high_rows) != null && <div><span>Righe suggerite/proposte escluse</span><b>{number(coverage?.suggested_rows ?? coverage?.proposed_rows ?? coverage?.suggested_auto_high_rows ?? 0)}</b></div>}
@@ -443,11 +444,11 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
                 <div><span>Alias per stato</span><b>{stateCountsText(quality.product_identity_coverage.aliases?.by_status, quality.product_identity_coverage.mode, false)}</b></div>
                 <div><span>Alias per validità</span><b>{validityCountsText(quality.product_identity_coverage.aliases?.by_validity || quality.product_identity_coverage.aliases?.validity || quality.product_identity_coverage.aliases?.by_validity_status || quality.product_identity_coverage.aliases?.by_validity_state || quality.product_identity_coverage.aliases?.validity_counts)}</b></div>
                 {quality.product_identity_coverage.aliases?.by_status_and_validity && <div><span>Alias per stato e validità</span><b>{statusValidityCountsText(quality.product_identity_coverage.aliases.by_status_and_validity)}</b></div>}
-                {(quality.product_identity_coverage.aliases?.expired != null || quality.product_identity_coverage.aliases?.future != null || quality.product_identity_coverage.aliases?.superseded != null || quality.product_identity_coverage.aliases?.rejected != null) && <div><span>Alias scaduti/futuri/sostituiti/rifiutati</span><b>{number(quality.product_identity_coverage.aliases?.expired || 0)} / {number(quality.product_identity_coverage.aliases?.future || 0)} / {number(quality.product_identity_coverage.aliases?.superseded || 0)} / {number(quality.product_identity_coverage.aliases?.rejected || 0)}</b></div>}
+                {(quality.product_identity_coverage.aliases?.expired != null || quality.product_identity_coverage.aliases?.future != null || quality.product_identity_coverage.aliases?.superseded != null || quality.product_identity_coverage.aliases?.rejected != null) && <div><span>Alias scaduti/futuri/futuro+scaduto (tutti gli stati, sovrapposizione inclusa); sostituiti/rifiutati</span><b>{number(quality.product_identity_coverage.aliases?.expired || 0)} / {number(quality.product_identity_coverage.aliases?.future || 0)} / {number((quality.product_identity_coverage.aliases as any)?.future_and_expired || 0)}; {number(quality.product_identity_coverage.aliases?.superseded || 0)} / {number(quality.product_identity_coverage.aliases?.rejected || 0)}</b></div>}
                 <div><span>Conflitti alias / codice fornitore</span><b>{number(quality.product_identity_coverage.aliases?.conflicts || 0)} / {number(quality.product_identity_coverage.aliases?.supplier_code_conflicts || 0)}</b></div>
                 <div><span>Copertura codice articolo</span><b>{percent(quality.product_identity_coverage.supplier_code_coverage?.percent_rows || 0)} · {number(quality.product_identity_coverage.supplier_code_coverage?.rows_with_code || 0)} righe</b></div>
                 <div><span>Casi Da verificare aperti/rimandati</span><b>{number((quality.product_identity_coverage.review_items?.by_status.open || 0) + (quality.product_identity_coverage.review_items?.by_status.snoozed || 0))} · {euro(quality.product_identity_coverage.review_items?.open_spend_eur || 0)}</b></div>
-                {quality.product_identity_coverage.decisions && <div><span>Decisioni identità (umane/automatiche/annullamenti)</span><b>{number(quality.product_identity_coverage.decisions.total)} ({number(quality.product_identity_coverage.decisions.human)}/{number(quality.product_identity_coverage.decisions.automatic)}/{number(quality.product_identity_coverage.decisions.undo)})</b></div>}
+                {quality.product_identity_coverage.decisions && <div><span>Decisioni identità (umane/automatiche/attore ignoto; annullamenti sottoinsieme incluso)</span><b>{number(quality.product_identity_coverage.decisions.total)} ({number(quality.product_identity_coverage.decisions.human)}/{number(quality.product_identity_coverage.decisions.automatic)}/{number(quality.product_identity_coverage.decisions.unknown_actor || 0)}; annullamenti {number(quality.product_identity_coverage.decisions.undo)})</b></div>}
                 <div><span>Configurazioni / monitoraggio stabili</span><b>{number(quality.product_identity_coverage.configs || 0)} / {number(quality.product_identity_coverage.tracking || 0)}</b></div>
                 {quality.product_identity_coverage.products?.by_identity_state && <div><span>Prodotti per stato identità</span><b>{stateCountsText(quality.product_identity_coverage.products.by_identity_state, quality.product_identity_coverage.mode)}</b></div>}
                 {quality.product_identity_coverage.products?.by_status && <div><span>Prodotti per stato archivio</span><b>{stateCountsText(quality.product_identity_coverage.products.by_status, quality.product_identity_coverage.mode)}</b></div>}

@@ -6,13 +6,14 @@ import { filterRows, isHighlighted } from "../lib/invoiceRows";
 export type InvoiceRefTarget = { id: string; highlight?: string };
 
 /** Pulsante standard "Apri fattura" da mettere in ogni riga prodotto. */
-export function OpenInvoiceButton({ id, highlight, onOpen }: { id?: string | number | null; highlight?: string; onOpen: (t: InvoiceRefTarget) => void }) {
+export function OpenInvoiceButton({ id, highlight, onOpen, label }: { id?: string | number | null; highlight?: string; onOpen: (t: InvoiceRefTarget) => void; label?: string }) {
   if (id === undefined || id === null || id === "") return <span className="muted" title="Riferimento fattura non disponibile">—</span>;
   return (
     <button
       type="button"
       className="secondary-btn open-invoice-btn"
       title="Apri la fattura di riferimento"
+      aria-label={label ? `Apri fattura ${label}` : "Apri la fattura di riferimento"}
       onClick={(event) => { event.stopPropagation(); onOpen({ id: String(id), highlight }); }}
     >
       <FileText size={14} /> Apri
@@ -26,6 +27,7 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   const [error, setError] = useState<string>();
   const [filter, setFilter] = useState("");
   const firstHit = useRef<HTMLTableRowElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     setFilter("");
     setData(undefined);
@@ -37,6 +39,7 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
       .catch(() => { if (alive) setError("Fattura non trovata né in locale né in archivio centrale."); });
     return () => { alive = false; };
   }, [target?.id]);
+  useEffect(() => { if (target) closeRef.current?.focus(); }, [target?.id]);
   useEffect(() => {
     if (!target) return;
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
@@ -55,12 +58,12 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   return (
     <>
       <div className="invoice-ref-backdrop" onClick={onClose} />
-      <article className="panel detail-panel detail-preview-panel invoice-ref-panel" role="dialog" aria-label="Fattura di riferimento">
+      <article className="panel detail-panel detail-preview-panel invoice-ref-panel" role="dialog" aria-modal="true" aria-label="Fattura di riferimento">
         <div className="panel-title">
           <h2>Fattura {data?.invoice_number || ""}</h2>
-          <button className="secondary-btn preview-close" aria-label="Chiudi fattura" title="Chiudi" onClick={onClose}>×</button>
+          <button ref={closeRef} className="secondary-btn preview-close" aria-label="Chiudi fattura" title="Chiudi" onClick={onClose}>×</button>
         </div>
-        {error ? <p>{error}</p> : !data ? <p className="muted">Carico la fattura…</p> : (
+        {error ? <p role="alert">{error}</p> : !data ? <p className="muted" role="status" aria-live="polite" aria-busy="true">Carico la fattura…</p> : (
           <>
             <p>
               <b>Fornitore:</b> {data.supplier_name || "—"} · <b>Data:</b> {data.invoice_date ? shortDate(data.invoice_date) : "—"} · <b>Totale:</b> {euro(Number(data.total || 0))}
@@ -71,11 +74,11 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
               <>
               <div className="invoice-ref-search">
                 <input type="search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Cerca nelle righe della fattura…" aria-label="Cerca nelle righe della fattura" />
-                <span className="muted">{query ? `${rows.length} di ${data.rows.length} righe` : `${data.rows.length} righe`}{hits ? ` · ${hits} evidenziat${hits === 1 ? "a" : "e"}` : ""}</span>
+                <span className="muted" role="status">{query ? `${rows.length} di ${data.rows.length} righe` : `${data.rows.length} righe`}{hits ? ` · ${hits} evidenziat${hits === 1 ? "a" : "e"}` : ""}</span>
               </div>
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>Descrizione</th><th>Quantità</th><th>Prezzo unit.</th><th>Totale riga</th></tr></thead>
+                  <thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Totale riga</th></tr></thead>
                   <tbody>
                     {rows.map((row: any, i: number) => {
                       const hit = isHit(row);

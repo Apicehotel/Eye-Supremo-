@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import uuid as _uuid
 from collections import defaultdict
 from datetime import date, datetime
 
@@ -116,22 +117,58 @@ def _identity_lookup(identity_by_key: dict, item: dict) -> dict | None:
     for key in (sheet_identity_key(item), sheet_internal_key(item), sheet_original_key(item)):
         value = identity_by_key.get(key)
         if isinstance(value, dict):
-            return value
+            return _slim_identity(value)
     return None
 
 
+def _canonical_uuid(value) -> str | None:
+    if not isinstance(value, str) or value != value.strip():
+        return None
+    try:
+        parsed = _uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return None
+    return value if parsed.int and str(parsed) == value else None
+
+
+def _slim_identity(identity: dict | None) -> dict | None:
+    """Identità per il payload viste: niente ``evidence`` duplicata per
+    ogni movimento/riepilogo/consegna/prezzo/registro (resta nella mappa
+    interna ``sheet_identity_map``). Provisional/legacy e UUID bogus non
+    sono mai affidabili/would-be, anche se il dict li dichiara tali."""
+    if not isinstance(identity, dict):
+        return identity
+    slim = {key: value for key, value in identity.items() if key != "evidence"}
+    if slim.get("identity_state") in {"provisional", "legacy"} or slim.get("state") in {"provisional", "legacy_unknown"}:
+        slim["reliable"] = False
+        slim["would_be_reliable"] = False
+        slim["would_include_in_on"] = False
+        if slim.get("identity_state") == "provisional":
+            slim["state"] = "provisional"
+        elif slim.get("identity_state") == "legacy":
+            slim["state"] = "legacy_unknown"
+    if _canonical_uuid(slim.get("product_uuid")) is None:
+        if slim.get("reliable") or slim.get("would_be_reliable"):
+            slim["reliable"] = False
+            slim["would_be_reliable"] = False
+            slim["would_include_in_on"] = False
+        slim["product_uuid"] = None
+    slim["candidate_product_uuid"] = _canonical_uuid(slim.get("candidate_product_uuid"))
+    return slim
+
+
 def _identity_fields(identity: dict | None) -> dict:
-    identity = identity or {}
+    identity = _slim_identity(identity) or {}
     reliable = bool(identity.get("reliable"))
     would_be = bool(identity.get("would_be_reliable"))
-    candidate = identity.get("candidate_product_uuid") or (
-        identity.get("product_uuid") if identity.get("state") == "suggested" else None
+    candidate = _canonical_uuid(identity.get("candidate_product_uuid")) or (
+        _canonical_uuid(identity.get("product_uuid")) if identity.get("state") == "suggested" else None
     )
     return {
         "canonical_name": identity.get("canonical_name") if (reliable or would_be) else None,
         "candidate_canonical_name": identity.get("candidate_canonical_name"),
         "product_id": identity.get("product_id") if (reliable or would_be) else None,
-        "product_uuid": identity.get("product_uuid") if (reliable or would_be) else None,
+        "product_uuid": _canonical_uuid(identity.get("product_uuid")) if (reliable or would_be) else None,
         "candidate_product_uuid": candidate,
     }
 
@@ -146,35 +183,75 @@ def _proposed_aggregate(items: list[dict]) -> dict:
 
 
 def _aggregate_identity(items: list[dict], identity_mode: str) -> dict | None:
-    identities = [item.get("identity") for item in items if isinstance(item.get("identity"), dict)]
+    if identity_mode == "off":
+        return None
+    identities = [
+        item.get("identity") if isinstance(item.get("identity"), dict)
+        else {"mode": identity_mode, "state": "unknown", "reliable": False,
+              "would_include_in_on": False, "exclusion_reason": "identity_unknown"}
+        for item in items
+    ]
     if not identities:
         return None
-    if len({id(identity) for identity in identities}) == 1:
-        return identities[0]
+    if len({id(identity) for identity in identities}) == 1 and len(identities) == len(items):
+        only = dict(identities[0])
+        only.setdefault("states", {str(only.get("state") or "unknown"): len(items)})
+        only["needs_review_rows"] = sum(
+            1 for identity in identities
+            if not (
+                (identity_mode == "on" and identity.get("reliable"))
+                or (identity_mode == "shadow" and identity.get("would_include_in_on"))
+            )
+        )
+        return only
     states: dict[str, int] = {}
     for identity in identities:
         state = str(identity.get("state") or "unknown")
         states[state] = states.get(state, 0) + 1
     proposed = _proposed_aggregate(items)
+    identities = [_slim_identity(identity) or {} for identity in identities]
     reliable_uuids = {
-        identity.get("product_uuid") for identity in identities
-        if identity.get("reliable") and identity.get("product_uuid")
+        _canonical_uuid(identity.get("product_uuid")) for identity in identities
+        if identity.get("reliable") and _canonical_uuid(identity.get("product_uuid"))
     }
     would_uuids = {
-        identity.get("product_uuid") for identity in identities
-        if identity.get("would_be_reliable") and identity.get("product_uuid")
+        _canonical_uuid(identity.get("product_uuid")) for identity in identities
+        if identity.get("would_be_reliable") and _canonical_uuid(identity.get("product_uuid"))
     }
     candidate_uuids = {
-        identity.get("candidate_product_uuid") for identity in identities
-        if identity.get("candidate_product_uuid")
+        _canonical_uuid(identity.get("candidate_product_uuid")) for identity in identities
+        if _canonical_uuid(identity.get("candidate_product_uuid"))
     }
+    needs_review_rows = sum(
+        1 for identity in identities
+        if not (
+            (identity_mode == "on" and identity.get("reliable"))
+            or (identity_mode == "shadow" and identity.get("would_include_in_on"))
+        )
+    )
     if len(identities) == len(items) and all(identity.get("reliable") for identity in identities) and len(reliable_uuids) == 1:
         base = dict(identities[0])
-        base.update({"state": "confirmed", "states": states, "mixed": False, **proposed})
+        base.update({
+            "state": "mixed_reliable" if len(states) > 1 else next(iter(states)),
+            "states": states, "mixed": False, "mixed_reliable": len(states) > 1,
+            "needs_review_rows": needs_review_rows, **proposed,
+        })
+        return base
+    if (
+        identity_mode == "shadow" and identities
+        and all(identity.get("would_include_in_on") for identity in identities)
+        and len(would_uuids) == 1 and set(states) <= {"confirmed", "auto_high"}
+    ):
+        base = dict(identities[0])
+        base.update({
+            "state": "mixed_preview" if len(states) > 1 else next(iter(states)),
+            "states": states, "mixed": False, "reliable": False,
+            "needs_review_rows": needs_review_rows, **proposed,
+        })
         return base
     if len(states) == 1 and len(candidate_uuids) <= 1 and len(would_uuids) <= 1:
         base = dict(identities[0])
-        base.update({"states": states, "mixed": False, **proposed})
+        base.update({"states": states, "mixed": False, "needs_review_rows": needs_review_rows, **proposed})
         return base
     return {
         "mode": identity_mode,
@@ -184,6 +261,7 @@ def _aggregate_identity(items: list[dict], identity_mode: str) -> dict | None:
         "reliable": False,
         "would_be_reliable": False,
         "would_include_in_on": False,
+        "needs_review_rows": needs_review_rows,
         "exclusion_reason": "identity_mixed",
         "product_id": None,
         "product_uuid": None,
@@ -332,16 +410,24 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
                 state = str(register_identity.get("state") or "unknown")
                 register_identity["states"] = {state: len(line_items)}
         identity_states = dict(register_identity.get("states") or {})
-        review_rows = sum(
-            count for state_name, count in identity_states.items()
-            if state_name not in {"confirmed", "auto_high"}
-        ) if identity_mode != "off" else 0
+        if identity_mode != "off" and not line_items:
+            identity_states = {"unknown": 1}
+            register_identity = {**register_identity, "states": identity_states}
+        review_rows = int(register_identity.get("needs_review_rows") or 0) if identity_mode != "off" else 0
+        if identity_mode != "off" and not line_items:
+            review_rows = 1
         invoice_rows.append({**inv, "product_rows": len(lines), "rows_amount": amount, "difference": diff,
                              "identity": register_identity,
                              "identity_states": identity_states,
                              "identity_review_rows": review_rows,
                              "identity_to_review_rows": review_rows,
-                             "identity_scope": "price_lines_by_invoice_number",
+                             "identity_to_review": bool(identity_mode != "off" and review_rows),
+                             "identity_scope": "price_lines_by_invoice_number_movements_not_included",
+                             "identity_product_rows": len(lines),
+                             "identity_empty_description_rows": sum(
+                                 1 for line in lines
+                                 if not str(line.get("description") or line.get("article") or "").strip()
+                             ),
                              **_identity_fields(register_identity),
                              "outcome": "OK" if abs(diff) <= _TOLERANCE else "VERIFICARE"})
     invoice_rows.sort(key=lambda r: (r["invoice_date"] or "", r["invoice_number"]))
@@ -409,8 +495,11 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
     identity_states: dict[str, int] = {}
     for identity in identity_by_article.values():
         if identity is None:
-            continue
-        state = identity.get("state") or "unknown"
+            if identity_mode == "off":
+                continue
+            state = "unknown"
+        else:
+            state = identity.get("state") or "unknown"
         identity_states[state] = identity_states.get(state, 0) + 1
     checks = {
         "distinct_articles": len(rows_by_article),
@@ -436,6 +525,12 @@ def build_sheet_views(data: dict, year: int | None = None, identity_by_key: dict
         "identity_expired_articles": identity_states.get("expired", 0),
         "identity_future_articles": identity_states.get("future", 0),
         "identity_mixed_articles": identity_states.get("mixed", 0),
+        "identity_provisional_articles": identity_states.get("provisional", 0),
+        "identity_legacy_articles": identity_states.get("legacy", 0),
+        "identity_scope": "distinct_articles_by_internal_key_movements",
+        "identity_register_review_invoices": sum(
+            1 for row in invoice_rows if row.get("identity_to_review")
+        ),        "identity_legacy_unknown_articles": identity_states.get("legacy_unknown", identity_states.get("legacy", 0)),
     }
     rows.sort(key=lambda r: (r["date"] or "", r["article"].lower(), r["internal_key"]))
     return {
@@ -537,6 +632,7 @@ def build_workbook(views: dict, supplier: str) -> bytes:
         "mixed": "misto da verificare", "mixed_reliable": "confermato/automatico",
         "legacy": "legacy", "legacy_unknown": "legacy ignoto",
         "superseded": "sostituito", "expired": "scaduto", "future": "futuro",
+        "provisional": "provvisorio da verificare",
     }
 
     def identity_cells(item: dict, scope: str) -> list:
@@ -631,6 +727,22 @@ def build_workbook(views: dict, supplier: str) -> bytes:
                                       ("Scostamenti quantità / fattura", "quantity_mismatches")], start=2):
         ws.cell(i, 1, label); ws.cell(i, 2, c[key])
     ws.freeze_panes = "A10"
+
+    # Formula injection: ogni cella testo di ogni scheda (articolo, codice,
+    # ordine, fattura, descrizione, note, titoli con fornitore, identità)
+    # che Excel/LibreOffice leggerebbe come formula/DDE viene forzata a
+    # testo con quotePrefix, senza alterare il valore mostrato. I numeri
+    # veri (int/float/date) restano numerici.
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                value = cell.value
+                if not isinstance(value, str) or not value:
+                    continue
+                stripped = value.lstrip(" \t\r\n")
+                if value[0] in "\t\r" or (stripped and stripped[0] in "=+-@|%"):
+                    cell.data_type = "s"
+                    cell.quotePrefix = True
 
     buf = io.BytesIO()
     wb.save(buf)

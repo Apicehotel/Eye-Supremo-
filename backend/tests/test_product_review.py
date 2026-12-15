@@ -1339,11 +1339,11 @@ def test_rebuild_serializes_legacy_import_groups_config_tracking_and_product(db,
 
     outcome = run_suspended_rebuild(save_config_tracking_and_product)
     assert "error" not in outcome, outcome.get("error")
-    config = db.get(ProductConfig, candidate_id)
-    assert config is not None
-    assert config.display_name == candidate_name
-    tracking = db.get(ProductTracking, candidate_id)
-    assert tracking is not None and tracking.enabled is True
+    # Shadow: salvataggio solo legacy per nome, stabile non sovrascritto/creato.
+    assert db.get(ProductConfig, candidate_id) is None
+    assert db.get(ProductTracking, candidate_id) is None
+    assert outcome["result"][0]["name_fallback"] == "legacy_name"
+    assert outcome["result"][1]["name_fallback"] == "legacy_name"
     assert db.get(Product, outcome["result"][2]) is not None
 
     suspended.rearm()

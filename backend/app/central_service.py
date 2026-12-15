@@ -7,6 +7,7 @@ from rapidfuzz import fuzz
 from .config import settings
 from .central_identity import current_identity
 from .normalization import fill_normalized_price
+from .product_identity_integration import validate_central_identity_contract
 from datetime import UTC, datetime
 
 
@@ -67,7 +68,7 @@ async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
     cap = max(1, min(limit, 500))
     try:
         items: list[dict] = []
-        seen: set[str] = set()
+        seen: set[tuple[str, int]] = set()
         async with httpx.AsyncClient(timeout=20) as client:
             async def fetch(needle: str) -> list[dict]:
                 payload = {
@@ -92,14 +93,29 @@ async def central_invoice_search(query: str = "", limit: int = 50) -> dict:
         for batch in batches:
             if isinstance(batch, Exception):
                 continue
+            occurrences: dict[str, int] = {}
             for item in batch:
-                key = str(item.get("id") or item.get("source_hash") or "")
-                dedupe = key or f"{item.get('invoice_number')}|{item.get('original_description')}|{item.get('supplier_name')}"
-                if dedupe in seen:
+                if not isinstance(item, dict):
                     continue
-                seen.add(dedupe)
+                # Dedupe a occorrenze tra batch/termini: linee identiche
+                # distinte nella stessa risposta restano distinte, la stessa
+                # linea ripetuta da un altro termine si assorbe.
+                dedupe = "|".join(str(item.get(key) or "") for key in (
+                    "invoice_number", "invoice_date",
+                    "supplier_name", "original_description", "quantity",
+                    "unit_price", "line_total", "supplier_code",
+                    "codice_articolo_fornitore",
+                ))
+                occurrence = occurrences.get(dedupe, 0)
+                occurrences[dedupe] = occurrence + 1
+                if (dedupe, occurrence) in seen:
+                    continue
+                seen.add((dedupe, occurrence))
                 items.append(item)
-        items = items[:cap]
+        def _tier(item: dict) -> int:
+            validated = validate_central_identity_contract(item.get("product_identity"))
+            return 0 if validated.get("reliable") else 1 if validated.get("would_be_reliable") else 2
+        items = sorted(items, key=_tier)[:cap]
         if not items and product and len(product) >= 3:
             # Retry sul prefisso prodotto (bo…), non sulla frase NL (Ch…).
             prefix = product[:2]

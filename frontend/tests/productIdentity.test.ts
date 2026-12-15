@@ -452,6 +452,139 @@ test("residui finali: validity_state, catalog_key, badge, config bloccata, CSV f
     configSaveBlockedReason({ sourceName: "Omonimo", canonical_name_ambiguous: true }),
     /ambiguo/,
   );
+  // "-5" stringa puramente numerica resta numero; le formule sono testo.
   assert.equal(csvOf([["=2+2", " +cmd", "-5", "@SUM(A1)", -5, "testo;con;separatori"]]),
-    "'=2+2;' +cmd;'-5;'@SUM(A1);-5;\"testo;con;separatori\"");
+    "'=2+2;' +cmd;-5;'@SUM(A1);-5;\"testo;con;separatori\"");
+});
+
+import {
+  catalogPageMetaText,
+  configCandidateLabel,
+  identityScopeLabel,
+  selectUnitStats,
+} from "../src/lib/productIdentity.ts";
+
+test("area B: mode prima ambiguità, shadow legacy, merge non sovrascrive stabile", () => {
+  const item = {
+    nome_canonico: "Omonimo Area B", product_uuid: "uuid-a",
+    canonical_name_ambiguous: true, identity: { mode: "shadow" },
+  };
+  const configs = {
+    "Omonimo Area B": { configured_name: "Legacy" },
+    "product:uuid-a": { configured_name: "Stabile" },
+  };
+  assert.equal(stableConfigFor(configs, item, "shadow")?.configured_name, "Legacy");
+  assert.equal(stableConfigFor(configs, item, "off")?.configured_name, "Legacy");
+  assert.equal(stableConfigFor(configs, item, "on")?.configured_name, "Stabile");
+  const tracking = { "Omonimo Area B": true, "product:uuid-a": { enabled: false } };
+  assert.equal(stableTrackingFor(tracking, item, "shadow"), true);
+  assert.equal(stableTrackingFor(tracking, item, "on"), false);
+  const merged = mergeSavedProductConfig(
+    configs, "Omonimo Area B", { configured_name: "Shadow salvata" },
+    { nameAmbiguous: true, mode: "shadow" },
+  );
+  assert.equal(merged["Omonimo Area B"].configured_name, "Shadow salvata");
+  assert.equal(merged["product:uuid-a"].configured_name, "Stabile");
+  const mergedTracking = mergeSavedProductTracking(
+    tracking, "Omonimo Area B", { enabled: false }, false,
+    { nameAmbiguous: true, mode: "shadow" },
+  );
+  assert.equal(mergedTracking["Omonimo Area B"], false);
+  assert.deepEqual(mergedTracking["product:uuid-a"], { enabled: false });
+});
+
+test("area B: archiviato tutti i campi, productId non sblocca, label candidato", () => {
+  for (const detail of [
+    { product: { status: "archived" } },
+    { product_status: "archived" },
+    { status: "archived" },
+    { archived: true },
+    { identity: { product_status: "archived" } },
+    { identity: { archived: true } },
+  ]) {
+    assert.match(configSaveBlockedReason(detail, [], "on"), /archiviato/);
+  }
+  assert.match(
+    configSaveBlockedReason(
+      { sourceName: "Omonimo", productId: 9, productUuid: "uuid-archiviato" },
+      [{ product_id: 9, product_uuid: "uuid-archiviato", status: "archived" }],
+      "on",
+    ),
+    /archiviato/,
+  );
+  assert.match(
+    configSaveBlockedReason(
+      { sourceName: "Omonimo", canonical_name_ambiguous: true, productUuid: "uuid-a" },
+      [], "shadow",
+    ),
+    /shadow/,
+  );
+  assert.equal(
+    configSaveBlockedReason(
+      { sourceName: "Omonimo", canonical_name_ambiguous: true, productUuid: "uuid-a" },
+      [], "on",
+    ),
+    "",
+  );
+  assert.match(
+    configCandidateLabel({ identity: { mode: "on", state: "provisional", candidate_canonical_name: "Candidato B" } }),
+    /provvisorio non confermato: Candidato B/,
+  );
+  assert.match(
+    configCandidateLabel({ identity: { mode: "on", state: "legacy", identity_state: "legacy", candidate_canonical_name: "Legacy B" } }),
+    /legacy non confermato/,
+  );
+  assert.match(
+    identityBadgeText({ identity: { mode: "on", state: "provisional", reliable: false, candidate_canonical_name: "Candidato B" } }, "on"),
+    /candidato: Candidato B/,
+  );
+});
+
+test("area B: registro mixed/auto_high/unknown/provisional/scope", () => {
+  assert.equal(identityStateLabel("mixed_reliable"), "Confermato/automatico affidabile");
+  assert.equal(invoiceIdentityToReview({
+    identity: { mode: "on", state: "mixed_reliable", reliable: true },
+    identity_states: { confirmed: 1, auto_high: 1 }, identity_review_rows: 0,
+  }, "on"), false);
+  assert.equal(invoiceIdentityToReview({
+    identity: { mode: "on", state: "auto_high", reliable: true },
+    identity_states: { auto_high: 1 }, identity_review_rows: 0,
+  }, "on"), false);
+  assert.equal(invoiceIdentityToReview({
+    identity: { mode: "shadow", state: "suggested_auto_high", reliable: false },
+    identity_states: { auto_high: 1 }, identity_review_rows: 1,
+  }, "shadow"), true);
+  assert.equal(invoiceIdentityToReview({
+    identity: { mode: "on", state: "mixed", reliable: false },
+    identity_states: { unknown: 1, provisional: 1, legacy: 1 },
+    identity_review_rows: 3, identity_empty_description_rows: 1,
+  }, "on"), true);
+  assert.match(
+    identityScopeLabel("all_product_rows_in_invoice_including_empty_description_non_product_excluded"),
+    /incluse descrizioni vuote/,
+  );
+});
+
+test("area B: statistiche unità selezionata/dominante/altre e meta catalogo", () => {
+  const detail = {
+    stats: {
+      dominant_unit: "pz",
+      stats_by_unit: {
+        pz: { purchases: 2, priced_purchases: 1, min_price: 10, max_price: 10, avg_price: 10 },
+        ct: { purchases: 1, priced_purchases: 1, min_price: 30, max_price: 30, avg_price: 30 },
+      },
+    },
+  };
+  const selected = selectUnitStats(detail, "ct", []);
+  assert.equal(selected.purchases, 1);
+  assert.equal(selected.avgPrice, 30);
+  assert.equal(selected.dominantUnit, "pz");
+  assert.deepEqual(selected.otherUnits, [{ unit: "pz", purchases: 2 }]);
+  const absent = selectUnitStats(detail, "kg", []);
+  assert.equal(absent.purchases, 0);
+  assert.equal(absent.avgPrice, null);
+  assert.match(
+    catalogPageMetaText({ total: 2500, fetch_limit: 200, fetch_truncated: true, has_more: true }, 50, 1, 50),
+    /di 2500.*fetch centrale limitato a 200/,
+  );
 });

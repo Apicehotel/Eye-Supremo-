@@ -23,7 +23,7 @@ from app.models import (
 from app.normalization import normalize_text
 from app.product_identity import set_product_identity_mode
 from app.product_identity_import import import_legacy_product_identity
-from app.product_identity_integration import central_identity_contract
+from app.product_identity_integration import central_identity_contract, mark_local_authoritative
 from app.report_service import historical_product_report
 from app.search_index import invoice_search, invoice_search_page
 from app.supplier_order_sheet import article_page, build_sheet_views
@@ -367,7 +367,7 @@ def test_diagnostics_and_central_contract(db):
     assert suggested_contract["candidate_product_uuid"] == suggested_product.uuid
     assert suggested_contract["reliable"] is False
     agent_report = _report_from_rows([
-        {"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "source": "local", "identity": {"mode": "on", "state": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": product.uuid, "canonical_name": product.nome_canonico}},
+        mark_local_authoritative({"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "source": "local", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": product.uuid, "canonical_name": product.nome_canonico}}),
         {"supplier": "Altro Inventato", "description": "Prodotto inventato", "date": "2026-01-02", "unit": "pz", "unit_price": 1, "identity": {"reliable": False, "product_uuid": product.uuid}},
     ], "prodotto inventato", identity_mode="on")
     assert [block["supplier"] for block in agent_report["suppliers"]] == ["Fornitore Inventato"]

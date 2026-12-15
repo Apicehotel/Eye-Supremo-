@@ -31,6 +31,7 @@ from app.product_identity_integration import (
     central_identity_contract,
     config_for_product_or_row,
     identity_coverage_diagnostics,
+    mark_local_authoritative,
     row_identity_payload,
     stable_product_configs,
     validate_central_identity_contract,
@@ -138,7 +139,8 @@ def _contract(product_uuid, *, status="confirmed", band=None, mode="on", reliabl
 
 def _local_identity(product_uuid, *, mode="on", state="confirmed"):
     return {
-        "mode": mode, "state": state, "match_status": state,
+        "mode": mode, "state": state, "match_status": state, "band": state,
+        "identity_state": "confirmed",
         "reliable": mode == "on" and state in {"confirmed", "auto_high"},
         "would_be_reliable": state in {"confirmed", "auto_high"},
         "would_include_in_on": state in {"confirmed", "auto_high"},
@@ -324,14 +326,14 @@ def test_ask_merge_same_uuid_unit_same_supplier_and_selector(db):
     assert merged["excluded_points_total"] == 1
 
     other_uuid = str(uuid.uuid4())
-    selector = _report_from_rows([
+    selector = _report_from_rows([mark_local_authoritative(row) for row in [
         {"supplier": "A", "description": "Prodotto Inventato", "date": "2026-01-01",
          "unit": "pz", "unit_price": 10, "row_total": 10, "source": "local",
          "identity": _local_identity(product_uuid)},
         {"supplier": "B", "description": "Prodotto Inventato", "date": "2026-01-02",
          "unit": "kg", "unit_price": 30, "row_total": 30, "source": "local",
          "identity": _local_identity(other_uuid)},
-    ], "prodotto inventato", identity_mode="on")
+    ]], "prodotto inventato", identity_mode="on")
     assert selector["summary"] is None
     assert selector["identity"]["label"] == "identity_multiple_candidates"
     assert {m["total_spend_eur"] for m in selector["identity_matches"]} == {10.0, 30.0}
@@ -357,7 +359,9 @@ def test_ask_llm_identity_always_state_reason_and_shadow_mode(db, monkeypatch):
     assert slim_contract["candidate_product_uuid"] == product_uuid
     assert _row_identity_reliable(contract_row, identity_mode="shadow") is False
 
-    local_row = {"source": "local", "identity": _local_identity(product_uuid, mode="shadow")}
+    local_row = mark_local_authoritative(
+        {"source": "local", "identity": _local_identity(product_uuid, mode="shadow")}
+    )
     slim_local = _slim_identity(local_row, identity_mode="shadow")
     assert slim_local["reliable"] is False
     assert slim_local["would_be_reliable"] is True
@@ -544,7 +548,7 @@ def test_search_alias_reason_rejected_conflict_unknown_and_summary(db):
     results = invoice_search(db, "ALIAS ESATTO RESIDUI")
     reasons = {item["identity"]["state"]: item["identity"].get("search_reason") for item in results}
     assert reasons["confirmed"] == "alias_exact"
-    assert reasons["suggested"] == "alias_suggested"
+    assert reasons["suggested"] == "alias_confirmed_match_suggested"
     assert reasons["rejected"] == "alias_rejected"
     assert reasons["conflict"] == "alias_conflict"
     assert reasons["unknown"] == "alias_unverified"

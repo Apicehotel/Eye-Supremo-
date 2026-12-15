@@ -839,11 +839,31 @@ def _validated_history_stats(rows: list[dict]) -> dict:
             by_unit.setdefault(unit, []).append(price_value)
     dominant = sorted(counts, key=lambda unit: (-counts[unit], unit))[0] if counts else None
     prices = by_unit.get(dominant, []) if dominant else []
+    stats_by_unit = {}
+    for unit in sorted(counts):
+        unit_prices = by_unit.get(unit, [])
+        stats_by_unit[unit] = {
+            "purchases": counts[unit],
+            # Prezzo 0 conta come acquisto, non nelle statistiche prezzo.
+            "priced_purchases": len(unit_prices),
+            "min_price": min(unit_prices) if unit_prices else None,
+            "max_price": max(unit_prices) if unit_prices else None,
+            "avg_price": round(sum(unit_prices) / len(unit_prices), 4) if unit_prices else None,
+        }
     return {
         "purchases": counts.get(dominant, 0) if dominant else 0,
+        "priced_purchases": len(prices),
         "purchases_all_units": sum(counts.values()),
         "purchases_by_unit": dict(sorted(counts.items())),
+        "stats_by_unit": stats_by_unit,
         "price_unit": dominant,
+        "dominant_unit": dominant,
+        "other_units": [unit for unit in sorted(counts) if unit != dominant],
+        "other_units_detail": [
+            {"unit": unit, "purchases": counts[unit],
+             "priced_purchases": len(by_unit.get(unit, []))}
+            for unit in sorted(counts) if unit != dominant
+        ],
         "min_price": min(prices) if prices else None,
         "max_price": max(prices) if prices else None,
         "avg_price": round(sum(prices) / len(prices), 4) if prices else None,
@@ -873,21 +893,53 @@ async def central_product_detail_route(
                     central_product.get("product_status") or central_product.get("status") or ""
                 ).strip().lower() or None
                 # Prodotto locale: UUID richiesto esplicito oppure nome univoco.
+                # UUID predecessore merged risolve al successore: non è un
+                # conflitto con UUID successore/centrale successore.
                 local_product = None
                 local_archived = False
+                predecessor_uuids: set[str] = set()
+                resolved_from_merged = False
+                from ..product_identity import resolve_active_product
                 if requested_uuid:
                     candidate = db.scalar(select(Product).where(Product.uuid == requested_uuid))
                     if candidate is not None:
-                        from ..product_identity import resolve_active_product
                         resolved = resolve_active_product(db, candidate) or candidate
                         local_archived = resolved.status == "archived"
                         local_product = resolved if resolved.status == "active" else None
+                        if candidate.id != resolved.id:
+                            resolved_from_merged = True
+                            predecessor_uuids.add(str(requested_uuid))
                 else:
                     local_product = resolve_product_reference(db, source_name=canonical_name)
+                if central_uuid and local_product is not None and str(central_uuid) != local_product.uuid:
+                    central_candidate = db.scalar(
+                        select(Product).where(Product.uuid == str(central_uuid))
+                    )
+                    if central_candidate is not None:
+                        central_resolved = resolve_active_product(db, central_candidate) or central_candidate
+                        if central_resolved.id == local_product.id:
+                            predecessor_uuids.add(str(central_uuid))
+                            resolved_from_merged = True
+                canonical_ambiguous = False
+                if local_product is not None:
+                    canonical_ambiguous = len(db.scalars(
+                        select(Product.id).where(
+                            Product.nome_normalizzato == local_product.nome_normalizzato,
+                            Product.status.in_(("active", "archived")),
+                        )
+                    ).all()) > 1
+                detail["requested_product_uuid"] = requested_uuid
+                detail["resolved_from_merged"] = resolved_from_merged
+                detail["predecessor_product_uuids"] = sorted(predecessor_uuids)
+                detail["canonical_name_ambiguous"] = canonical_ambiguous
                 if local_product is not None and mode != "off":
                     identity = product_identity_payloads(db, [local_product.id], mode=mode, include_aliases=True).get(local_product.id)
+                    if isinstance(identity, dict):
+                        identity = {**identity, "canonical_name_ambiguous": canonical_ambiguous}
                     detail["identity"] = identity
                     detail["aliases"] = (identity or {}).get("aliases", [])
+                    detail["aliases_total"] = (identity or {}).get("aliases_total")
+                    detail["aliases_truncated"] = (identity or {}).get("aliases_truncated")
                     detail["product"] = {
                         **central_product,
                         "product_id": local_product.id,
@@ -911,32 +963,100 @@ async def central_product_detail_route(
                         "product_uuid": central_uuid,
                     }
                     detail["product"] = central_product
+                if mode == "off":
+                    detail["history_total"] = len(detail.get("history") or [])
+                    detail["history_reliable"] = []
+                    detail["history_would_include"] = []
+                    detail["history_excluded"] = []
+                    detail["history_excluded_preview"] = []
+                    detail["history_excluded_count"] = 0
+                    detail["history_excluded_preview_count"] = 0
+                    detail["history_excluded_reasons"] = {}
+                    detail["history_excluded_are_preview"] = False
+                    detail["stats"] = None
                 if mode == "shadow":
                     # Solo annotazioni: history/statistiche legacy invariate,
                     # reliable economico False, would_include = preview on.
+                    expected_shadow = (
+                        local_product.uuid if local_product
+                        else requested_uuid or central_uuid
+                    )
+                    would_include = []
+                    excluded_preview = []
                     for row in detail.get("history") or []:
-                        if isinstance(row, dict):
-                            validated = validate_central_identity_contract(
-                                row.get("product_identity"),
-                                expected_product_uuid=requested_uuid or central_uuid or (local_product.uuid if local_product else None),
+                        if not isinstance(row, dict):
+                            continue
+                        validated = validate_central_identity_contract(
+                            row.get("product_identity"),
+                            expected_product_uuid=expected_shadow,
+                        )
+                        if not validated["reliable"] and predecessor_uuids:
+                            for predecessor_uuid in predecessor_uuids:
+                                alt = validate_central_identity_contract(
+                                    row.get("product_identity"),
+                                    expected_product_uuid=predecessor_uuid,
+                                )
+                                if alt["reliable"]:
+                                    validated = {
+                                        **alt, "product_uuid": expected_shadow,
+                                        "predecessor_product_uuid": predecessor_uuid,
+                                    }
+                                    break
+                        would = bool(validated["reliable"])
+                        exclusion_reason = validated.get("exclusion_reason")
+                        if local_archived or central_status == "archived":
+                            would = False
+                            exclusion_reason = "identity_archived"
+                        elif local_product is not None and local_product.identity_state != "confirmed":
+                            would = False
+                            exclusion_reason = (
+                                "identity_provisional" if local_product.identity_state == "provisional"
+                                else "identity_legacy_not_confirmed"
                             )
-                            row["identity"] = {
-                                **validated,
-                                "mode": "shadow",
-                                "reliable": False,
-                                "applied": False,
-                                "would_be_reliable": bool(validated["reliable"] or validated["would_be_reliable"]),
-                                "would_include_in_on": bool(validated["reliable"]),
-                                "product_uuid": None,
-                                "candidate_product_uuid": validated["candidate_product_uuid"] or validated["product_uuid"],
-                            }
+                        elif (row.get("analysis_status") or "product") != "product":
+                            would = False
+                            exclusion_reason = "analysis_status_not_product"
+                        row["identity"] = {
+                            **validated,
+                            "mode": "shadow",
+                            "reliable": False,
+                            "applied": False,
+                            "would_be_reliable": bool(would or validated["would_be_reliable"]),
+                            "would_include_in_on": would,
+                            "exclusion_reason": None if would else exclusion_reason,
+                            "product_uuid": None,
+                            "candidate_product_uuid": validated["candidate_product_uuid"] or validated["product_uuid"],
+                        }
+                        (would_include if would else excluded_preview).append(row)
+                    detail["history_total"] = len(detail.get("history") or [])
+                    detail["history_reliable"] = []
+                    detail["history_would_include"] = would_include
+                    detail["history_excluded"] = []
+                    detail["history_excluded_preview"] = excluded_preview
+                    detail["history_excluded_count"] = 0
+                    detail["history_excluded_preview_count"] = len(excluded_preview)
+                    reasons: dict[str, int] = {}
+                    for row in excluded_preview:
+                        reason = str((row.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                    detail["history_excluded_reasons"] = reasons
+                    detail["history_excluded_are_preview"] = True
+                    detail["stats"] = None
+                    detail["stats_preview"] = _validated_history_stats(would_include)
                 if mode == "on":
                     # Expected UUID obbligatorio: richiesto, centrale o locale
                     # univoco. Omonimi senza UUID non validano nulla.
+                    def normalize_expected(value):
+                        if not value:
+                            return None
+                        value = str(value)
+                        if value in predecessor_uuids and local_product is not None:
+                            return local_product.uuid
+                        return value
                     expected_candidates = {
                         value for value in (
-                            requested_uuid,
-                            str(central_uuid) if central_uuid else None,
+                            normalize_expected(requested_uuid),
+                            normalize_expected(central_uuid),
                             local_product.uuid if local_product else None,
                         ) if value
                     }
@@ -950,6 +1070,18 @@ async def central_product_detail_route(
                         validated = validate_central_identity_contract(
                             row.get("product_identity"), expected_product_uuid=expected_uuid
                         )
+                        if not validated["reliable"] and expected_uuid and predecessor_uuids:
+                            for predecessor_uuid in predecessor_uuids:
+                                alt = validate_central_identity_contract(
+                                    row.get("product_identity"),
+                                    expected_product_uuid=predecessor_uuid,
+                                )
+                                if alt["reliable"]:
+                                    validated = {
+                                        **alt, "product_uuid": expected_uuid,
+                                        "predecessor_product_uuid": predecessor_uuid,
+                                    }
+                                    break
                         if expected_uuid is None:
                             validated = {
                                 **validated, "reliable": False, "applied": False,
@@ -967,21 +1099,51 @@ async def central_product_detail_route(
                                 "would_include_in_on": False,
                                 "state": "archived", "exclusion_reason": "identity_archived",
                             }
+                        elif local_product is not None and local_product.identity_state != "confirmed":
+                            validated = {
+                                **validated, "reliable": False, "applied": False,
+                                "would_include_in_on": False,
+                                "state": local_product.identity_state,
+                                "identity_state": local_product.identity_state,
+                                "exclusion_reason": (
+                                    "identity_provisional" if local_product.identity_state == "provisional"
+                                    else "identity_legacy_not_confirmed"
+                                ),
+                            }
                         elif (row.get("analysis_status") or "product") != "product":
                             validated = {
                                 **validated, "reliable": False, "applied": False,
                                 "would_include_in_on": False,
                                 "exclusion_reason": "analysis_status_not_product",
                             }
+                        contract_uuid = (row.get("product_identity") or {}).get("product_uuid")
+                        if (
+                            not validated["reliable"] and expected_uuid and contract_uuid
+                            and contract_uuid != expected_uuid
+                            and contract_uuid not in predecessor_uuids
+                            and (row.get("product_identity") or {}).get("reliable")
+                        ):
+                            validated = {**validated, "exclusion_reason": "identity_other_product"}
                         item = {**row, "identity": validated}
                         if validated["reliable"]:
                             validated_history.append(item)
                         else:
                             excluded_history.append(item)
+                    detail["history_total"] = len(validated_history) + len(excluded_history)
                     detail["history_unverified"] = excluded_history
                     detail["history"] = validated_history
                     detail["history_reliable"] = validated_history
+                    detail["history_would_include"] = validated_history
                     detail["history_excluded"] = excluded_history
+                    detail["history_excluded_preview"] = []
+                    detail["history_excluded_count"] = len(excluded_history)
+                    detail["history_excluded_preview_count"] = 0
+                    reasons = {}
+                    for row in excluded_history:
+                        reason = str((row.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                    detail["history_excluded_reasons"] = reasons
+                    detail["history_excluded_are_preview"] = False
                     product_detail = dict(detail.get("product") or {})
                     for field in ("purchases", "min_price", "max_price", "avg_price"):
                         if field in product_detail:
@@ -1090,7 +1252,7 @@ async def central_product_detail_route(
                         **item["identity"], "reliable": False, "would_include_in_on": False,
                         "exclusion_reason": "identity_archived" if product.status == "archived" else "analysis_status_not_product",
                     }
-                elif mode == "on" and item["identity"].get("reliable") and item["identity"].get("product_uuid") != product.uuid:
+                elif item["identity"].get("would_include_in_on") and item["identity"].get("product_uuid") != product.uuid:
                     item["identity"] = {
                         **item["identity"], "reliable": False, "would_include_in_on": False,
                         "exclusion_reason": "identity_other_product", "label": "identity_other_product",
@@ -1101,7 +1263,34 @@ async def central_product_detail_route(
             if (item.get("identity") or {}).get("reliable") and item.get("analysis_status") == "product"
         ]
         reliable_row_ids = {row["row_id"] for row in history_reliable}
+        history_would_include = [
+            item for item in history_items
+            if (item.get("identity") or {}).get("would_include_in_on")
+            and item.get("analysis_status") == "product"
+        ]
+        would_row_ids = {row["row_id"] for row in history_would_include}
+        history_excluded = [
+            item for item in history_items
+            if mode == "on" and item["row_id"] not in reliable_row_ids
+        ]
+        history_excluded_preview = [
+            item for item in history_items
+            if mode == "shadow" and item["row_id"] not in would_row_ids
+        ]
+        excluded_reasons: dict[str, int] = {}
+        for item in history_excluded or history_excluded_preview:
+            reason = str((item.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+        canonical_ambiguous = len(db.scalars(
+            select(Product.id).where(
+                Product.nome_normalizzato == product.nome_normalizzato,
+                Product.status.in_(("active", "archived")),
+            )
+        ).all()) > 1
+        if isinstance(identity, dict):
+            identity = {**identity, "canonical_name_ambiguous": canonical_ambiguous}
         stats = _validated_history_stats(history_reliable) if mode == "on" else None
+        stats_preview = _validated_history_stats(history_would_include) if mode == "shadow" else None
         product_payload = {
             "nome_canonico": product.nome_canonico, "categoria": product.categoria,
             "marca": product.marca, "unita_base": product.unita_base,
@@ -1113,13 +1302,22 @@ async def central_product_detail_route(
         return {
             "offline": True, "source": "local", "identity": identity,
             "aliases": (identity or {}).get("aliases", []),
+            "aliases_total": (identity or {}).get("aliases_total"),
+            "aliases_truncated": (identity or {}).get("aliases_truncated"),
+            "canonical_name_ambiguous": canonical_ambiguous,
+            "product_status": product.status,
             "related_product_ids": sorted(related_ids),
+            "history_total": len(history_items),
             "history_reliable": history_reliable,
-            "history_excluded": [
-                item for item in history_items
-                if mode == "on" and item["row_id"] not in reliable_row_ids
-            ],
+            "history_would_include": history_would_include,
+            "history_excluded": history_excluded,
+            "history_excluded_preview": history_excluded_preview,
+            "history_excluded_count": len(history_excluded),
+            "history_excluded_preview_count": len(history_excluded_preview),
+            "history_excluded_reasons": excluded_reasons,
+            "history_excluded_are_preview": mode == "shadow",
             "stats": stats,
+            "stats_preview": stats_preview,
             "stats_excluded_reason": "identity_archived" if mode == "on" and product.status == "archived" else None,
             "product": product_payload, "history": history_items,
         }

@@ -1,7 +1,7 @@
 import asyncio
 import hashlib
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -23,6 +23,7 @@ from ..product_identity_integration import (
     config_for_product_or_row,
     finite_float,
     identity_mode_semantics,
+    occurrence_key,
     reliability_summary,
     resolve_product_reference,
     selector_totals,
@@ -58,16 +59,31 @@ def _entry_price(entry: dict) -> float | None:
     return None
 
 def _central_identity_for_entry(db: Session, entry: dict, mode: str) -> dict:
+    """Identità centrale da contratto validato, coerente shadow/on.
+
+    Contratto ``on`` affidabile: economico in ``on``, preview in ``shadow``.
+    Contratto ``shadow`` would-be confirmed/auto_high: preview in
+    ``shadow``, mai economico in ``on``. Suggested would-be resta escluso.
+    """
     validated = validate_central_identity_contract(entry.get("product_identity"))
     verified = bool(validated["reliable"])
+    would_include = bool(
+        verified
+        or (
+            mode == "shadow"
+            and validated.get("would_be_reliable")
+            and validated.get("state") in {"confirmed", "auto_high"}
+        )
+    )
     return {
         **identity_mode_semantics(mode),
         **validated,
         "reliable": verified if mode == "on" else False,
-        # Preview shadow: would_be conservato, reliable economico False.
         "would_be_reliable": bool(verified or validated.get("would_be_reliable")),
-        "would_include_in_on": verified,
-        "exclusion_reason": None if verified else "central_identity_unverified",
+        "would_include_in_on": would_include,
+        "exclusion_reason": None if would_include else (
+            validated.get("exclusion_reason") or "central_identity_unverified"
+        ),
         "source": "central",
     }
 
@@ -205,15 +221,24 @@ def _central_entries_for_mode(db: Session, entries: list[dict], *, product_name:
                 identity["exclusion_reason"] = "identity_multiple_candidates"
                 identity["label"] = "identity_multiple_candidates"
                 name = identity.get("canonical_name") or identity.get("candidate_canonical_name") or product_name or uuid_value
+                totals = selector_totals([
+                    {"price": item["_price"], "spend_eur": item["_spend"]} for item in values
+                ])
+                if not totals["purchases"] or totals["avg_price"] is None:
+                    continue
                 matches.append({
                     "canonical_name": name, "canonical_names": [name],
-                    **selector_totals([
-                        {"price": item["_price"], "spend_eur": item["_spend"]} for item in values
-                    ]),
+                    **totals,
                     "unit": unit_value, "price_unit": unit_value, "units": [unit_value],
+                    "unit_label": unit_value,
                     "product_uuid": uuid_value, "identity": identity,
                     "exclusion_reason": "identity_multiple_candidates",
                     "label": "identity_multiple_candidates",
+                    "occurrences": [
+                        {"key": list(occurrence_key(item)), "price": item["_price"],
+                         "spend_eur": finite_float(item["_spend"]) or 0}
+                        for item in values
+                    ],
                 })
         for item in prepared:
             if item["_uuid"] and item["_price"] is not None:
@@ -383,9 +408,17 @@ async def history_product(
         responses = await asyncio.gather(*(central_invoice_search(term, 500) for term in search_queries))
         merged_matches = {}
         for response in responses:
+            occurrences: Counter = Counter()
             for item in response.get("items", []):
-                identity = (item.get("id"), item.get("original_description"), item.get("quantity"), item.get("unit_price"))
-                merged_matches[identity] = item
+                identity = (
+                    item.get("invoice_number"), item.get("invoice_date"),
+                    item.get("supplier_name"), item.get("original_description"),
+                    item.get("quantity"), item.get("unit_price"),
+                    item.get("line_total"), item.get("supplier_code"),
+                )
+                occurrence = occurrences[identity]
+                occurrences[identity] += 1
+                merged_matches.setdefault((identity, occurrence), item)
         matches = {"items": list(merged_matches.values())}
         entries = []
         for row in matches.get("items", []):
@@ -538,13 +571,16 @@ async def history_product(
     detail_names = product.get("canonical_names") or [product["nome_canonico"]]
     details = await asyncio.gather(*(central_product_detail(name) for name in detail_names))
     history = []
-    seen_history = set()
+    seen_history: set = set()
     for detail_name, detail in zip(detail_names, details):
+        occurrences: Counter = Counter()
         for row in detail.get("history", []):
-            identity = (row.get("invoice_id"), row.get("invoice_number"), row.get("invoice_date"), row.get("supplier_name"), row.get("unit_price"), row.get("normalized_price"))
-            if identity in seen_history:
+            identity = (row.get("invoice_number"), row.get("invoice_date"), row.get("supplier_name"), row.get("unit_price"), row.get("normalized_price"), row.get("line_total"), row.get("quantity"))
+            occurrence = occurrences[identity]
+            occurrences[identity] += 1
+            if (identity, occurrence) in seen_history:
                 continue
-            seen_history.add(identity)
+            seen_history.add((identity, occurrence))
             # Lo storico centrale non porta la descrizione né il prezzo normalizzato: il nome canonico di
             # questa riga contiene il formato (es. «CL.20 X 24»), quindi €/kg, €/l o €/pz si calcolano qui.
             fill_normalized_price(row, description=detail_name)

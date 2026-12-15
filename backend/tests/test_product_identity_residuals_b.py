@@ -118,7 +118,9 @@ def _identity(state, *, uuid=None, candidate=None, code="X1", supplier_id=7, rel
         "would_be_reliable": state in {"confirmed", "auto_high"},
         "would_include_in_on": state in {"confirmed", "auto_high"},
         "product_uuid": uuid, "candidate_product_uuid": candidate,
-        "canonical_name": "Prodotto Canonico B" if uuid else None,
+        "identity_state": "confirmed", "match_status": state,
+        "canonical_name": "Prodotto Canonico B" if uuid else "Prodotto Canonico B" if candidate else None,
+        "candidate_canonical_name": "Prodotto Canonico B" if candidate else None,
         "product_status": "active", "supplier_id": supplier_id,
         "supplier_code": code, "supplier_code_normalized": code,
     }
@@ -145,8 +147,8 @@ def _invoice(rows, *, supplier_id=7, name="Fornitore B", number="1"):
 
 def test_orders_off_shadow_exactly_legacy_units_analysis_and_proposed_mixed():
     rows = [
-        _order_row("Articolo B", {**_identity("confirmed", uuid="uuid-a"), "mode": "shadow", "reliable": False}, qty=2, price=10, unit="CT"),
-        _order_row("Articolo B", {**_identity("suggested", candidate="uuid-b"), "mode": "shadow", "reliable": False}, qty=3, price=2, unit="PZ"),
+        _order_row("Articolo B", {**_identity("confirmed", uuid="11111111-1111-4111-8111-111111111111"), "mode": "shadow", "reliable": False}, qty=2, price=10, unit="CT"),
+        _order_row("Articolo B", {**_identity("suggested", candidate="22222222-2222-4222-8222-222222222222"), "mode": "shadow", "reliable": False}, qty=3, price=2, unit="PZ"),
         _order_row("Servizio B", qty=99, price=99, unit="PZ", status="service"),
     ]
     shadow = build_supplier_orders([_invoice(rows)], identity_mode="shadow")
@@ -204,26 +206,26 @@ def test_sheet_off_shadow_legacy_and_on_unit_separation():
 def test_orders_on_no_code_fusion_candidate_grouping_and_mixed_reliable():
     rows = []
     for state in ("unknown", "superseded", "legacy_unknown", "archived", "rejected", "conflict"):
-        rows.append(_order_row(f"Articolo {state} uno", _identity(state, candidate=f"cand-{state}")))
-        rows.append(_order_row(f"Articolo {state} due", _identity(state, candidate=f"cand-{state}")))
+        rows.append(_order_row(f"Articolo {state} uno", _identity(state, candidate={"unknown":"77777777-7777-4777-8777-777777777777","superseded":"88888888-8888-4888-8888-888888888888","legacy_unknown":"99999999-9999-4999-8999-999999999999","archived":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","rejected":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","conflict":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}[state])))
+        rows.append(_order_row(f"Articolo {state} due", _identity(state, candidate={"unknown":"77777777-7777-4777-8777-777777777777","superseded":"88888888-8888-4888-8888-888888888888","legacy_unknown":"99999999-9999-4999-8999-999999999999","archived":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","rejected":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","conflict":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}[state])))
     # Suggerito: stesso candidato+fornitore/codice raggruppa descrizioni
     # diverse; candidato diverso resta separato.
-    rows.append(_order_row("Descrizione suggerita uno", _identity("suggested", candidate="cand-a")))
-    rows.append(_order_row("Descrizione suggerita due", _identity("suggested", candidate="cand-a")))
-    rows.append(_order_row("Descrizione suggerita tre", _identity("suggested", candidate="cand-b")))
+    rows.append(_order_row("Descrizione suggerita uno", _identity("suggested", candidate="33333333-3333-4333-8333-333333333333")))
+    rows.append(_order_row("Descrizione suggerita due", _identity("suggested", candidate="33333333-3333-4333-8333-333333333333")))
+    rows.append(_order_row("Descrizione suggerita tre", _identity("suggested", candidate="44444444-4444-4444-8444-444444444444")))
     # confirmed + auto_high stesso UUID.
-    rows.append(_order_row("Canonico uno", _identity("confirmed", uuid="uuid-reliable", code="R1")))
-    rows.append(_order_row("Canonico due", _identity("auto_high", uuid="uuid-reliable", code="R2")))
+    rows.append(_order_row("Canonico uno", _identity("confirmed", uuid="55555555-5555-4555-8555-555555555555", code="R1")))
+    rows.append(_order_row("Canonico due", _identity("auto_high", uuid="55555555-5555-4555-8555-555555555555", code="R2")))
     built = build_supplier_orders([_invoice(rows)], identity_mode="on")
     # 12 stati non affidabili separati + 2 gruppi suggeriti + 1 affidabile.
     assert len(built["summary"]) == 15
     suggested = [item for item in built["summary"] if item["identity"]["state"] == "suggested"]
     assert sorted(item["rows"] for item in suggested) == [1, 2]
     assert all(item["key"].startswith("supplier-code:id:7:X1:suggested:") for item in suggested)
-    reliable = next(item for item in built["summary"] if item["key"] == "product:uuid-reliable")
+    reliable = next(item for item in built["summary"] if item["key"] == "product:55555555-5555-4555-8555-555555555555")
     assert reliable["identity"]["state"] == "mixed_reliable"
     assert reliable["identity"]["mixed"] is False
-    assert reliable["product_uuid"] == "uuid-reliable"
+    assert reliable["product_uuid"] == "55555555-5555-4555-8555-555555555555"
     assert reliable["canonical_name"] == "Prodotto Canonico B"
     assert reliable["rows"] == 2
 
@@ -239,7 +241,10 @@ def test_orders_on_supplier_id_coherent_local_cache_and_units():
         "product_identity": {
             "contract_version": "product-identity-v1", "mode": "on", "reliable": False,
             "match_status": "suggested", "match_band": "suggested",
-            "candidate_product_uuid": "11111111-1111-4111-8111-111111111111", "supplier_id_local": 7,
+            "candidate_product_uuid": "11111111-1111-4111-8111-111111111111",
+                "candidate_canonical_name": "Prodotto Canonico B", "identity_state": "confirmed",
+                "product_status": "active", "would_be_reliable": False,
+                "exclusion_reason": "identity_suggested", "supplier_id_local": 7,
             "supplier_code": "X1", "supplier_code_normalized": "X1",
         },
     }
@@ -250,8 +255,8 @@ def test_orders_on_supplier_id_coherent_local_cache_and_units():
     assert built["summary"][0]["key"] == "supplier-code:id:7:X1:suggested:11111111-1111-4111-8111-111111111111"
 
     units = build_supplier_orders([_invoice([
-        _order_row("Canonico CT", _identity("confirmed", uuid="uuid-unit", code="U1"), qty=2, price=20, unit="CT"),
-        _order_row("Canonico PZ", _identity("confirmed", uuid="uuid-unit", code="U1"), qty=3, price=2, unit="PZ"),
+        _order_row("Canonico CT", _identity("confirmed", uuid="66666666-6666-4666-8666-666666666666", code="U1"), qty=2, price=20, unit="CT"),
+        _order_row("Canonico PZ", _identity("confirmed", uuid="66666666-6666-4666-8666-666666666666", code="U1"), qty=3, price=2, unit="PZ"),
     ])], identity_mode="on")
     assert {(item["unit"], item["net_quantity"]) for item in units["summary"]} == {("CT", 2), ("PZ", 3)}
     assert len({item["group_key"] for item in units["summary"]}) == 2
@@ -544,7 +549,7 @@ def test_benchmark_catalog_200_and_orders_20k(client, db, monkeypatch):
     rows = [
         _order_row(
             f"Articolo Benchmark B {index % 200}",
-            _identity("confirmed", uuid=f"uuid-bench-{index % 200}", code=f"B{index % 200}"),
+            _identity("confirmed", uuid=f"{index % 200:08d}-0000-4000-8000-{index % 200:012d}", code=f"B{index % 200}"),
             qty=1, price=2, unit="PZ",
         )
         for index in range(20000)

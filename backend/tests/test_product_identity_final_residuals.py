@@ -20,6 +20,7 @@ from app.product_identity import set_product_identity_mode
 from app.product_identity_integration import (
     config_for_product_or_row,
     identity_coverage_diagnostics,
+    mark_local_authoritative,
     validate_central_identity_contract,
 )
 from app.report_service import historical_product_report
@@ -122,7 +123,8 @@ def _contract(uuid_value=None, **extra):
 
 def _local_identity(product_uuid, *, state="confirmed", mode="on"):
     return {
-        "mode": mode, "state": state, "match_status": state,
+        "mode": mode, "state": state, "match_status": state, "band": state,
+        "identity_state": "confirmed",
         "reliable": mode == "on" and state in {"confirmed", "auto_high"},
         "would_be_reliable": state in {"confirmed", "auto_high"},
         "would_include_in_on": state in {"confirmed", "auto_high"},
@@ -191,9 +193,9 @@ def test_ask_unvalidated_identity_dict_never_economic():
         {"supplier": "Cache", "description": "Prodotto Finale", "date": "2026-01-01",
          "unit": "pz", "unit_price": 1, "row_total": 1, "source": "sqlite-cache",
          "identity": _local_identity(product_uuid)},
-        {"supplier": "Locale", "description": "Prodotto Finale", "date": "2026-01-02",
+        mark_local_authoritative({"supplier": "Locale", "description": "Prodotto Finale", "date": "2026-01-02",
          "unit": "pz", "unit_price": 10, "row_total": 10, "source": "local",
-         "identity": _local_identity(product_uuid)},
+         "identity": _local_identity(product_uuid)}),
         {"supplier": "Centrale", "description": "Prodotto Finale", "date": "2026-01-03",
          "unit": "pz", "unit_price": 20, "row_total": 20, "source": "supabase",
          "product_identity": _contract(product_uuid)},
@@ -205,7 +207,7 @@ def test_ask_unvalidated_identity_dict_never_economic():
 
 def test_ask_shadow_preview_alias_only_and_dominant_preview_pool():
     product_uuid = str(uuid.uuid4())
-    rows = [
+    rows = [mark_local_authoritative(row) for row in [
         {"supplier": "Legacy", "description": "Prodotto Finale", "date": "2026-01-01",
          "unit": "kg", "unit_price": 100, "row_total": 100, "source": "local",
          "identity": _local_identity(product_uuid, state="unknown", mode="shadow")},
@@ -217,7 +219,7 @@ def test_ask_shadow_preview_alias_only_and_dominant_preview_pool():
          "unit": "pz", "unit_price": 20, "row_total": 20, "source": "local",
          "preview_only": True,
          "identity": _local_identity(product_uuid, mode="shadow")},
-    ]
+    ]]
     report = _report_from_rows(rows, "prodotto finale", identity_mode="shadow")
     # Legacy shadow invariato: solo riga kg nei numeri.
     assert report["summary"]["unit"] == "kg"
@@ -234,26 +236,31 @@ def test_ask_selector_uuid_unit_and_dedupe_and_cap_totals():
         ("A", "pz", 10, uuid_a), ("A", "kg", 100, uuid_a),
         ("B", "pz", 20, uuid_b), ("B", "kg", 200, uuid_b),
     ):
-        rows.append({
+        rows.append(mark_local_authoritative({
             "supplier": supplier, "description": "Prodotto Finale", "date": "2026-01-01",
             "unit": unit, "unit_price": price, "row_total": price, "source": "local",
             "identity": _local_identity(product_uuid),
-        })
+        }))
     report = _report_from_rows(rows, "prodotto finale", identity_mode="on")
     matches = {(m["product_uuid"], m["unit"]): m for m in report["identity_matches"]}
     assert len(matches) == 4
     assert matches[(uuid_a, "pz")]["avg_price"] == 10.0
     assert matches[(uuid_a, "kg")]["avg_price"] == 100.0
     merged = _merge_selector_reports(report, report)
-    # Stesso insieme: totale esclusi non raddoppiato.
+    # Stesso insieme: totale esclusi/purchases/spesa/media non raddoppiati.
     assert merged["excluded_points_total"] == report["excluded_points_total"]
-    # Linee identiche distinte: chiave semantica uguale ma occorrenze separate
-    # nel contesto; qui verifichiamo che quantità/prezzo distinguano le linee.
+    merged_matches = {(m["product_uuid"], m["unit"]): m for m in merged["identity_matches"]}
+    assert merged_matches[(uuid_a, "pz")]["purchases"] == 1
+    assert merged_matches[(uuid_a, "pz")]["avg_price"] == 10.0
+    assert merged_matches[(uuid_a, "pz")]["total_spend_eur"] == 10.0
+    # Chiave occorrenza minima: rappresentazioni diverse della stessa riga
+    # (quantità/codice presenti solo da un lato) non duplicano; linee
+    # identiche distinte restano per conteggio occorrenze.
     base = {"supplier": "A", "invoice": "1", "date": "2026-01-01",
             "description": "Prodotto", "quantity": 1, "unit": "pz",
             "unit_price": 10, "row_total": 10, "supplier_code": "X1"}
-    assert _row_key(base) != _row_key({**base, "quantity": 2, "row_total": 20})
-    assert _row_key(base) != _row_key({**base, "supplier_code": "X2"})
+    assert _row_key(base) == _row_key({**base, "quantity": 2, "supplier_code": "X2"})
+    assert _row_key(base) != _row_key({**base, "row_total": 20})
     # Cap esclusi: totali reali oltre cap da sorgenti distinte.
     def selector_report(prefix, total):
         return {
@@ -273,7 +280,7 @@ def test_ask_selector_uuid_unit_and_dedupe_and_cap_totals():
 
 def test_ask_finite_price_spend():
     product_uuid = str(uuid.uuid4())
-    rows = [
+    rows = [mark_local_authoritative(row) for row in [
         {"supplier": "A", "description": "Prodotto Finale", "date": "2026-01-01",
          "unit": "pz", "unit_price": math.inf, "row_total": math.nan, "source": "local",
          "identity": _local_identity(product_uuid)},
@@ -283,7 +290,7 @@ def test_ask_finite_price_spend():
         {"supplier": "C", "description": "Prodotto Finale", "date": "2026-01-03",
          "unit": "pz", "unit_price": 10, "row_total": 10, "source": "local",
          "identity": _local_identity(product_uuid)},
-    ]
+    ]]
     report = _report_from_rows(rows, "prodotto finale", identity_mode="on")
     assert report["summary"]["average_price"] == 10.0
     assert report["identity"]["included_rows"] == 1

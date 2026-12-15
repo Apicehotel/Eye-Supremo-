@@ -205,10 +205,32 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
     const limit = Number(url.searchParams.get("limit")) || 50;
     const offset = Number(url.searchParams.get("offset")) || 0;
     if (q) {
-      const r = await gateway({ action: "search_invoices", query: q, limit });
+      // Cap online esatto e dichiarato: una riga in più distingue
+      // "esattamente una pagina" da "altri risultati oltre il cap".
+      // Il gateway non dichiara totale/offset: total è solo il restituito.
+      const r = await gateway({ action: "search_invoices", query: q, limit: limit + 1 });
       if (r.status !== 200) return failure(r);
-      const items = r.data.items || [];
-      return reply({ enabled: true, items, count: items.length, total: items.length, offset: 0, limit, source: "supabase" });
+      const fetched = r.data.items || [];
+      const truncated = fetched.length > limit;
+      const items = fetched.slice(0, limit);
+      const supplierCounts = new Map<string, number>();
+      const modes = new Set<string>();
+      for (const item of items) {
+        const supplier = String(item.supplier_name || "—");
+        supplierCounts.set(supplier, (supplierCounts.get(supplier) || 0) + 1);
+        const mode = item.identity?.mode || item.product_identity?.mode;
+        if (mode) modes.add(String(mode));
+      }
+      const suppliers = [...supplierCounts.entries()]
+        .map(([supplier, rows]) => ({ supplier, rows }))
+        .sort((a, b) => b.rows - a.rows || a.supplier.localeCompare(b.supplier));
+      return reply({
+        enabled: true, items, count: items.length, total: items.length,
+        offset: 0, limit, truncated, source: "supabase",
+        scope: "central-online-page-cap",
+        suppliers, supplier_count: suppliers.length,
+        identity: modes.size === 1 ? { mode: [...modes][0] } : undefined,
+      });
     }
     const r = await gateway({ action: "invoice_page", limit, offset });
     if (r.status !== 200) return failure(r);

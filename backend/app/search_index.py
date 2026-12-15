@@ -2,16 +2,17 @@ import re
 from collections import deque
 from types import SimpleNamespace
 from rapidfuzz import fuzz
-from sqlalchemy import and_, or_, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, or_, select, text
+from sqlalchemy.orm import Session, aliased
 from .models import Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRowPolicy, Product, Supplier
 from .normalization import normalize_text
 from .product_identity import get_product_identity_mode
 from .product_identity_integration import (
     finite_float,
-    identity_search_candidates,
+    identity_search_candidates_with_meta,
     identity_mode_semantics,
     load_row_identities,
+    mark_local_authoritative,
     row_identity_payload,
 )
 from .eye_services import role_exclusions, row_visible_to_role
@@ -55,55 +56,57 @@ IDENTITY_CANDIDATE_LIMIT = 50
 IDENTITY_CANDIDATE_ROWS_LIMIT = 1000
 
 
-def _search_reason(candidate_reason: str, identity: dict, candidate_product_id: int | None = None) -> str:
-    """Reason per riga: alias/codice esatti solo se il match è quel prodotto.
+def _search_reason(
+    candidate_reason: str,
+    identity: dict,
+    candidate_product_id: int | None = None,
+    candidate_alias_status: str | None = None,
+) -> str:
+    """Reason per riga: alias/codice esatti solo se tutto è confermato.
 
-    Match confermato/automatico verso un altro prodotto, rifiutato,
-    conflitto o ignoto restano dichiarati come tali, mai ``*_exact``.
+    Le due dimensioni restano distinte: alias/codice suggerito con match
+    confermato è ``*_suggested_match_confirmed`` (mai ``*_exact``), alias/
+    codice confermato con match suggerito è
+    ``*_confirmed_match_suggested``. Altro prodotto, rifiutato, conflitto,
+    provisional/legacy/archived e ignoto restano dichiarati come tali.
     """
     state = str(identity.get("state") or "unknown")
+    prefix = (
+        "supplier_code" if candidate_reason.startswith("supplier_code")
+        else "alias" if candidate_reason.startswith("alias")
+        else "canonical_name"
+    )
     matched_product_id = identity.get("product_id")
     if (
         candidate_product_id is not None
         and matched_product_id is not None
         and int(matched_product_id) != int(candidate_product_id)
-        and state in {"confirmed", "auto_high", "suggested"}
+        and state in {"confirmed", "auto_high", "suggested", "provisional", "legacy", "archived"}
     ):
-        prefix = (
-            "supplier_code" if candidate_reason.startswith("supplier_code")
-            else "alias" if candidate_reason.startswith("alias")
-            else "canonical_name"
-        )
         return f"{prefix}_other_product"
-    if candidate_reason.startswith("supplier_code"):
-        if state == "confirmed":
-            return "supplier_code_exact"
-        if state == "auto_high":
-            return "supplier_code_auto_high"
-        if state == "suggested":
-            return "supplier_code_suggested"
-        if state in {"rejected", "conflict"}:
-            return f"supplier_code_{state}"
-        return "supplier_code_unverified"
-    if candidate_reason.startswith("alias"):
-        if state == "confirmed":
-            return candidate_reason
-        if state == "auto_high":
-            return "alias_auto_high"
-        if state == "suggested":
-            return "alias_suggested"
-        if state in {"rejected", "conflict"}:
-            return f"alias_{state}"
-        return "alias_unverified"
-    if candidate_reason.startswith("canonical_name"):
-        if state in {"confirmed", "auto_high"}:
-            return candidate_reason
-        if state == "suggested":
-            return "canonical_name_suggested"
-        if state in {"rejected", "conflict"}:
-            return f"canonical_name_{state}"
-        return "canonical_name_unverified"
-    return candidate_reason
+    if state in {"rejected", "conflict", "archived", "provisional", "legacy"}:
+        return f"{prefix}_{state}"
+    candidate_suggested = bool(
+        candidate_alias_status == "suggested"
+        or candidate_reason.endswith("_suggested")
+    )
+    candidate_confirmed = bool(
+        candidate_alias_status == "confirmed"
+        or candidate_reason in {"alias_exact", "alias_tokens", "supplier_code_exact"}
+    )
+    if state == "suggested":
+        if candidate_confirmed and prefix != "canonical_name":
+            return f"{prefix}_confirmed_match_suggested"
+        return f"{prefix}_suggested"
+    if state in {"confirmed", "auto_high"}:
+        if candidate_suggested and prefix != "canonical_name":
+            return f"{prefix}_suggested_match_{state}"
+        if prefix == "supplier_code":
+            return "supplier_code_exact" if state == "confirmed" else "supplier_code_auto_high"
+        if prefix == "alias":
+            return candidate_reason if state == "confirmed" else "alias_auto_high"
+        return candidate_reason
+    return f"{prefix}_unverified"
 
 
 def ensure_fts5(engine) -> bool:
@@ -228,6 +231,8 @@ def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier, identity: 
     result["source"] = "local"
     if identity is not None:
         result.update({
+            # Solo dichiarazione per UI: la provenienza autorevole è il
+            # tipo assegnato qui dal codice locale, non questa stringa.
             "identity_source": "local_authoritative",
             "supplier_id": supplier.id,
             "supplier_code": row.codice_articolo_fornitore,
@@ -235,7 +240,7 @@ def _serialize_row(row: InvoiceRow, inv: Invoice, supplier: Supplier, identity: 
             "product_uuid": identity.get("product_uuid"),
             "identity": identity,
         })
-    return result
+    return mark_local_authoritative(result)
 
 
 def _product_match_clauses(needle: str):
@@ -281,15 +286,19 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
     ``supplier_code_exact``. La ragione è calcolata per riga/alias/fornitore,
     non per solo prodotto.
     """
-    candidates = identity_search_candidates(db, query, limit=IDENTITY_CANDIDATE_LIMIT)
+    candidates, candidate_meta = identity_search_candidates_with_meta(
+        db, query, limit=IDENTITY_CANDIDATE_LIMIT
+    )
+    base_meta = {
+        **candidate_meta,
+        "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+        "identity_candidate_rows_fetched": 0,
+        "identity_candidate_rows_returned": 0,
+        "identity_candidate_rows_truncated": False,
+        "identity_candidate_rows_prefilter": "accounting_excluded_sql",
+    }
     if not candidates:
-        return [], {}, {
-            "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
-            "identity_candidates_returned": 0,
-            "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
-            "identity_candidate_rows_fetched": 0,
-            "identity_candidate_rows_truncated": False,
-        }
+        return [], {}, base_meta
     clauses = []
     for candidate in candidates:
         alias = candidate.get("alias")
@@ -318,13 +327,41 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
         clauses.append(match_clause)
         if alias is not None and alias.normalized and alias.scope == "global":
             clauses.append(InvoiceRow.descrizione_normalizzata == alias.normalized)
-    stmt = _base_stmt().where(or_(*clauses))
+    matched_product = aliased(Product)
+    stmt = (
+        _base_stmt()
+        .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
+        .outerjoin(matched_product, matched_product.id == InvoiceRowMatch.product_id)
+        .where(or_(*clauses))
+        # Pre-filtro policy prima del cap: righe escluse contabili non
+        # occupano il tetto e non falsano i metadati.
+        .where(or_(
+            InvoiceRowPolicy.analysis_status.is_(None),
+            InvoiceRowPolicy.analysis_status != "accounting_excluded",
+        ))
+    )
     if year:
         stmt = stmt.where(text("strftime('%Y', invoices.data) = :year")).params(year=year)
     # Tetto reale alle righe aggiunte dall'identità (la ricerca legacy resta
-    # quella dichiarata full-archive).
+    # quella dichiarata full-archive). Prima del cap: affidabili confermate,
+    # poi auto_high, suggerite e resto; a parità data desc. Così il cap non
+    # espelle righe affidabili vecchie a favore di suggerite recenti.
+    reliable_order = case(
+        (and_(
+            InvoiceRowMatch.status == "confirmed",
+            matched_product.status == "active",
+            matched_product.identity_state == "confirmed",
+        ), 0),
+        (and_(
+            InvoiceRowMatch.status == "auto_high",
+            matched_product.status == "active",
+            matched_product.identity_state == "confirmed",
+        ), 1),
+        (InvoiceRowMatch.status == "suggested", 2),
+        else_=3,
+    )
     fetched = db.execute(
-        stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())
+        stmt.order_by(reliable_order, Invoice.data.desc(), InvoiceRow.id.desc())
         .limit(IDENTITY_CANDIDATE_ROWS_LIMIT + 1)
     ).all()
     rows_truncated = len(fetched) > IDENTITY_CANDIDATE_ROWS_LIMIT
@@ -377,10 +414,7 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
             reasons[row.id] = best
     kept = [(row, inv, supplier) for row, inv, supplier in rows if row.id in reasons]
     return kept, reasons, {
-        "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
-        "identity_candidates_returned": len(candidates),
-        "identity_candidates_truncated": len(candidates) >= IDENTITY_CANDIDATE_LIMIT,
-        "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+        **base_meta,
         "identity_candidate_rows_fetched": len(rows),
         "identity_candidate_rows_returned": len(kept),
         "identity_candidate_rows_truncated": rows_truncated,
@@ -472,11 +506,16 @@ def _collect_all_matches_with_meta(
     identity_meta = {
         "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
         "identity_candidates_returned": 0,
+        "identity_candidates_total_in_scan": 0,
         "identity_candidates_truncated": False,
+        "identity_candidate_scan_limit": max(200, min(1000, IDENTITY_CANDIDATE_LIMIT * 20)),
+        "identity_candidate_scan_truncated": False,
+        "identity_candidate_prefilter": "first_token_or_exact_supplier_code",
         "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
         "identity_candidate_rows_fetched": 0,
         "identity_candidate_rows_returned": 0,
         "identity_candidate_rows_truncated": False,
+        "identity_candidate_rows_prefilter": "accounting_excluded_sql",
         "identity_rows_added": 0,
     }
     if mode == "on":
@@ -516,16 +555,32 @@ def _collect_all_matches_with_meta(
             identity = dict(template)
             candidate = candidate_reasons.get(row.id)
             if candidate:
-                identity["search_reason"] = _search_reason(candidate["reason"], identity, candidate.get("product_id"))
+                identity["search_reason"] = _search_reason(
+                    candidate["reason"], identity, candidate.get("product_id"),
+                    candidate.get("alias_status"),
+                )
                 identity["candidate_product_id"] = candidate.get("product_id")
+                identity["candidate_alias_status"] = candidate.get("alias_status")
                 identity["search_rank"] = candidate["rank"]
         result.append(_serialize_row(row, inv, supplier, identity))
     if mode == "on":
-        # Affidabili prima, poi suggeriti, poi ignoti; a parità resta
-        # l'ordine legacy per data. Shadow non riordina nulla.
+        # Affidabili prima anche dopo la diversificazione per fornitore e
+        # la paginazione: si diversifica dentro ciascun tier, mai tra tier.
+        # Un fornitore con sole righe ignote non precede affidabili altrui.
         rank = {"confirmed": 0, "auto_high": 1, "suggested": 2}
-        result.sort(key=lambda item: rank.get((item.get("identity") or {}).get("state"), 3))
-    # Diversifica: un fornitore con mille bomboloni non occupa tutta la prima pagina.
+        tiers: dict[int, list[dict]] = {}
+        for item in result:
+            tier = rank.get((item.get("identity") or {}).get("state"), 3)
+            # Stato affidabile ma flag non affidabile (forma incoerente):
+            # mai nel tier economico.
+            if tier < 2 and (item.get("identity") or {}).get("reliable") is not True:
+                tier = 3
+            tiers.setdefault(tier, []).append(item)
+        ordered: list[dict] = []
+        for tier in sorted(tiers):
+            ordered.extend(_diversify_by_supplier(tiers[tier], supplier_key="supplier"))
+        return ordered, identity_meta
+    # Diversifica legacy: un fornitore dominante non occupa tutta la pagina.
     return _diversify_by_supplier(result, supplier_key="supplier"), identity_meta
 
 
@@ -558,8 +613,13 @@ def identity_preview_rows(db: Session, query: str, role_name: str = "developer")
         identity = row_identity_payload(mode=mode, row=row, match=match, product=product, supplier=supplier)
         candidate = reasons.get(row.id)
         if candidate:
-            identity["search_reason"] = _search_reason(candidate["reason"], identity, candidate.get("product_id"))
+            identity["search_reason"] = _search_reason(
+                candidate["reason"], identity, candidate.get("product_id"),
+                candidate.get("alias_status"),
+            )
             identity["candidate_product_id"] = candidate.get("product_id")
+            identity["candidate_alias_status"] = candidate.get("alias_status")
+            identity["search_rank"] = candidate["rank"]
         item = _serialize_row(row, inv, supplier, identity)
         item["preview_only"] = True
         out.append(item)
@@ -643,6 +703,34 @@ def invoice_search_page(
         ]
 
     suppliers = breakdown(totals["all"])
+    suppliers_reliable = breakdown(totals["reliable"])
+    # Shadow: ambito preview dichiarato e incluso a parte. Le righe
+    # trovabili solo da alias/codice non entrano in results/total/summary
+    # legacy, ma sono restituite come preview con totali would-include
+    # coerenti con ``on`` (legacy would-include + preview alias-only).
+    preview_records: list[dict] = []
+    preview_meta: dict = {}
+    if mode == "shadow":
+        preview_all, preview_meta = identity_preview_rows(db, query, role_name=role_name)
+        known_ids = {record.get("row_id") for record in records}
+        preview_records = [r for r in preview_all if r.get("row_id") not in known_ids]
+        identity_meta = {**identity_meta, **preview_meta, "identity_rows_added": 0}
+    preview_would_include = [
+        r for r in preview_records if (r.get("identity") or {}).get("would_include_in_on")
+    ]
+    preview_would_be = [
+        r for r in preview_records if (r.get("identity") or {}).get("would_be_reliable")
+    ]
+
+    def preview_summary(bucket_name: str, extra: list[dict]) -> dict:
+        base = summary(totals[bucket_name])
+        return {
+            "rows": base["rows"] + len(extra),
+            "invoices": len(totals[bucket_name]["invoices"] | {r.get("invoice_id") for r in extra}),
+            "row_total": round(base["row_total"] + sum(finite_float(r.get("row_total")) or 0 for r in extra), 2),
+            "quantity": round(base["quantity"] + sum(finite_float(r.get("quantity")) or 0 for r in extra), 4),
+        }
+
     return {
         "query": query,
         "identity": {
@@ -651,33 +739,65 @@ def invoice_search_page(
             "search_reason_counts": search_reason_counts,
             **identity_meta,
             "ordering": (
-                "reliable_first_then_date_diversified_by_supplier"
+                "reliable_tiers_first_diversified_by_supplier_within_tier"
                 if mode == "on" else "legacy_date_diversified_by_supplier"
             ),
             "summary_scope": (
                 "summary=solo righe affidabili; summary_all=tutte; "
-                "summary_unverified=non verificate"
+                "summary_unverified=non verificate; supplier_count=affidabili"
                 if mode == "on" else
-                "summary=tutte le righe legacy; would_include=preview shadow"
+                "summary/results/total=tutte le righe legacy; "
+                "identity_preview_results=righe solo alias/codice fuori dai "
+                "numeri legacy; summary_would_include_preview=legacy "
+                "would-include + preview alias-only"
                 if mode == "shadow" else "summary=tutte le righe legacy"
             ),
+            "preview_scope": (
+                "alias_code_only_preview_outside_legacy_results"
+                if mode == "shadow" else None
+            ),
+            "preview_total": len(preview_records) if mode == "shadow" else 0,
+            "preview_would_include_rows": len(preview_would_include),
+            "preview_would_be_rows": len(preview_would_be),
         },
-        "summary": summary(totals["reliable"] if mode == "on" else totals["all"]),
+        "summary": {
+            **summary(totals["reliable"] if mode == "on" else totals["all"]),
+            "supplier_count": len(suppliers_reliable) if mode == "on" else len(suppliers),
+        },
         "summary_all": summary(totals["all"]),
         "summary_reliable": summary(totals["reliable"]),
         "summary_unverified": summary(totals["unverified"]),
-        "summary_would_be_reliable": summary(totals["would_be"]),
-        "summary_would_include": summary(totals["would_include"]),
-        "suppliers_reliable": breakdown(totals["reliable"]),
+        "summary_would_be_reliable": preview_summary("would_be", preview_would_be),
+        "summary_would_include": preview_summary("would_include", preview_would_include),
+        "summary_would_include_preview": preview_summary("would_include", preview_would_include),
+        "summary_would_be_reliable_preview": preview_summary("would_be", preview_would_be),
+        "identity_preview_results": preview_records[:limit],
+        "identity_preview_total": len(preview_records),
+        "identity_preview_returned": min(len(preview_records), limit),
+        "identity_preview_truncated": bool(
+            len(preview_records) > limit
+            or identity_meta.get("identity_candidate_rows_truncated")
+            or identity_meta.get("identity_candidates_truncated")
+            or identity_meta.get("identity_candidate_scan_truncated")
+        ),
+        "suppliers_reliable": suppliers_reliable,
         "suppliers_unverified": breakdown(totals["unverified"]),
         "suppliers_would_be_reliable": breakdown(totals["would_be"]),
+        "suppliers_would_include": breakdown(totals["would_include"]),
+        "preview_only_rows": len(preview_records),
         "results": page,
         "count": len(page),
         "total": len(records),
         "offset": offset,
         "limit": limit,
         "suppliers": suppliers,
-        "supplier_count": len(suppliers),
+        # In ``on`` il conteggio principale segue summary affidabile.
+        "supplier_count": len(suppliers_reliable) if mode == "on" else len(suppliers),
+        "supplier_count_all": len(suppliers),
+        "supplier_count_reliable": len(suppliers_reliable),
+        "supplier_count_unverified": len(breakdown(totals["unverified"])),
+        "supplier_count_would_be_reliable": len(set(totals["would_be"]["suppliers"]) | {str(r.get("supplier") or "—") for r in preview_would_be}),
+        "supplier_count_would_include": len(set(totals["would_include"]["suppliers"]) | {str(r.get("supplier") or "—") for r in preview_would_include}),
         "engine": "fts5+rapidfuzz",
         "scope": "full-archive-unlimited-legacy-plus-identity-candidate-caps-declared",
         "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,

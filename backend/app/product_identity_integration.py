@@ -10,9 +10,17 @@ Semantica del feature flag, uguale in ricerca/catalogo/report/ordini:
   numeri economici restano quelli legacy.
 - ``on``: ricerca e catalogo possono usare alias/codici; i confronti
   economici usano solo abbinamenti ``confirmed``/``auto_high`` verso un
-  prodotto attivo (o risolto dal successore di un prodotto fuso). Suggeriti,
-  ignoti, conflitti e rifiuti sono esclusi dal riepilogo principale e sempre
-  dichiarati con righe e spesa. Le varianti restano prodotti distinti.
+  prodotto attivo con ``identity_state=confirmed`` (o risolto dal successore
+  di un prodotto fuso). Identità ``provisional``/``legacy`` o comunque non
+  confermata, suggeriti, ignoti, conflitti e rifiuti sono esclusi dal
+  riepilogo principale e sempre dichiarati con righe e spesa. Le varianti
+  restano prodotti distinti.
+
+Trust boundary: un payload cache/centrale non può autodichiararsi locale
+(``source``/``identity_source``/``identity.source`` sono solo dati). La
+provenienza locale autorevole è assegnata dal codice che legge il DB locale
+tramite :func:`mark_local_authoritative`; tutto il resto entra nei numeri
+solo con un contratto ``product-identity-v1`` validato.
 
 Il modulo è volutamente di sola lettura, salvo le funzioni esplicite di
 configurazione/monitoraggio stabile chiamate dagli endpoint esistenti sotto
@@ -87,6 +95,168 @@ def finite_decimal(value: Any) -> Decimal:
     return Decimal(str(number)) if number is not None else Decimal("0")
 
 
+class LocalAuthoritativeRow(dict):
+    """Riga letta dal DB locale, marcata dal codice (mai da un payload).
+
+    È un ``dict`` normale per JSON/UI, ma il tipo non è producibile da
+    ``json.loads`` di cache/centrale: un payload che dichiara
+    ``source="local"`` resta un dict semplice e non è autorevole.
+    """
+
+
+def mark_local_authoritative(row: dict[str, Any]) -> LocalAuthoritativeRow:
+    """Assegna la provenienza locale; chiamare solo su righe da DB locale."""
+    if isinstance(row, LocalAuthoritativeRow):
+        return row
+    return LocalAuthoritativeRow(row)
+
+
+def is_local_authoritative_row(row: Any) -> bool:
+    return isinstance(row, LocalAuthoritativeRow)
+
+
+# Stati/ragioni noti: valori fuori insieme sono sanitizzati, mai propagati.
+KNOWN_IDENTITY_STATES = {
+    "confirmed", "auto_high", "suggested", "conflict", "rejected",
+    "legacy_unknown", "archived", "unknown", "provisional", "legacy",
+    "mixed", "identity_multiple_candidates", "superseded", "expired",
+    "future", "unmatched",
+}
+KNOWN_EXCLUSION_REASONS = {
+    "identity_suggested", "identity_conflict", "identity_rejected",
+    "identity_legacy_unknown", "identity_archived", "identity_unknown",
+    "identity_provisional", "identity_legacy_not_confirmed", "identity_unconfirmed",
+    "identity_multiple_candidates", "identity_other_product",
+    "central_identity_unverified", "invalid_price", "unit_incompatible",
+}
+UNCONFIRMED_IDENTITY_STATES = {"provisional", "legacy"}
+
+
+def identity_state_reason(state: Any) -> str:
+    return {
+        "suggested": "identity_suggested",
+        "conflict": "identity_conflict",
+        "rejected": "identity_rejected",
+        "legacy_unknown": "identity_legacy_unknown",
+        "archived": "identity_archived",
+        "provisional": "identity_provisional",
+        "legacy": "identity_legacy_not_confirmed",
+        "identity_multiple_candidates": "identity_multiple_candidates",
+    }.get(str(state or ""), "identity_unknown")
+
+
+def sanitized_exclusion_reason(reason: Any, state: Any = None) -> str:
+    if isinstance(reason, str) and reason in KNOWN_EXCLUSION_REASONS:
+        return reason
+    return identity_state_reason(state)
+
+
+def valid_match_score(value: Any) -> float | None:
+    """Score solo numerico JSON/DB in [0,1]: stringhe/bool non sono score."""
+    if value is None or isinstance(value, bool) or isinstance(value, str):
+        return None
+    number = finite_float(value)
+    if number is None or not 0 <= number <= 1:
+        return None
+    return round(number, 4)
+
+
+def identity_product_usable(product: Any) -> bool:
+    """Prodotto economicamente usabile: attivo, UUID canonico, confermato.
+
+    Semantica unica report/ricerca/Ask/centrale: ``identity_state``
+    provisional/legacy (o assente/diverso da ``confirmed``) e nome canonico
+    vuoto non sono mai affidabili finché l'identità non è confermata.
+    """
+    if product is None:
+        return False
+    name = getattr(product, "nome_canonico", None)
+    if name is None:
+        name = getattr(product, "canonical_name", None)
+    return bool(
+        getattr(product, "status", None) == "active"
+        and getattr(product, "identity_state", None) == "confirmed"
+        and canonical_uuid(getattr(product, "uuid", None)) is not None
+        and isinstance(name, str) and bool(name.strip())
+    )
+
+
+def identity_dict_reliable_shape(identity: Any, *, mode: str) -> bool:
+    """Forma stretta di un dict identità già prodotto/validato localmente.
+
+    Usata da ``reliability_summary`` e dai merge Ask: un dict con stato
+    affidabile ma ``identity_state`` provisional/legacy/assente, prodotto
+    non attivo, canonico vuoto, UUID bogus/diverso dal candidato, banda o
+    match incoerenti, score stringa o flag ``reliable`` incoerente col
+    modo consumatore non è incluso.
+    """
+    if not isinstance(identity, dict) or mode not in {"shadow", "on"}:
+        return False
+    state = identity.get("state")
+    if state not in RELIABLE_MATCH_STATUSES:
+        return False
+    if identity.get("match_status", state) != state:
+        return False
+    if identity.get("band", state) != state:
+        return False
+    if identity.get("identity_state") != "confirmed":
+        return False
+    if identity.get("product_status") != "active":
+        return False
+    canonical = identity.get("canonical_name") or identity.get("candidate_canonical_name")
+    if not isinstance(canonical, str) or not canonical.strip():
+        return False
+    product_uuid = canonical_uuid(identity.get("product_uuid"))
+    candidate_uuid = canonical_uuid(identity.get("candidate_product_uuid"))
+    if identity.get("candidate_product_uuid") is not None and candidate_uuid is None:
+        return False
+    if identity.get("product_uuid") is not None and product_uuid is None:
+        return False
+    if product_uuid is not None and candidate_uuid is not None and product_uuid != candidate_uuid:
+        return False
+    if mode == "on":
+        if product_uuid is None or identity.get("reliable") is not True:
+            return False
+    else:
+        if product_uuid is None and candidate_uuid is None:
+            return False
+        if identity.get("reliable") not in (False, None):
+            return False
+        if identity.get("would_be_reliable") is not True:
+            return False
+    if identity.get("would_include_in_on") is not True:
+        return False
+    if identity.get("exclusion_reason") is not None:
+        return False
+    score = identity.get("match_score")
+    if score is not None and valid_match_score(score) is None:
+        return False
+    return True
+
+
+def occurrence_key(point: dict[str, Any]) -> tuple[Any, ...]:
+    """Chiave semantica di occorrenza per dedupe locale/cache/centrale.
+
+    Ignora ``source``/``row_id`` (diversi per copia) e i campi che i
+    produttori rappresentano in modo diverso (prezzo normalizzato/config,
+    quantità comparabile, codice presente solo da un lato). Usa fornitore,
+    fattura, data, descrizione e spesa: linee identiche distinte si
+    gestiscono contando le occorrenze, non collassandole.
+    """
+    spend = None
+    for key in ("spend_eur", "row_total", "line_total", "totale_riga"):
+        if point.get(key) is not None:
+            spend = finite_float(point.get(key))
+            break
+    return (
+        normalize_text(str(point.get("supplier") or point.get("supplier_name") or "")),
+        normalize_text(str(point.get("invoice") or point.get("invoice_number") or "")),
+        str(point.get("date") or point.get("invoice_date") or "")[:10],
+        normalize_text(str(point.get("description") or point.get("original_description") or "")),
+        spend,
+    )
+
+
 def cap_excluded_points(
     points: list[dict[str, Any]], *, limit: int = EXCLUDED_POINTS_LIMIT
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -102,17 +272,19 @@ def cap_excluded_points(
 
 def selector_totals(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Totali selettore coerenti: osservazioni, media prezzo e spesa."""
-    rows = list(entries)
+    rows = []
     prices: list[float] = []
     spend = Decimal("0")
     absolute = Decimal("0")
-    for entry in rows:
+    for entry in entries:
         price = entry.get("price")
         if price is None:
             price = entry.get("_price")
         price_value = finite_float(price)
-        if price_value is not None and price_value > 0:
-            prices.append(price_value)
+        if price_value is None or price_value <= 0:
+            continue  # selettore: solo osservazioni con prezzo valido
+        rows.append(entry)
+        prices.append(price_value)
         raw_spend = entry.get("spend_eur")
         if raw_spend is None:
             raw_spend = entry.get("row_total")
@@ -158,10 +330,7 @@ def _money(value: Any) -> float:
 
 
 def _score(value: Any) -> float | None:
-    if value is None:
-        return None
-    number = finite_float(value)
-    return round(number, 4) if number is not None else None
+    return valid_match_score(value)
 
 
 def _evidence(match: InvoiceRowMatch | None) -> dict[str, Any]:
@@ -213,19 +382,14 @@ def is_proposed_reliable_match(match: InvoiceRowMatch | None) -> bool:
     return match_band(match) in RELIABLE_MATCH_STATUSES
 
 
-def exclusion_reason(match: InvoiceRowMatch | None) -> str:
-    reliability = match_reliability(match)
-    if reliability == "suggested":
-        return "identity_suggested"
-    if reliability == "conflict":
-        return "identity_conflict"
-    if reliability == "rejected":
-        return "identity_rejected"
-    if reliability == "legacy_unknown":
-        return "identity_legacy_unknown"
-    if reliability == "archived":
+def exclusion_reason(match: InvoiceRowMatch | None, product: Any = None) -> str:
+    if product is not None and getattr(product, "status", None) == "archived":
         return "identity_archived"
-    return "identity_unknown"
+    if product is not None and getattr(product, "identity_state", None) in UNCONFIRMED_IDENTITY_STATES:
+        # Identità non confermata: ragione unica anche con match applicato.
+        if match_reliability(match) in RELIABLE_MATCH_STATUSES | {"suggested"}:
+            return identity_state_reason(getattr(product, "identity_state", None))
+    return identity_state_reason(match_reliability(match))
 
 
 def _product_payload(product: Product | None) -> dict[str, Any] | None:
@@ -233,8 +397,8 @@ def _product_payload(product: Product | None) -> dict[str, Any] | None:
         return None
     return {
         "product_id": product.id,
-        "product_uuid": product.uuid,
-        "canonical_name": product.nome_canonico,
+        "product_uuid": canonical_uuid(product.uuid),
+        "canonical_name": product.nome_canonico.strip() if isinstance(product.nome_canonico, str) and product.nome_canonico.strip() else None,
         "product_status": product.status,
         "identity_state": product.identity_state,
         "source": product.source,
@@ -259,44 +423,77 @@ def row_identity_payload(
     if mode == "off":
         return {"mode": "off", "state": "legacy", "reliable": None, "applied": False}
     reliability = match_reliability(match)
-    # Un match senza prodotto risolvibile non è mai affidabile, anche se lo
-    # status storico dice confirmed/auto_high.
-    product_usable = (
+    # Un match senza prodotto risolvibile/confermato non è mai affidabile,
+    # anche se lo status storico dice confirmed/auto_high: provisional e
+    # legacy restano solo candidati dichiarati finché non confermati.
+    identity_state = str(getattr(product, "identity_state", "") or "") or None
+    product_active = (
         product is not None
         and product.status == "active"
         and canonical_uuid(product.uuid) is not None
     )
+    product_usable = identity_product_usable(product)
     # ``suggested`` con banda auto_high è solo una proposta: would_be=True,
     # ma would_include resta False finché lo status applicato non cambia.
     applied = bool(is_reliable_match(match) and product_usable)
     reliable = mode == "on" and applied
     proposed = bool(is_proposed_reliable_match(match) and product_usable)
-    if reliability in RELIABLE_MATCH_STATUSES and not product_usable:
-        reliability = "archived" if product is not None and product.status == "archived" else "unknown"
+    if reliability in RELIABLE_MATCH_STATUSES | {"suggested"} and not product_usable:
+        if product is not None and product.status == "archived":
+            reliability = "archived"
+        elif product is not None and product.identity_state in UNCONFIRMED_IDENTITY_STATES:
+            reliability = str(product.identity_state)
+        elif reliability in RELIABLE_MATCH_STATUSES:
+            reliability = "unknown"
+    band = match_band(match)
+    if band not in KNOWN_IDENTITY_STATES:
+        band = reliability
+    product_payload = _product_payload(product) or {
+        "product_id": match.product_id if match else row.product_id,
+        "product_uuid": None,
+        "canonical_name": None,
+        "product_status": None,
+        "identity_state": None,
+    }
+    if not applied and not proposed:
+        # Candidato distinto dal prodotto applicato: UUID/nome canonico
+        # economici restano vuoti, il riferimento è solo dichiarato.
+        candidate_uuid = product_payload.get("product_uuid") if product_active else None
+        candidate_name = product_payload.get("canonical_name") if product_active else None
+        product_payload = {
+            **product_payload,
+            "product_id": None,
+            "product_uuid": None,
+            "canonical_name": None,
+            "candidate_product_id": product.id if product_active and product else None,
+            "candidate_product_uuid": candidate_uuid,
+            "candidate_canonical_name": candidate_name,
+        }
+    else:
+        product_payload = {
+            **product_payload,
+            "candidate_product_id": None,
+            "candidate_product_uuid": None,
+            "candidate_canonical_name": None,
+        }
     return {
         "mode": mode,
         "source": "local_authoritative",
         "state": reliability,
-        "band": match_band(match),
-        "match_status": match.status if match else "unmatched",
-        "match_method": match.method if match else None,
+        "band": band,
+        "match_status": match.status if match and match.status in KNOWN_IDENTITY_STATES else "unmatched",
+        "match_method": match.method if match and isinstance(match.method, str) else None,
         "match_score": _score(match.score) if match else None,
         "reliable": reliable,
         "would_be_reliable": proposed,
         # Effetto economico: in shadow anche un match confirmed è solo dichiarato.
         "applied": reliable,
         "would_include_in_on": applied,
-        "exclusion_reason": None if applied else ("identity_archived" if reliability == "archived" else exclusion_reason(match)),
+        "exclusion_reason": None if applied else exclusion_reason(match, product),
         "supplier_id": supplier.id if supplier else None,
         "supplier_code": row.codice_articolo_fornitore,
         "supplier_code_normalized": row.codice_articolo_normalizzato,
-        **(_product_payload(product) or {
-            "product_id": match.product_id if match else row.product_id,
-            "product_uuid": None,
-            "canonical_name": None,
-            "product_status": None,
-            "identity_state": None,
-        }),
+        **product_payload,
     }
 
 
@@ -310,11 +507,15 @@ def validate_central_identity_contract(
     (status=banda) + UUID canonico non nil + prodotto attivo con
     ``identity_state=confirmed`` (provisional/legacy mai affidabili) +
     canonico non vuoto + ``supplier_id_local`` intero positivo se presente
-    + score finito in [0,1] se presente. ``would_be_reliable`` vale solo
-    per shadow confirmed/auto_high applicato o suggested con banda
-    auto_high, sempre con candidato attivo confermato; conflict/rejected/
-    unknown/suggested ordinario non sono mai would-be. Qualsiasi campo
-    incoerente rende la riga non verificata e non espone ``product_uuid``.
+    + score numerico (mai stringa/bool) in [0,1] se presente.
+    ``would_be_reliable`` vale solo per shadow confirmed/auto_high
+    applicato o suggested con banda auto_high, sempre con candidato attivo
+    confermato e nome candidato non vuoto; conflict/rejected/unknown/
+    suggested ordinario non sono mai would-be. Stato e ragione dichiarati
+    seguono match/identità (mai ``confirmed`` da sola banda, mai ragione
+    generica per suggested/conflict/rejected/provisional/legacy/archived).
+    Qualsiasi campo incoerente rende la riga non verificata e non espone
+    ``product_uuid`` economico.
     """
     raw = contract if isinstance(contract, dict) else {}
     product_uuid = canonical_uuid(raw.get("product_uuid"))
@@ -332,16 +533,39 @@ def validate_central_identity_contract(
         if isinstance(raw.get("candidate_canonical_name"), str)
         else None
     )
-    score = raw.get("match_score")
-    score_valid = score is None or (
-        finite_float(score) is not None and 0 <= finite_float(score) <= 1  # type: ignore[operator]
+    fallback_name = raw.get("fallback_name") if isinstance(raw.get("fallback_name"), str) else None
+    # Shape: i campi noti, se presenti, devono avere il tipo del contratto.
+    shape_valid = bool(
+        (raw.get("fallback_name") is None or fallback_name is not None)
+        and (raw.get("match_method") is None or isinstance(raw.get("match_method"), str))
+        and (raw.get("supplier_code") is None or isinstance(raw.get("supplier_code"), str))
+        and (raw.get("supplier_code_normalized") is None or isinstance(raw.get("supplier_code_normalized"), str))
+        and (raw.get("canonical_name") is None or canonical_name is not None)
+        and (raw.get("candidate_canonical_name") is None or candidate_name is not None)
+        and (raw.get("product_uuid") is None or product_uuid is not None)
+        and (raw.get("candidate_product_uuid") is None or candidate_uuid is not None)
+        and raw.get("reliable") in (None, True, False)
+        and raw.get("would_be_reliable") in (None, True, False)
+        and (
+            raw.get("supplier_codes") is None
+            or (
+                isinstance(raw.get("supplier_codes"), list)
+                and all(isinstance(code, str) for code in raw["supplier_codes"])
+            )
+        )
     )
+    score = raw.get("match_score")
+    score_value = valid_match_score(score)
+    score_valid = score is None or score_value is not None
     mode = raw.get("mode") if raw.get("mode") in {"off", "shadow", "on"} else "unknown"
-    reliable = bool(
+    contract_valid = bool(
         raw.get("contract_version") == CENTRAL_IDENTITY_CONTRACT_VERSION
+        and shape_valid and supplier_id_valid and score_valid
+    )
+    reliable = bool(
+        contract_valid
         and mode == "on"
         and raw.get("reliable") is True
-        and raw.get("would_be_reliable") in (None, True, False)
         and product_uuid is not None
         and (raw.get("candidate_product_uuid") is None or candidate_uuid == product_uuid)
         and match_status in RELIABLE_MATCH_STATUSES
@@ -349,17 +573,19 @@ def validate_central_identity_contract(
         and identity_state == "confirmed"
         and product_status == "active"
         and bool(canonical_name and canonical_name.strip())
-        and supplier_id_valid
-        and score_valid
+        and (candidate_name is None or bool(candidate_name.strip()))
         and (expected_product_uuid is None or (expected_uuid is not None and product_uuid == expected_uuid))
     )
-    if product_status == "archived" and match_status in RELIABLE_MATCH_STATUSES:
+    # Stato dichiarato: decide lo status applicato, non la sola banda.
+    if product_status == "archived" and match_status in RELIABLE_MATCH_STATUSES | {"suggested"}:
         state = "archived"
-    elif match_status == "suggested" or match_band_value.startswith("suggested"):
+    elif identity_state in UNCONFIRMED_IDENTITY_STATES and match_status in RELIABLE_MATCH_STATUSES | {"suggested"}:
+        state = identity_state
+    elif match_status == "suggested":
         state = "suggested"
-    elif match_band_value in RELIABLE_MATCH_STATUSES | {"conflict", "rejected", "legacy_unknown"}:
-        state = match_band_value
-    elif match_status in {"conflict", "rejected", "legacy_unknown"} and not match_band_value:
+    elif match_status in RELIABLE_MATCH_STATUSES and match_band_value == match_status:
+        state = match_status
+    elif match_status in {"conflict", "rejected", "legacy_unknown"}:
         state = match_status
     else:
         state = "unknown"
@@ -369,7 +595,7 @@ def validate_central_identity_contract(
     )
     would_be = bool(
         not reliable
-        and raw.get("contract_version") == CENTRAL_IDENTITY_CONTRACT_VERSION
+        and contract_valid
         and raw.get("reliable") in (None, False)
         and raw.get("would_be_reliable") is True
         and would_be_shape
@@ -378,44 +604,49 @@ def validate_central_identity_contract(
         and product_status == "active"
         and identity_state == "confirmed"
         and bool(candidate_name and candidate_name.strip())
-        and supplier_id_valid
-        and score_valid
         and (expected_product_uuid is None or (expected_uuid is not None and candidate_uuid == expected_uuid))
     )
-    # Candidato dichiarato (badge) solo per suggested/would-be coerenti:
-    # conflict/rejected/unknown non espongono un riferimento economico.
+    # Candidato dichiarato (badge) solo per suggested/would-be coerenti con
+    # nome candidato: conflict/rejected/unknown/provisional/legacy/archived
+    # non espongono un riferimento economico.
     declared_candidate = candidate_uuid if (
         would_be
         or (
             state == "suggested"
+            and contract_valid
             and candidate_uuid is not None
-            and product_status in ("", "active")
-            and (candidate_name is None or bool(candidate_name.strip()))
-            and supplier_id_valid
-            and score_valid
+            and product_status == "active"
+            and identity_state == "confirmed"
+            and bool(candidate_name and candidate_name.strip())
+            and (raw.get("product_uuid") is None or product_uuid == candidate_uuid)
         )
     ) else None
+    if reliable:
+        reason = None
+    elif state in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
+        reason = identity_state_reason(state)
+    else:
+        reason = "central_identity_unverified"
     return {
         "mode": mode,
         "state": state,
-        "band": match_band_value or "unknown",
-        "match_status": match_status or "unmatched",
-        "match_score": finite_float(score) if score_valid else None,
+        "band": match_band_value if match_band_value in KNOWN_IDENTITY_STATES else "unknown",
+        "match_status": match_status if match_status in KNOWN_IDENTITY_STATES else "unmatched",
+        "match_method": raw.get("match_method") if isinstance(raw.get("match_method"), str) else None,
+        "match_score": score_value if score_valid else None,
         "reliable": reliable,
         "would_be_reliable": would_be,
         "would_include_in_on": reliable,
         "applied": reliable,
-        "exclusion_reason": None if reliable else (
-            "identity_archived" if state == "archived" else "central_identity_unverified"
-        ),
+        "exclusion_reason": reason,
         "product_uuid": product_uuid if reliable else None,
         "candidate_product_uuid": declared_candidate,
         "canonical_name": canonical_name.strip() if reliable and canonical_name else None,
         "candidate_canonical_name": (
             candidate_name.strip() if declared_candidate and candidate_name else None
         ),
-        "identity_state": identity_state or None,
-        "product_status": product_status or None,
+        "identity_state": identity_state if identity_state in KNOWN_IDENTITY_STATES | {"confirmed"} else None,
+        "product_status": product_status if product_status in {"active", "archived", "merged"} else None,
         "supplier_id": supplier_id if supplier_id_valid and type(supplier_id) is int else None,
         "supplier_code": raw.get("supplier_code") if isinstance(raw.get("supplier_code"), str) else None,
         "supplier_code_normalized": (
@@ -522,10 +753,8 @@ def reliability_summary(entries: Iterable[dict[str, Any]], *, mode: str) -> dict
     for entry in entries:
         spend = finite_decimal(entry.get("spend_eur"))
         # Entry aggregata SQL: spend_eur è già il totale del gruppo.
-        try:
-            rows_count = int(entry.get("rows_count") or 1)
-        except (TypeError, ValueError):
-            rows_count = 1
+        raw_rows_count = entry.get("rows_count")
+        rows_count = raw_rows_count if type(raw_rows_count) is int else 1
         rows_count = max(0, rows_count)
         if rows_count == 0:
             continue
@@ -538,36 +767,30 @@ def reliability_summary(entries: Iterable[dict[str, Any]], *, mode: str) -> dict
             product = entry.get("product")
             # suggested con banda auto_high è solo una proposta shadow: non è
             # incluso finché lo status applicato non diventa auto_high.
-            # Anche in shadow la preview segue lo status applicato:
-            # suggested/auto_high resta escluso finché non viene applicato.
+            # Provisional/legacy non sono inclusi finché non confermati.
             proposed = bool(
                 is_reliable_match(match)
-                and product is not None
-                and getattr(product, "status", None) == "active"
-                and canonical_uuid(getattr(product, "uuid", None)) is not None
+                and identity_product_usable(product)
             )
-            if reliability in RELIABLE_MATCH_STATUSES and not proposed:
-                reliability = "archived" if product is not None and getattr(product, "status", None) == "archived" else "unknown"
-            reason = "identity_archived" if reliability == "archived" else exclusion_reason(match)
-            if match.status == "suggested" and match_band(match) == "auto_high":
-                reason = "identity_suggested"
+            if reliability in RELIABLE_MATCH_STATUSES | {"suggested"} and not proposed:
+                if product is not None and getattr(product, "status", None) == "archived":
+                    reliability = "archived"
+                elif product is not None and getattr(product, "identity_state", None) in UNCONFIRMED_IDENTITY_STATES:
+                    reliability = str(getattr(product, "identity_state"))
+                elif reliability in RELIABLE_MATCH_STATUSES:
+                    reliability = "unknown"
+            reason = exclusion_reason(match, product)
         else:
             reliability = str(identity.get("state") or "unknown")
-            match_status = identity.get("match_status")
-            proposed = bool(
-                identity.get("would_include_in_on") is True
-                and reliability in RELIABLE_MATCH_STATUSES
-                and canonical_uuid(identity.get("product_uuid") or identity.get("candidate_product_uuid")) is not None
-                and identity.get("product_status", "active") == "active"
-                and (match_status is None or match_status in RELIABLE_MATCH_STATUSES)
-                and (
-                    mode != "on"
-                    or identity.get("reliable") is True
-                    or match_status in RELIABLE_MATCH_STATUSES
-                    or "reliable" not in identity
-                )
-            )
-            reason = str(identity.get("exclusion_reason") or "identity_unknown")
+            if reliability not in KNOWN_IDENTITY_STATES:
+                reliability = "unknown"
+            proposed = identity_dict_reliable_shape(identity, mode=mode) if mode in {"shadow", "on"} else False
+            if proposed:
+                reason = None
+            elif reliability in {"suggested", "conflict", "rejected", "legacy_unknown", "archived", "provisional", "legacy"}:
+                reason = identity_state_reason(reliability)
+            else:
+                reason = sanitized_exclusion_reason(identity.get("exclusion_reason"), reliability)
         if mode == "off":
             # Legacy: tutto ciò che il vecchio flusso includeva resta incluso.
             included_rows += rows_count
@@ -839,8 +1062,9 @@ def product_identity_payloads(
         alias_counts = Counter(alias.status for alias in product_aliases)
         alias_scope_counts = Counter(alias.scope for alias in product_aliases)
         valid_aliases = [alias for alias in product_aliases if _alias_valid(alias)]
-        expired_alias_count = sum(1 for alias in product_aliases if alias.valid_to and alias.valid_to < date.today())
-        future_alias_count = sum(1 for alias in product_aliases if alias.valid_from and alias.valid_from > date.today())
+        validity_counts = Counter(_alias_validity_state(alias) for alias in product_aliases)
+        expired_alias_count = int(validity_counts.get("expired", 0))
+        future_alias_count = int(validity_counts.get("future", 0))
         codes = [
             {
                 "supplier_id": alias.supplier_id,
@@ -876,9 +1100,14 @@ def product_identity_payloads(
             "valid_suggested_alias_count": sum(1 for alias in valid_aliases if alias.status == "suggested"),
             "alias_by_status": dict(alias_counts),
             "alias_by_scope": dict(alias_scope_counts),
-            "alias_by_validity_state": dict(Counter(_alias_validity_state(alias) for alias in product_aliases)),
+            "alias_by_validity_state": dict(validity_counts),
+            "future_and_expired_alias_count": int(validity_counts.get("future_and_expired", 0)),
             "invalid_alias_count": len(product_aliases) - len(valid_aliases),
-            "supplier_codes": codes,
+            # Payload catalogo/dettaglio limitato: conteggi completi sopra,
+            # elenco codici cappato e dichiarato.
+            "supplier_codes": codes[:50],
+            "supplier_codes_total": len(codes),
+            "supplier_codes_truncated": len(codes) > 50,
             "relationships": dict(relation_counts.get(product.id, {})),
             "variant_count": int(relation_counts.get(product.id, {}).get("variant_of", 0)),
             "not_same_count": int(relation_counts.get(product.id, {}).get("not_same", 0)),
@@ -889,8 +1118,27 @@ def product_identity_payloads(
             "config": config_payload(config, product) if config else None,
             "tracking": tracking_payload(tracked, product) if tracked else None,
         }
+        identity_confirmed = product.identity_state == "confirmed" and product.status == "active"
+        payload.update({
+            "identity_confirmed": identity_confirmed,
+            "reliable": bool(mode == "on" and identity_confirmed),
+            "would_include_in_on": bool(identity_confirmed),
+            "candidate_product_id": None if identity_confirmed else product.id,
+            "candidate_product_uuid": None if identity_confirmed else product.uuid,
+            "candidate_canonical_name": None if identity_confirmed else product.nome_canonico,
+            "exclusion_reason": None if identity_confirmed else (
+                "identity_archived" if product.status == "archived"
+                else "identity_provisional" if product.identity_state == "provisional"
+                else "identity_legacy_not_confirmed" if product.identity_state == "legacy"
+                else "identity_unknown"
+            ),
+        })
         if include_aliases:
-            payload["aliases"] = [_alias_payload(alias, supplier_names) for alias in product_aliases]
+            payload["aliases"] = [
+                _alias_payload(alias, supplier_names) for alias in product_aliases[:200]
+            ]
+            payload["aliases_total"] = len(product_aliases)
+            payload["aliases_truncated"] = len(product_aliases) > 200
         out[requested_id] = payload
     return out
 
@@ -918,22 +1166,38 @@ def _query_tokens(query: str) -> list[str]:
     return [token for token in normalize_text(query).split() if token]
 
 
-def identity_search_candidates(
+def identity_search_candidates_with_meta(
     db: Session,
     query: str,
     *,
     supplier_id: int | None = None,
     limit: int = 50,
-) -> list[dict[str, Any]]:
-    """Candidati da nome canonico, alias e codice fornitore.
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Candidati identità + metadati esatti di cap/pre-filtro.
 
     Il codice è sempre ambito fornitore: senza ``supplier_id`` lo stesso
     codice di fornitori diversi produce candidati distinti, mai un unico
-    prodotto fuso. Gli alias rifiutati/superseded non fanno trovare nulla.
+    prodotto fuso. Gli alias rifiutati/superseded/scaduti/futuri non fanno
+    trovare nulla e sono esclusi già nel pre-filtro SQL, così non occupano
+    il cap di scansione. ``identity_candidates_truncated`` è vero solo se
+    i candidati trovati nella scansione superano ``limit`` (esattamente
+    ``limit`` non è troncamento); un eventuale troncamento della scansione
+    SQL è dichiarato a parte in ``identity_candidate_scan_truncated``.
     """
+    limit = max(1, int(limit or 50))
+    scan_limit = max(200, min(1000, limit * 20))
+    meta: dict[str, Any] = {
+        "identity_candidate_limit": limit,
+        "identity_candidates_returned": 0,
+        "identity_candidates_total_in_scan": 0,
+        "identity_candidates_truncated": False,
+        "identity_candidate_scan_limit": scan_limit,
+        "identity_candidate_scan_truncated": False,
+        "identity_candidate_prefilter": "first_token_or_exact_supplier_code",
+    }
     mode = get_product_identity_mode(db)
     if mode == "off" or not str(query or "").strip():
-        return []
+        return [], meta
     normalized_query = normalize_text(query)
     code_query = normalize_supplier_code(query)
     tokens = _query_tokens(query)
@@ -951,8 +1215,10 @@ def identity_search_candidates(
         item = {
             "product": active,
             "product_id": active.id,
-            "product_uuid": active.uuid,
+            "product_uuid": canonical_uuid(active.uuid),
             "canonical_name": active.nome_canonico,
+            "identity_state": active.identity_state,
+            "product_status": active.status,
             "rank": rank,
             "reason": reason,
             "alias": alias,
@@ -978,14 +1244,18 @@ def identity_search_candidates(
             Product.marca.ilike(pattern),
         ))
     # Tetto SQL reale anche per token comuni (acqua/olio/carta): gli esatti
-    # sono ordinati prima, poi nome stabile; niente materializzazione totale.
-    scan_limit = max(200, min(1000, int(limit or 50) * 20))
+    # e i confermati sono ordinati prima, poi nome stabile; +1 riga per
+    # dichiarare esattamente se la scansione è stata troncata.
     product_stmt = product_stmt.order_by(
         case((Product.nome_normalizzato == normalized_query, 0), else_=1),
+        case((Product.identity_state == "confirmed", 0), else_=1),
         Product.nome_normalizzato,
         Product.id,
-    ).limit(scan_limit)
+    ).limit(scan_limit + 1)
     products = db.scalars(product_stmt).all()
+    if len(products) > scan_limit:
+        meta["identity_candidate_scan_truncated"] = True
+        products = products[:scan_limit]
     for product in products:
         names = {
             normalize_text(product.nome_canonico or ""),
@@ -999,8 +1269,11 @@ def identity_search_candidates(
         elif normalized_query and any(normalized_query in name for name in names if name):
             add(product, rank=5, reason="canonical_name_partial")
 
+    today = date.today()
     alias_stmt = select(ProductAlias).where(
         ProductAlias.status.in_(("confirmed", "suggested")),
+        or_(ProductAlias.valid_from.is_(None), ProductAlias.valid_from <= today),
+        or_(ProductAlias.valid_to.is_(None), ProductAlias.valid_to >= today),
     )
     alias_clauses = []
     if first_token:
@@ -1015,10 +1288,14 @@ def identity_search_candidates(
             (ProductAlias.normalized == normalized_query, 1),
             else_=2,
         ),
+        case((ProductAlias.status == "confirmed", 0), else_=1),
         ProductAlias.normalized,
         ProductAlias.id,
-    ).limit(scan_limit)
+    ).limit(scan_limit + 1)
     aliases = db.scalars(alias_stmt).all()
+    if len(aliases) > scan_limit:
+        meta["identity_candidate_scan_truncated"] = True
+        aliases = aliases[:scan_limit]
     product_by_id = {product.id: product for product in products}
     missing_product_ids = {alias.product_id for alias in aliases} - set(product_by_id)
     if missing_product_ids:
@@ -1067,9 +1344,32 @@ def identity_search_candidates(
 
     ordered = sorted(
         candidates.values(),
-        key=lambda item: (item["rank"], normalize_text(item["canonical_name"]), item["supplier_id"] or 0),
+        key=lambda item: (
+            item["rank"],
+            0 if item.get("identity_state") == "confirmed" else 1,
+            normalize_text(item["canonical_name"] or ""),
+            item["supplier_id"] or 0,
+            item["product_id"],
+            item.get("alias_id") or 0,
+        ),
     )
-    return ordered[: max(1, limit)]
+    returned = ordered[:limit]
+    meta["identity_candidates_returned"] = len(returned)
+    meta["identity_candidates_total_in_scan"] = len(ordered)
+    meta["identity_candidates_truncated"] = len(ordered) > limit
+    return returned, meta
+
+
+def identity_search_candidates(
+    db: Session,
+    query: str,
+    *,
+    supplier_id: int | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    return identity_search_candidates_with_meta(
+        db, query, supplier_id=supplier_id, limit=limit
+    )[0]
 
 
 def resolve_identity_products_for_query(
@@ -1132,9 +1432,9 @@ def resolve_product_reference(
     by_uuid: Product | None = None
     by_id: Product | None = None
     if product_uuid not in (None, ""):
-        if not isinstance(product_uuid, str) or not product_uuid.strip():
+        if canonical_uuid(product_uuid) is None:
             return None
-        by_uuid = db.scalar(select(Product).where(Product.uuid == product_uuid.strip()))
+        by_uuid = db.scalar(select(Product).where(Product.uuid == product_uuid))
         if by_uuid is None:
             return None
     if product_id not in (None, ""):
@@ -1257,37 +1557,84 @@ def _legacy_json_setting(db: Session, key: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _active_product_map(db: Session) -> tuple[dict[int, Any], Counter]:
-    # Solo colonne leggere: il catalogo può essere grande e qui servono
-    # id/uuid/nome/stato per risolvere predecessori e chiavi stabili.
+def _product_name_index(db: Session) -> dict[str, Any]:
+    """Indice leggero prodotti per config/tracking stabili.
+
+    I conteggi nome includono attivi E archiviati (identità risolte dai
+    predecessori merged): un archiviato omonimo filtrato dal catalogo non
+    sblocca mai il fallback per nome sull'attivo.
+    """
     rows = db.execute(
-        select(Product.id, Product.uuid, Product.nome_canonico, Product.status, Product.merged_into_id)
-        .where(Product.status.in_(("active", "merged")))
+        select(
+            Product.id, Product.uuid, Product.nome_canonico, Product.status,
+            Product.merged_into_id, Product.identity_state,
+        )
     ).all()
     by_id = {
         int(pid): SimpleNamespace(
             id=int(pid), uuid=uuid_value, nome_canonico=name, status=status,
-            merged_into_id=merged_into_id,
+            merged_into_id=merged_into_id, identity_state=identity_state,
         )
-        for pid, uuid_value, name, status, merged_into_id in rows
+        for pid, uuid_value, name, status, merged_into_id, identity_state in rows
     }
-    active_by_id: dict[int, Any] = {}
-    for product in by_id.values():
+
+    def resolved(product):
         seen: set[int] = set()
         current = product
         while current is not None and current.status == "merged" and current.merged_into_id:
             if current.id in seen:
-                current = None
-                break
+                return None
             seen.add(current.id)
             current = by_id.get(int(current.merged_into_id))
-        if current is not None and current.status == "active":
-            active_by_id[product.id] = current
-    canonical_counts = Counter(
-        normalize_text(product.nome_canonico or "")
-        for product in by_id.values() if product.status == "active"
-    )
-    return active_by_id, canonical_counts
+        return current
+
+    active_by_id: dict[int, Any] = {}
+    resolved_by_id: dict[int, Any] = {}
+    resolved_by_uuid: dict[str, Any] = {}
+    name_products: dict[str, dict[int, Any]] = defaultdict(dict)
+    for product in by_id.values():
+        target = resolved(product)
+        if target is None:
+            continue
+        resolved_by_id[product.id] = target
+        if product.uuid:
+            resolved_by_uuid[str(product.uuid)] = target
+        if target.status == "active":
+            active_by_id[product.id] = target
+        if target.status in {"active", "archived"}:
+            normalized = normalize_text(target.nome_canonico or "")
+            if normalized:
+                name_products[normalized][target.id] = target
+    canonical_counts = Counter({
+        name: len(products) for name, products in name_products.items()
+    })
+    return {
+        "active_by_id": active_by_id,
+        "resolved_by_id": resolved_by_id,
+        "resolved_by_uuid": resolved_by_uuid,
+        "name_products": dict(name_products),
+        "canonical_counts": canonical_counts,
+    }
+
+
+def _active_product_map(db: Session) -> tuple[dict[int, Any], Counter]:
+    index = _product_name_index(db)
+    return index["active_by_id"], index["canonical_counts"]
+
+
+def _explicit_legacy_owner(value: Any, index: dict[str, Any]):
+    """(ha_riferimento_esplicito, prodotto_risolto_o_None)."""
+    if not isinstance(value, dict):
+        return False, None
+    explicit_uuid = value.get("product_uuid")
+    explicit_id = value.get("product_id")
+    if explicit_uuid not in (None, ""):
+        return True, index["resolved_by_uuid"].get(str(explicit_uuid))
+    if explicit_id not in (None, ""):
+        if isinstance(explicit_id, bool) or not isinstance(explicit_id, int):
+            return True, None
+        return True, index["resolved_by_id"].get(int(explicit_id))
+    return False, None
 
 
 def _normalized_key_index(out: dict[str, Any]) -> dict[str, set[str]]:
@@ -1314,7 +1661,53 @@ def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[
     out = _ConfigDict({str(key): value for key, value in configs.items() if isinstance(value, dict)})
     out.stable_included = bool(include_stable)
     if include_stable:
-        active_by_id, canonical_counts = _active_product_map(db)
+        index = _product_name_index(db)
+        active_by_id, canonical_counts = index["active_by_id"], index["canonical_counts"]
+        # Fallback legacy per nome solo se univoco su attivi+archiviati.
+        # Riga con riferimento esplicito ignoto/archiviato/incoerente: mai
+        # eredità sull'attivo omonimo.
+        for key in list(out):
+            value = out[key]
+            if key.startswith("product:"):
+                owner = index["resolved_by_uuid"].get(key.removeprefix("product:"))
+                if owner is None or owner.status != "active":
+                    out.pop(key, None)
+                continue
+            normalized_key = normalize_text(key)
+            has_explicit, owner = _explicit_legacy_owner(value, index)
+            if has_explicit:
+                if (
+                    owner is None or owner.status != "active"
+                    or normalized_key != normalize_text(owner.nome_canonico or "")
+                    or set(index["name_products"].get(normalized_key, {})) != {owner.id}
+                ):
+                    out.pop(key, None)
+                    continue
+            else:
+                candidates = index["name_products"].get(normalized_key, {})
+                if len(candidates) > 1:
+                    out.pop(key, None)
+                    continue
+                if len(candidates) == 1:
+                    owner = next(iter(candidates.values()))
+                    if owner.status != "active":
+                        out.pop(key, None)
+                        continue
+                else:
+                    owner = None
+            annotated = dict(value)
+            if owner is not None:
+                annotated.update({
+                    "product_id": owner.id, "product_uuid": owner.uuid,
+                    "name_key_unique": True, "name_fallback": "legacy_unique",
+                })
+                out[key] = annotated
+                stable_key = f"product:{owner.uuid}" if owner.uuid else None
+                if stable_key and stable_key not in out:
+                    out[stable_key] = annotated
+            else:
+                annotated.update({"name_key_unique": False, "name_fallback": "legacy_declared"})
+                out[key] = annotated
         rows = []
         for config in db.scalars(select(ProductConfig)).all():
             product = active_by_id.get(config.product_id)
@@ -1325,6 +1718,9 @@ def stable_product_configs(db: Session, *, include_stable: bool = True) -> dict[
         for _is_predecessor, config, product in sorted(rows, key=lambda item: not item[0]):
             payload = config_payload(config, product)
             payload["product_id"] = product.id
+            payload["name_key_unique"] = canonical_counts.get(
+                normalize_text(product.nome_canonico or ""), 0
+            ) == 1
             out[payload["stable_key"]] = payload
             canonical_normalized = normalize_text(product.nome_canonico or "")
             source = config.source_name_legacy
@@ -1353,7 +1749,31 @@ def stable_product_tracking(db: Session, *, include_stable: bool = True) -> dict
     out: dict[str, Any] = dict(_legacy_json_setting(db, "product_tracking"))
     if not include_stable:
         return out
-    active_by_id, canonical_counts = _active_product_map(db)
+    index = _product_name_index(db)
+    active_by_id, canonical_counts = index["active_by_id"], index["canonical_counts"]
+    for key in list(out):
+        value = out[key]
+        key = str(key)
+        if key.startswith("product:"):
+            owner = index["resolved_by_uuid"].get(key.removeprefix("product:"))
+            if owner is None or owner.status != "active":
+                out.pop(key, None)
+            continue
+        normalized_key = normalize_text(key)
+        has_explicit, owner = _explicit_legacy_owner(value, index)
+        if has_explicit:
+            if (
+                owner is None or owner.status != "active"
+                or normalized_key != normalize_text(owner.nome_canonico or "")
+                or set(index["name_products"].get(normalized_key, {})) != {owner.id}
+            ):
+                out.pop(key, None)
+            continue
+        candidates = index["name_products"].get(normalized_key, {})
+        if len(candidates) > 1:
+            out.pop(key, None)
+        elif len(candidates) == 1 and next(iter(candidates.values())).status != "active":
+            out.pop(key, None)
     rows = []
     for item in db.scalars(select(ProductTracking)).all():
         product = active_by_id.get(item.product_id)
@@ -1364,6 +1784,9 @@ def stable_product_tracking(db: Session, *, include_stable: bool = True) -> dict
     for _is_predecessor, item, product in sorted(rows, key=lambda item: not item[0]):
         payload = tracking_payload(item, product)
         payload["product_id"] = product.id
+        payload["name_key_unique"] = canonical_counts.get(
+            normalize_text(product.nome_canonico or ""), 0
+        ) == 1
         out[payload["stable_key"]] = payload
         canonical_normalized = normalize_text(product.nome_canonico or "")
         source = item.source_name_legacy
@@ -1401,13 +1824,41 @@ def config_for_product_or_row(
         stable_key = f"product:{active.uuid}" if canonical_uuid(active.uuid) else None
         if stable_key and isinstance(configs.get(stable_key), dict):
             return configs[stable_key]
-        if getattr(configs, "stable_included", False):
-            # Snapshot stabile già completo: niente query per riga.
-            return None
-        if db is not None:
+        if not getattr(configs, "stable_included", False) and db is not None:
             config = db.get(ProductConfig, active.id)
             if config is not None:
                 return config_payload(config, active)
+        # Fallback legacy in `on`: solo chiave nome/descrizione univoca o
+        # dichiarata. Lo snapshot stable_included è già potato da omonimi
+        # attivi/archiviati e riferimenti ignoti; un dict manuale viene
+        # verificato sul DB una volta per chiamata.
+        for name in dict.fromkeys(
+            value for value in (active.nome_canonico, description) if value
+        ):
+            value = configs.get(name)
+            if not isinstance(value, dict):
+                index = getattr(configs, "normalized_index", None)
+                if isinstance(index, dict):
+                    value = index.get(normalize_text(name))
+            if not isinstance(value, dict):
+                continue
+            if value.get("product_uuid") and str(value["product_uuid"]) != str(active.uuid):
+                continue
+            if value.get("product_id") is not None and value.get("product_id") != active.id:
+                continue
+            if (
+                getattr(configs, "stable_included", False)
+                or value.get("name_key_unique")
+                or value.get("name_fallback") in {"legacy_unique", "legacy_declared"}
+                or value.get("product_uuid") == active.uuid
+                or value.get("product_id") == active.id
+            ):
+                return value
+            if db is not None and normalize_text(name) == normalize_text(active.nome_canonico or ""):
+                index = _product_name_index(db)
+                candidates = index["name_products"].get(normalize_text(name), {})
+                if set(candidates) == {active.id}:
+                    return {**value, "name_key_unique": True, "name_fallback": "legacy_unique"}
         return None
     names: list[str] = []
     if product is not None and product.nome_canonico:
@@ -1464,7 +1915,7 @@ def central_identity_contract(
         and str(payload.get("canonical_name") or "").strip()
     )
     candidate_uuid = (
-        canonical_uuid(payload.get("product_uuid"))
+        canonical_uuid(payload.get("candidate_product_uuid") or payload.get("product_uuid"))
         if not applied and payload.get("product_status") == "active"
         else None
     )
@@ -1476,7 +1927,9 @@ def central_identity_contract(
         "product_uuid": payload.get("product_uuid") if applied else None,
         "candidate_product_uuid": candidate_uuid,
         "canonical_name": payload.get("canonical_name") if applied else row.descrizione_originale,
-        "candidate_canonical_name": payload.get("canonical_name") if candidate_uuid else None,
+        "candidate_canonical_name": (
+            payload.get("candidate_canonical_name") or payload.get("canonical_name")
+        ) if candidate_uuid else None,
         "fallback_name": row.descrizione_originale,
         "identity_state": payload.get("identity_state"),
         "product_status": payload.get("product_status"),
@@ -1531,9 +1984,12 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
     ).all()
     # Predecessore merged -> successore attivo, con sole colonne leggere.
     product_map = {
-        int(pid): SimpleNamespace(id=int(pid), uuid=uuid_value, status=status, merged_into_id=merged_into_id)
-        for pid, uuid_value, status, merged_into_id in db.execute(
-            select(Product.id, Product.uuid, Product.status, Product.merged_into_id)
+        int(pid): SimpleNamespace(
+            id=int(pid), uuid=uuid_value, status=status,
+            merged_into_id=merged_into_id, identity_state=identity_state,
+        )
+        for pid, uuid_value, status, merged_into_id, identity_state in db.execute(
+            select(Product.id, Product.uuid, Product.status, Product.merged_into_id, Product.identity_state)
         ).all()
     }
 
@@ -1570,9 +2026,18 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             state = status
         else:
             state = "unknown"
-        usable = product_status == "active" and canonical_uuid(product_uuid) is not None
-        if state in RELIABLE_MATCH_STATUSES and not usable:
-            state = "archived" if product_status == "archived" else "unknown"
+        identity_state = str(getattr(resolved, "identity_state", "") or "") or None
+        usable = (
+            product_status == "active" and identity_state == "confirmed"
+            and canonical_uuid(product_uuid) is not None
+        )
+        if state in RELIABLE_MATCH_STATUSES | {"suggested"} and not usable:
+            if product_status == "archived":
+                state = "archived"
+            elif product_status == "active" and identity_state in {"provisional", "legacy"}:
+                state = identity_state
+            elif state in RELIABLE_MATCH_STATUSES:
+                state = "unknown"
         # Fotografia "se fosse on": suggested/auto_high in shadow non è incluso.
         included = bool(status in RELIABLE_MATCH_STATUSES and usable)
         reason = None
@@ -1583,6 +2048,8 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
                 "rejected": "identity_rejected",
                 "legacy_unknown": "identity_legacy_unknown",
                 "archived": "identity_archived",
+                "provisional": "identity_provisional",
+                "legacy": "identity_legacy_not_confirmed",
             }.get(state, "identity_unknown")
         # Aggregati SQL già risolti verso il successore attivo.
         entries.append({
@@ -1712,17 +2179,35 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
         ).select_from(ProductAlias)
     ).one()
     (
-        alias_with_code, alias_expired, alias_future, alias_future_and_expired,
-        alias_valid, alias_valid_confirmed, alias_valid_suggested, alias_invalid_status,
+        alias_with_code, alias_expired_all, alias_future_all, alias_future_and_expired_all,
+        alias_valid, alias_valid_confirmed, alias_valid_suggested, alias_rejected_superseded,
         eligible_expired, eligible_future, eligible_future_and_expired,
     ) = [int(value or 0) for value in alias_validity_row]
-    alias_by_status_and_validity: dict[str, int] = {}
-    for alias_status, valid_from, valid_to in db.execute(
-        select(ProductAlias.status, ProductAlias.valid_from, ProductAlias.valid_to)
-    ).all():
-        probe = SimpleNamespace(status=alias_status, valid_from=valid_from, valid_to=valid_to)
-        key = f"{alias_status}|{_alias_validity_state(probe, today)}"  # type: ignore[arg-type]
-        alias_by_status_and_validity[key] = alias_by_status_and_validity.get(key, 0) + 1
+    alias_invalid_status = alias_total - sum(
+        int(alias_by_status.get(status, 0))
+        for status in ("confirmed", "suggested", "rejected", "superseded")
+    )
+    # Aggregato SQL per stato/validità: niente materializzazione di tutti
+    # gli alias in Python per la diagnostica.
+    validity_expr = case(
+        (ProductAlias.status == "rejected", "rejected"),
+        (ProductAlias.status == "superseded", "superseded"),
+        (ProductAlias.status.notin_(("confirmed", "suggested")), "invalid_status"),
+        (and_(
+            ProductAlias.valid_from.is_not(None), ProductAlias.valid_from > today,
+            ProductAlias.valid_to.is_not(None), ProductAlias.valid_to < today,
+        ), "future_and_expired"),
+        (and_(ProductAlias.valid_from.is_not(None), ProductAlias.valid_from > today), "future"),
+        (and_(ProductAlias.valid_to.is_not(None), ProductAlias.valid_to < today), "expired"),
+        else_="valid",
+    )
+    alias_by_status_and_validity = {
+        f"{alias_status}|{validity}": int(count)
+        for alias_status, validity, count in db.execute(
+            select(ProductAlias.status, validity_expr, func.count())
+            .group_by(ProductAlias.status, validity_expr)
+        ).all()
+    }
     alias_by_validity_state = {
         "valid": alias_valid,
         "expired": eligible_expired - eligible_future_and_expired,
@@ -1777,13 +2262,32 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             func.coalesce(func.sum(ProductReviewItem.impact_spend_eur), 0),
         ).where(ProductReviewItem.status.in_(("open", "snoozed")))
     ).one()
-    decisions_total = int(db.scalar(select(func.count()).select_from(ProductMatchDecision)) or 0)
-    decisions_automatic = int(db.scalar(
-        select(func.count()).select_from(ProductMatchDecision).where(ProductMatchDecision.actor.in_(("system", "migration")))
-    ) or 0)
+    decisions_by_actor = {
+        str(actor or "non_indicato"): int(count)
+        for actor, count in db.execute(
+            select(ProductMatchDecision.actor, func.count()).group_by(ProductMatchDecision.actor)
+        ).all()
+    }
+    decisions_total = sum(decisions_by_actor.values())
+    decisions_automatic = sum(
+        decisions_by_actor.get(actor, 0) for actor in ("system", "migration", "matcher", "auto", "automatic")
+    )
+    decisions_unknown_actor = sum(
+        count for actor, count in decisions_by_actor.items()
+        if actor in {"", "non_indicato", "unknown", "ai", "agent"}
+    )
+    decisions_human = decisions_total - decisions_automatic - decisions_unknown_actor
+    undo_condition = or_(
+        ProductMatchDecision.action == "undo",
+        ProductMatchDecision.undo_of_id.is_not(None),
+    )
     decisions_undo = int(db.scalar(
+        select(func.count()).select_from(ProductMatchDecision).where(undo_condition)
+    ) or 0)
+    decisions_undo_automatic = int(db.scalar(
         select(func.count()).select_from(ProductMatchDecision).where(
-            or_(ProductMatchDecision.action == "undo", ProductMatchDecision.undo_of_id.is_not(None))
+            undo_condition,
+            ProductMatchDecision.actor.in_(("system", "migration", "matcher", "auto", "automatic")),
         )
     ) or 0)
     config_count = int(db.scalar(select(func.count()).select_from(ProductConfig)) or 0)
@@ -1797,9 +2301,19 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             "by_status": alias_by_status,
             "by_scope": alias_by_scope,
             "with_supplier_code": alias_with_code,
-            "expired": alias_expired,
-            "future": alias_future,
-            "future_and_expired": alias_future_and_expired,
+            # Date su tutti gli stati: future_and_expired è incluso sia in
+            # expired sia in future (sovrapposizione dichiarata); la
+            # partizione senza doppi conteggi è by_validity_state.
+            "expired": alias_expired_all,
+            "future": alias_future_all,
+            "future_and_expired": alias_future_and_expired_all,
+            "expired_confirmed_suggested": alias_by_validity_state.get("expired", 0),
+            "future_confirmed_suggested": alias_by_validity_state.get("future", 0),
+            "future_and_expired_confirmed_suggested": eligible_future_and_expired,
+            "expired_all_statuses": alias_expired_all,
+            "future_all_statuses": alias_future_all,
+            "future_and_expired_all_statuses": alias_future_and_expired_all,
+            "rejected_superseded": alias_rejected_superseded,
             "valid": alias_valid,
             "valid_confirmed": alias_valid_confirmed,
             "valid_suggested": alias_valid_suggested,
@@ -1823,9 +2337,16 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
         },
         "decisions": {
             "total": decisions_total,
-            "human": decisions_total - decisions_automatic,
+            "human": decisions_human,
             "automatic": decisions_automatic,
+            "unknown_actor": decisions_unknown_actor,
+            "by_actor": decisions_by_actor,
+            # Undo è un sottoinsieme di umane/automatiche, non un terzo
+            # gruppo da sommare al totale.
             "undo": decisions_undo,
+            "undo_automatic": decisions_undo_automatic,
+            "undo_human_or_unknown": decisions_undo - decisions_undo_automatic,
+            "undo_is_subset": True,
         },
         "configs": config_count,
         "tracking": tracking_count,

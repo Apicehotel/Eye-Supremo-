@@ -113,7 +113,29 @@ def load_local_invoices(db: Session, supplier_name: str) -> list[dict]:
             "supplier_id": inv.supplier_id, "supplier_name": inv.supplier.ragione_sociale if inv.supplier else supplier_name,
             "taxable": finite_float(inv.imponibile) or 0, "vat": finite_float(inv.iva) or 0, "total": finite_float(inv.totale) or 0,
             "source_filename": inv.file_originale, "rows": rows, "source": "local",
+            # Provenienza impostata solo dal codice locale: mai dal payload.
+            "identity_provenance": "local_code",
         })
+    return out
+
+
+def _sanitize_external_rows(rows) -> list[dict]:
+    """Righe cache/centrale: via autodichiarazioni di identità locale.
+
+    Resta solo il contratto ``product_identity`` (validato a valle) e i
+    campi descrittivi/codice: ``identity``/``identity_source``/UUID
+    dichiarati dal payload non sono provenienza e non devono mai essere
+    trattati come identità locale autorevole.
+    """
+    out: list[dict] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        clean = {
+            key: value for key, value in row.items()
+            if key not in {"identity", "identity_source", "identity_provenance", "product_uuid", "candidate_product_uuid", "canonical_name"}
+        }
+        out.append(clean)
     return out
 
 
@@ -140,8 +162,9 @@ def load_cached_invoices(db: Session, supplier_name: str) -> list[dict]:
             "total": finite_float(record.total) or 0,
             "source_filename": payload.get("source_filename"),
             "supplier_name": record.supplier_name,
-            "rows": payload.get("rows") or [],
+            "rows": _sanitize_external_rows(payload.get("rows") or []),
             "source": "cache",
+            "identity_provenance": "cache_contract",
         })
     return invoices
 
@@ -175,7 +198,8 @@ async def collect_invoices(db: Session, supplier_name: str) -> list[dict]:
             rows = (detail or {}).get("rows") or []
             if not rows:
                 return
-            inv["rows"] = rows
+            inv["rows"] = _sanitize_external_rows(rows)
+            inv["identity_provenance"] = "central_contract"
             for field in ("taxable", "vat"):
                 if inv.get(field) is None and detail.get(field) is not None:
                     inv[field] = detail[field]
@@ -185,7 +209,7 @@ async def collect_invoices(db: Session, supplier_name: str) -> list[dict]:
                     payload = json.loads(record.payload_json or "{}")
                 except (TypeError, ValueError):
                     payload = {}
-                payload.update({k: v for k, v in detail.items() if k in ("rows", "taxable", "vat")})
+                payload.update({k: (_sanitize_external_rows(v) if k == "rows" else v) for k, v in detail.items() if k in ("rows", "taxable", "vat")})
                 record.payload_json = json.dumps(payload, default=str)
 
         # Tempo massimo: le righe non scaricate ora si completano alla prossima apertura (restano in cache).
@@ -212,61 +236,128 @@ def _order_identity(row: dict, invoice: dict, mode: str) -> dict | None:
         local_supplier_id is not None and identity_supplier_id is not None
         and str(local_supplier_id) != str(identity_supplier_id)
     )
+    # Trust boundary: la provenienza è solo quella impostata dal codice
+    # che ha caricato la fattura (``identity_provenance``/``source`` della
+    # fattura). ``identity_source``/``identity.source`` autodichiarati in
+    # una riga cache/centrale non valgono nulla: quelle righe passano solo
+    # dal validatore del contratto centrale.
+    provenance = invoice.get("identity_provenance")
     local_authoritative = bool(
-        invoice.get("source") in (None, "local")
-        or row.get("identity_source") == "local_authoritative"
-        or (identity or {}).get("source") == "local_authoritative"
+        provenance == "local_code"
+        or (provenance is None and invoice.get("source") in (None, "local"))
     )
     if identity and local_authoritative and identity.get("mode") in {"shadow", "on"}:
         # Identità locale autorevole: dict cache/centrale senza contratto
-        # non è mai economico. In on serve stato applicato attivo coerente.
-        reliable = bool(
-            mode == "on" and identity.get("reliable") is True
-            and identity.get("state") in {"confirmed", "auto_high"}
-            and identity.get("match_status", identity.get("state")) == identity.get("state")
+        # non è mai economico. Servono UUID canonico, prodotto attivo e
+        # ``identity_state=confirmed`` esplicito: provisional/legacy (o
+        # stato identità assente) non sono mai affidabili/would-be finché
+        # il prodotto non è confermato. Un UUID bogus non crea mai un
+        # gruppo economico né un candidato raggruppabile.
+        product_uuid = canonical_uuid(identity.get("product_uuid"))
+        candidate_uuid = canonical_uuid(identity.get("candidate_product_uuid"))
+        identity_state = identity.get("identity_state")
+        state = str(identity.get("state") or "unknown")
+        canonical_name = identity.get("canonical_name")
+        candidate_name = identity.get("candidate_canonical_name") or canonical_name
+        applied_shape = bool(
+            state in {"confirmed", "auto_high"}
+            and identity.get("match_status") == state
             and identity.get("product_status") == "active"
-            and identity.get("identity_state", "confirmed") == "confirmed"
-            and bool(identity.get("product_uuid"))
-            and str(identity.get("product_uuid")) != "00000000-0000-0000-0000-000000000000"
-            and isinstance(identity.get("canonical_name"), str)
-            and bool(identity["canonical_name"].strip())
+            and identity_state == "confirmed"
+            and product_uuid is not None
+            and isinstance(canonical_name, str) and bool(canonical_name.strip())
+            and not supplier_id_conflict
         )
+        suggested_shape = bool(
+            state == "suggested"
+            and (identity.get("band") == "auto_high" or identity.get("match_band") == "auto_high")
+            and identity.get("product_status") == "active"
+            and identity_state == "confirmed"
+            and candidate_uuid is not None
+            and isinstance(candidate_name, str) and bool(candidate_name.strip())
+            and not supplier_id_conflict
+        )
+        declared = bool(
+            identity.get("reliable") is True
+            or identity.get("would_be_reliable") is True
+            or identity.get("would_include_in_on") is True
+        )
+        reliable = bool(mode == "on" and applied_shape and identity.get("reliable") is True)
+        would_be = bool(declared and (applied_shape or suggested_shape))
+        would_include = bool(applied_shape and declared)
+        if identity_state in {"provisional", "legacy"} and state in {"confirmed", "auto_high", "suggested"}:
+            state = "provisional" if identity_state == "provisional" else "legacy"
         result = {
             **identity,
+            "state": state,
+            "identity_state": identity_state,
             "reliable": reliable,
-            "would_be_reliable": bool(identity.get("would_be_reliable") or reliable),
-            "would_include_in_on": bool(identity.get("would_include_in_on") and (reliable or mode == "shadow")),
+            "would_be_reliable": would_be,
+            "would_include_in_on": would_include,
+            "exclusion_reason": identity.get("exclusion_reason") if (reliable or would_include) else (
+                "identity_provisional" if identity_state == "provisional"
+                else "identity_legacy_not_confirmed" if identity_state == "legacy"
+                else identity.get("exclusion_reason") or f"identity_{state}"
+            ),
+            "product_uuid": product_uuid,
+            "candidate_product_uuid": candidate_uuid,
+            "canonical_name": canonical_name.strip() if isinstance(canonical_name, str) and canonical_name.strip() else None,
+            "candidate_canonical_name": candidate_name.strip() if isinstance(candidate_name, str) and candidate_name.strip() else None,
             "supplier_id": supplier_id,
             "supplier_name": invoice.get("supplier_name") or identity.get("supplier_name"),
             "supplier_code": identity.get("supplier_code") or code,
             "supplier_code_normalized": identity.get("supplier_code_normalized") or row.get("supplier_code_normalized") or normalize_supplier_code(code),
+            "source": "local_authoritative",
         }
     else:
         validated = validate_central_identity_contract(contract)
+        contract_reliable = bool(validated["reliable"])
         result = {
             **identity_mode_semantics(mode),
             **validated,
-            "reliable": validated["reliable"] if mode == "on" else False,
-            "would_be_reliable": validated["reliable"],
-            "would_include_in_on": validated["reliable"],
-            "product_id": row.get("product_id") if validated["reliable"] else None,
-            "candidate_product_id": contract.get("candidate_product_id"),
+            # In shadow un contratto affidabile/would-be è solo preview
+            # dichiarata; in on vale solo il contratto mode=on validato.
+            "reliable": contract_reliable if mode == "on" else False,
+            "would_be_reliable": bool(contract_reliable or validated["would_be_reliable"]),
+            "would_include_in_on": bool(contract_reliable or (mode == "shadow" and validated["would_include_in_on"])),
+            "product_id": row.get("product_id") if contract_reliable and mode == "on" else None,
+            "candidate_product_id": contract.get("candidate_product_id") if type(contract.get("candidate_product_id")) is int and contract["candidate_product_id"] > 0 else None,
             "supplier_id": supplier_id,
             "supplier_name": invoice.get("supplier_name"),
             "supplier_code": code,
             "supplier_code_normalized": row.get("supplier_code_normalized") or validated.get("supplier_code_normalized") or normalize_supplier_code(code),
             "source": invoice.get("source") or "central",
         }
+        if contract.get("identity_state") in {"provisional", "legacy"}:
+            result["state"] = "provisional" if contract["identity_state"] == "provisional" else "legacy"
+            result["reliable"] = False
+            result["would_be_reliable"] = False
+            result["would_include_in_on"] = False
+            result["product_uuid"] = None
+            result["canonical_name"] = None
+            result["exclusion_reason"] = (
+                "identity_provisional" if contract["identity_state"] == "provisional"
+                else "identity_legacy_not_confirmed"
+            )
+        if supplier_id_conflict:
+            result["reliable"] = False
+            result["would_be_reliable"] = False
+            result["would_include_in_on"] = False
+            result["product_uuid"] = None
+            result["product_id"] = None
+            result["canonical_name"] = None
     if supplier_id_conflict:
         result["supplier_id_conflict"] = True
     # Candidato e prodotto affidabile sono campi distinti: un suggerito non
     # deve esporre product_uuid/product_id come se fosse già applicato.
     state = str(result.get("state") or "unknown")
-    raw_uuid = result.get("product_uuid")
-    candidate_uuid = result.get("candidate_product_uuid") or (raw_uuid if state == "suggested" else None)
+    raw_uuid = canonical_uuid(result.get("product_uuid"))
+    candidate_uuid = canonical_uuid(result.get("candidate_product_uuid")) or (raw_uuid if state == "suggested" else None)
     would_be = bool(result.get("would_be_reliable"))
     result["candidate_product_uuid"] = candidate_uuid
     result["proposed_product_uuid"] = raw_uuid if (result.get("reliable") or would_be) else candidate_uuid
+    if result.get("reliable") or would_be:
+        result["product_uuid"] = raw_uuid
     if not (result.get("reliable") or would_be):
         if state == "suggested":
             result["candidate_product_id"] = result.get("candidate_product_id") or result.get("product_id")
@@ -301,14 +392,14 @@ def _order_key(description: str, identity: dict | None, invoice: dict, mode: str
     proposed = legacy
     if identity:
         state = str(identity.get("state") or "unknown")
-        reliable_uuid = identity.get("product_uuid") if identity.get("reliable") else None
-        proposed_uuid = identity.get("proposed_product_uuid") or identity.get("product_uuid")
+        reliable_uuid = canonical_uuid(identity.get("product_uuid")) if identity.get("reliable") else None
+        proposed_uuid = canonical_uuid(identity.get("proposed_product_uuid")) or canonical_uuid(identity.get("product_uuid"))
         if reliable_uuid:
             proposed = f"product:{reliable_uuid}"
         elif mode == "shadow" and identity.get("would_be_reliable") and proposed_uuid:
             proposed = f"product:{proposed_uuid}"
         elif state == "suggested":
-            candidate = identity.get("candidate_product_uuid") or proposed_uuid
+            candidate = canonical_uuid(identity.get("candidate_product_uuid")) or proposed_uuid
             if candidate and identity.get("supplier_code_normalized"):
                 proposed = (
                     f"supplier-code:{_supplier_key(identity, invoice)}:"
@@ -331,7 +422,7 @@ def _order_key(description: str, identity: dict | None, invoice: dict, mode: str
             # unknown/legacy_unknown/superseded/rejected/conflict/archived e
             # confermati non applicabili (archiviato/senza UUID): niente
             # fusione per codice, separazione per stato/candidato.
-            proposed = f"{legacy}:{state}:{identity.get('candidate_product_uuid') or proposed_uuid or ''}"
+            proposed = f"{legacy}:{state}:{canonical_uuid(identity.get('candidate_product_uuid')) or proposed_uuid or ''}"
         else:
             proposed = f"{legacy}:unknown"
     return (proposed if mode == "on" else legacy), proposed
@@ -351,10 +442,12 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         identity = item.get("identity") or {}
         state = identity.get("state") or "unknown"
         states[state] = states.get(state, 0) + 1
-        if identity.get("candidate_product_uuid"):
-            candidate_uuids.add(identity["candidate_product_uuid"])
-        if identity.get("reliable") and identity.get("product_uuid") and state in {"confirmed", "auto_high"}:
-            uuids.add(identity["product_uuid"])
+        candidate_uuid = canonical_uuid(identity.get("candidate_product_uuid"))
+        if candidate_uuid:
+            candidate_uuids.add(candidate_uuid)
+        product_uuid = canonical_uuid(identity.get("product_uuid"))
+        if identity.get("reliable") and product_uuid and state in {"confirmed", "auto_high"}:
+            uuids.add(product_uuid)
             if identity.get("canonical_name"):
                 canonical_names.add(identity["canonical_name"])
             if identity.get("product_id"):
@@ -362,10 +455,23 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         else:
             all_reliable = False
     # confirmed + auto_high sullo stesso UUID è affidabile coerente, non
-    # "mixed" con UUID azzerato.
+    # "mixed" con UUID azzerato. In shadow è preview coerente dichiarata.
     reliable_coherent = bool(all_reliable and len(uuids) == 1)
+    would_uuids = {
+        (item.get("identity") or {}).get("product_uuid")
+        or (item.get("identity") or {}).get("candidate_product_uuid")
+        for item in items
+        if (item.get("identity") or {}).get("would_include_in_on")
+    }
+    would_coherent = bool(
+        items and len(would_uuids) == 1
+        and all((item.get("identity") or {}).get("would_include_in_on") for item in items)
+    )
     if reliable_coherent:
         state = "mixed_reliable" if len(states) > 1 else next(iter(states))
+        mixed = False
+    elif mode == "shadow" and would_coherent:
+        state = "mixed_preview" if len(states) > 1 else next(iter(states))
         mixed = False
     else:
         mixed = len(states) > 1 or len(uuids) > 1
@@ -378,13 +484,28 @@ def _group_identity(items: list[dict], mode: str) -> dict | None:
         "mixed": mixed,
         "mixed_reliable": bool(reliable_coherent and len(states) > 1),
         "reliable": reliable_coherent,
-        "needs_review_rows": sum(count for state_name, count in states.items() if state_name not in {"confirmed", "auto_high"}),
+        "would_be_reliable": bool(items) and all((item.get("identity") or {}).get("would_be_reliable") for item in items),
+        "would_include_in_on": would_coherent,
+        # auto_high applicato in on / preview coerente in shadow non è da
+        # verificare; auto_high proposto/suggerito e unknown sì.
+        "needs_review_rows": sum(
+            1 for item in items
+            if not (
+                (mode == "on" and (item.get("identity") or {}).get("reliable"))
+                or (mode == "shadow" and (item.get("identity") or {}).get("would_include_in_on"))
+            )
+        ),
         "product_id": next(iter(product_ids)) if len(product_ids) == 1 and reliable_coherent else None,
         "product_uuid": next(iter(uuids)) if reliable_coherent else None,
         "candidate_product_uuid": next(iter(candidate_uuids)) if len(candidate_uuids) == 1 else None,
         "candidate_product_uuids": sorted(candidate_uuids),
         "canonical_name": next(iter(canonical_names)) if len(canonical_names) == 1 and reliable_coherent else None,
-        "identity_state": None,
+        "identity_state": (
+            next(iter(identity_states)) if len(identity_states := {
+                (item.get("identity") or {}).get("identity_state")
+                for item in items if (item.get("identity") or {}).get("identity_state")
+            }) == 1 else None
+        ),
         "supplier_codes": sorted({item.get("code") for item in items if item.get("code")}),
         "source_descriptions": sorted({item.get("article") for item in items if item.get("article")}),
         "proposed_key": proposed_keys[0] if len(proposed_keys) == 1 else None,
@@ -434,16 +555,32 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
         product_rows = 0
         rows_amount = 0.0
         invoice_movements: list[dict] = []
+        register_items: list[dict] = []
+        empty_description_rows = 0
+        non_product_rows = 0
         for row in rows:
             # analysis_status è una policy di analisi, non identità: escluso
             # sempre, anche off/shadow (comportamento legacy).
             if (row.get("analysis_status") or "product") != "product":
+                non_product_rows += 1
                 continue
             product_rows += 1
             line_total = _num(row.get("line_total"))
             rows_amount += line_total
             description = str(row.get("original_description") or row.get("normalized_description") or "").strip()
             if not description:
+                # Descrizione vuota: fuori dai movimenti, ma nel registro
+                # identità come unknown dichiarato (scope completo).
+                empty_description_rows += 1
+                register_items.append({
+                    "line_total": line_total,
+                    "identity": {
+                        **identity_mode_semantics(mode),
+                        "state": "unknown", "reliable": False,
+                        "would_be_reliable": False, "would_include_in_on": False,
+                        "exclusion_reason": "empty_description",
+                    } if mode != "off" else None,
+                })
                 continue
             quantity = _num(row.get("quantity"))
             if credit_note and quantity > 0 and total < 0:
@@ -482,6 +619,7 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
             }
             movements.append(movement)
             invoice_movements.append(movement)
+            register_items.append(movement)
         taxable = invoice.get("taxable")
         vat = invoice.get("vat")
         difference = None
@@ -489,7 +627,7 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
         if taxable is not None and product_rows:
             difference = round(rows_amount - _num(taxable), 2)
             outcome = "Quadra" if abs(difference) <= _TOLERANCE else "Differenza"
-        register_identity = _group_identity(invoice_movements, mode) if invoice_movements else None
+        register_identity = _group_identity(register_items, mode) if register_items else None
         if mode == "off":
             register_identity = {**identity_mode_semantics(mode), "applied": False, "state": "legacy", "states": {}}
         elif register_identity is None:
@@ -499,16 +637,22 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
                 "exclusion_reason": "identity_no_product_rows",
             }
         identity_states = dict(register_identity.get("states") or {})
-        review_rows = int(register_identity.get("needs_review_rows") or sum(
-            count for state_name, count in identity_states.items()
-            if state_name not in {"confirmed", "auto_high"}
-        ))
+        if mode != "off" and not register_items:
+            identity_states = {"unknown": 1}
+            register_identity = {**register_identity, "states": identity_states}
+        review_rows = int(register_identity.get("needs_review_rows") or 0)
+        if mode != "off" and not register_items:
+            review_rows = 1
         register.append({
             "identity": register_identity,
             "identity_states": identity_states,
             "identity_review_rows": review_rows,
             "identity_to_review_rows": review_rows,
-            "identity_scope": "product_rows_with_description_in_movements",
+            "identity_to_review": bool(mode != "off" and review_rows),
+            "identity_scope": "all_product_rows_in_invoice_including_empty_description_non_product_excluded",
+            "identity_product_rows": product_rows,
+            "identity_empty_description_rows": empty_description_rows,
+            "identity_non_product_rows": non_product_rows,
             "invoice_date": _iso(invoice.get("invoice_date")),
             "invoice_number": invoice.get("invoice_number"),
             "type": "Nota di credito" if credit_note else "Fattura",
@@ -633,6 +777,10 @@ def build_supplier_orders(invoices: list[dict], year: int | None = None, identit
         "invoices_without_data": sum(1 for r in register if r["outcome"] == "Dati insufficienti"),
         "not_available": ["numero ordine", "data ordine", "DDT", "controlli XML"] + ([] if any(m.get("code") for m in movements) else ["codice articolo"]),
         "identity": _group_identity(movements, mode),
+        "identity_scope": "movements_with_description_only_register_covers_all_product_rows",
+        "identity_register_review_invoices": sum(
+            1 for row in register if row.get("identity_to_review")
+        ),
         "identity_mode": mode,
     }
     register.sort(key=lambda r: (r["invoice_date"] or "", r["invoice_number"] or ""))
@@ -788,6 +936,15 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
                 return entry["validity"]
             if alias.status in {"rejected", "superseded"}:
                 return alias.status
+            # Provisional/legacy: mai affidabili finché non confermati;
+            # UUID non canonico: mai gruppo economico.
+            if product is not None and product.status == "active" and alias.status in {"confirmed", "suggested"}:
+                if canonical_uuid(product.uuid) is None:
+                    return "unknown"
+                if product.identity_state in {"provisional", "legacy"}:
+                    return str(product.identity_state)
+                if product.identity_state != "confirmed":
+                    return "unknown"
             if alias.status == "confirmed" and product is not None and product.status == "active":
                 return "confirmed"
             if alias.status == "suggested" and product is not None and product.status == "active":
@@ -815,7 +972,7 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
 
         # Alias rappresentativo deterministico: confermato, suggerito, poi
         # stati negativi; codice prima della descrizione a parità.
-        rank = {"confirmed": 0, "suggested": 1, "archived": 2, "expired": 3, "future": 4, "rejected": 5, "superseded": 6, "unknown": 7}
+        rank = {"confirmed": 0, "suggested": 1, "provisional": 2, "legacy": 2, "archived": 3, "expired": 4, "future": 5, "rejected": 6, "superseded": 7, "unknown": 8}
         entries_sorted = sorted(
             entries,
             key=lambda entry: (
@@ -834,7 +991,7 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
         confirmed = state == "confirmed" and not conflict
         product = chosen["product"] if chosen else None
         alias = chosen["alias"] if chosen else None
-        candidate = product if state == "suggested" and not conflict else None
+        candidate = product if state in {"suggested", "provisional", "legacy"} and not conflict else None
         evidence_summary = [
             {
                 "side": sorted(entry["sides"]),
@@ -846,7 +1003,7 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
                 "scope_mismatch": entry["scope_mismatch"],
                 "supplier_id": entry["alias"].supplier_id,
                 "product_id": entry["product_id"],
-                "product_uuid": entry["product"].uuid if entry["product"] else None,
+                "product_uuid": canonical_uuid(entry["product"].uuid) if entry["product"] else None,
                 "product_status": entry["product"].status if entry["product"] else None,
             }
             for entry in entries
@@ -862,12 +1019,12 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
             "conflict_reasons": conflict_reasons,
             "evidence": evidence_summary,
             "product_id": product.id if confirmed and product else None,
-            "product_uuid": product.uuid if confirmed and product else None,
+            "product_uuid": canonical_uuid(product.uuid) if confirmed and product else None,
             "candidate_product_id": candidate.id if candidate else None,
-            "candidate_product_uuid": candidate.uuid if candidate else None,
+            "candidate_product_uuid": canonical_uuid(candidate.uuid) if candidate else None,
             "canonical_name": product.nome_canonico if confirmed and product else None,
             "candidate_canonical_name": candidate.nome_canonico if candidate else None,
-            "identity_state": product.identity_state if confirmed and product else None,
+            "identity_state": product.identity_state if product and not conflict else None,
             "product_status": product.status if product and not conflict else None,
             "alias_status": alias.status if alias else None,
             "alias_validity": chosen["validity"] if chosen else None,
@@ -882,7 +1039,7 @@ def sheet_identity_map(db: Session, supplier_name: str, data: dict) -> dict[str,
             "original_key_type": sheet_key_type(item),
             "internal_key": internal_key,
             "identity_key": identity_key,
-            "proposed_key": f"product:{product.uuid}" if confirmed and product and product.uuid else original_key,
+            "proposed_key": f"product:{canonical_uuid(product.uuid)}" if confirmed and product and canonical_uuid(product.uuid) else original_key,
         }
     # Compatibilità: chiave originale solo se univoca (mai in collisione).
     for original_key, keys in legacy_candidates.items():

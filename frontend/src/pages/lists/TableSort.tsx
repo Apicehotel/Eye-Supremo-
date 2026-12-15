@@ -23,5 +23,5 @@ export function ariaSort(sort: {key: SortKey; direction: SortDirection}, key: So
 
 export function SortHeader({label, sort, sortKey, onSort}: {label: string; sort: {key: SortKey; direction: SortDirection}; sortKey: SortKey; onSort: (key: SortKey) => void}) {
   const active = sort.key === sortKey;
-  return <button type="button" className="table-sort-button" aria-label={`Ordina per ${label}${active ? (sort.direction === "asc" ? ", crescente attivo" : ", decrescente attivo") : ""}`} onClick={() => onSort(sortKey)}>{label}{sortIndicator(sort, sortKey)}</button>;
+  return <button type="button" className="table-sort-button" aria-label={`Ordina per ${label}${active ? (sort.direction === "asc" ? ", attualmente crescente, attiva per decrescente" : ", attualmente decrescente, attiva per crescente") : ", solo la pagina mostrata"}`} onClick={() => onSort(sortKey)}>{label}{sortIndicator(sort, sortKey)}</button>;
 }

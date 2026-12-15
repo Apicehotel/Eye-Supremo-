@@ -95,15 +95,28 @@ della riga; `supplier_id_local`, se presente, deve essere un intero positivo
 (non booleano) e `match_score`, se presente, un numero finito tra 0 e 1.
 `would_be_reliable` è accettato solo per forme preview coerenti: `shadow`
 con match applicato `confirmed`/`auto_high`, oppure `suggested` con banda
-`auto_high` in `shadow`/`on`, sempre verso candidato attivo con nome non
-vuoto; conflitto, rifiuto, ignoto e suggerito ordinario non sono
-`would_be_reliable` e non espongono un candidato economico. Un semplice
-dizionario `identity` senza contratto validato (o senza identità locale
-autorevole marcata) non è mai prova economica per Ask, report o ordini. Qualsiasi contratto `off`/`shadow`, stale, suggerito (incluso
-`suggested`/`auto_high`), proposto non applicato, misto, con più candidati, in
-conflitto, rifiutato, sostituito, scaduto/futuro, archiviato o incoerente è non
-verificato: viene escluso e dichiarato, senza fallback economico per nome e
-senza usare `candidate_product_uuid`/`candidate_canonical_name` come identità.
+`auto_high` in `shadow`/`on`, sempre verso candidato attivo con
+`identity_state="confirmed"` e nome candidato non vuoto; conflitto, rifiuto,
+ignoto, suggerito ordinario, `provisional`/`legacy` e archiviato non sono
+would-include e non espongono un candidato economico. Semantica consumatore:
+contratto `shadow` would-be `confirmed`/`auto_high` è preview
+`would_include_in_on` solo per un consumatore `shadow`, mai economico per un
+consumatore `on`; contratto `on` affidabile è economico in `on` e preview in
+`shadow` (`reliable=false`); `suggested`/`auto_high` would-be non è mai
+would-include. Il validatore è stretto su shape dei campi noti, score numerico
+(mai stringa/bool, finito in [0,1]), UUID canonici non nil, stato/ragione
+dichiarati dal match applicato e dall'identità (mai `confirmed` dalla sola
+banda; ragioni specifiche per suggested/conflict/rejected/provisional/legacy/
+archived). Un semplice dizionario `identity` senza contratto validato, o un
+payload che si autodichiara `source="local"`/`local_authoritative`, non è mai
+prova economica per Ask, report o ordini: la provenienza locale autorevole è
+assegnata solo dal codice che legge il DB locale. Qualsiasi contratto `off`,
+stale, suggerito (incluso `suggested`/`auto_high`) ai fini economici, proposto
+non applicato, misto, con più candidati, in conflitto, rifiutato, sostituito,
+scaduto/futuro, archiviato, `provisional`/`legacy` o incoerente è non
+verificato economico: viene escluso e dichiarato, senza fallback economico
+per nome e senza usare `candidate_product_uuid`/`candidate_canonical_name`
+come identità applicata.
 
 ## Compatibilità attuale
 

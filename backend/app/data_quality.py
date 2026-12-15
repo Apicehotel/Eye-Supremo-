@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
-from sqlalchemy import case, func, select, tuple_
+from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.orm import Session
 
 from .models import (
@@ -139,7 +139,12 @@ def _aliases(db: Session) -> dict[str, Any]:
     total, confirmed, products_with_aliases = db.execute(
         select(
             func.count(ProductAlias.id),
-            func.coalesce(func.sum(case((ProductAlias.confirmed.is_(True), 1), else_=0)), 0),
+            # Status è la fonte; bool legacy conta solo se status è rimasto
+            # suggested (non sincronizzato), mai per rejected/superseded.
+            func.coalesce(func.sum(case((or_(
+                ProductAlias.status == "confirmed",
+                and_(ProductAlias.confirmed.is_(True), ProductAlias.status == "suggested"),
+            ), 1), else_=0)), 0),
             func.count(func.distinct(ProductAlias.product_id)),
         ).select_from(ProductAlias)
     ).one()
@@ -954,6 +959,14 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             add("product_identity_matcher", "row_match_coverage_absolute_spend", dimension, item.get("absolute_spend_eur"), "EUR")
     coverage_identity = report.get("product_identity_coverage", {})
     if coverage_identity:
+        coverage_mode = coverage_identity.get("mode")
+        coverage_note = (
+            "anteprima se identità attivata; numeri economici legacy invariati"
+            if coverage_mode == "off"
+            else "anteprima shadow; numeri economici legacy invariati"
+            if coverage_mode == "shadow"
+            else "identità attiva applicata"
+        )
         for metric in (
             "mode", "economic_effect", "applied", "total_rows", "total_absolute_spend_eur",
             "included_rows", "included_absolute_spend_eur", "confirmed_rows", "auto_high_rows",
@@ -965,7 +978,11 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             "reliable_percent_rows", "reliable_percent_spend", "excluded_rows",
             "excluded_absolute_spend_eur", "configs", "tracking",
         ):
-            add("product_identity_coverage", metric, "", coverage_identity.get(metric), "%" if "percent" in metric else "EUR" if metric.endswith("_eur") else "")
+            add(
+                "product_identity_coverage", metric, "", coverage_identity.get(metric),
+                "%" if "percent" in metric else "EUR" if metric.endswith("_eur") else "",
+                coverage_note if metric.startswith(("included", "excluded", "confirmed", "auto_high", "reliable")) else "",
+            )
         for item in coverage_identity.get("by_state", []):
             dimension = item.get("state")
             for metric in ("rows", "percent_rows", "spend_eur", "absolute_spend_eur", "percent_spend"):
@@ -978,6 +995,8 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             "total", "with_supplier_code", "conflicts", "supplier_code_conflicts",
             "valid", "valid_confirmed", "valid_suggested", "invalid",
             "invalid_status", "expired", "future", "future_and_expired",
+            "expired_all_statuses", "future_all_statuses",
+            "future_and_expired_all_statuses", "rejected_superseded",
         ):
             add("product_identity_coverage", f"aliases_{metric}", "", aliases_identity.get(metric))
         for dimension, value in aliases_identity.get("by_status", {}).items():
@@ -989,8 +1008,17 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         for dimension, value in aliases_identity.get("by_status_and_validity", {}).items():
             add("product_identity_coverage", "aliases_by_status_and_validity", dimension, value)
         decisions_identity = coverage_identity.get("decisions", {})
-        for metric in ("total", "human", "automatic", "undo"):
-            add("product_identity_coverage", f"decisions_{metric}", "", decisions_identity.get(metric))
+        for metric in (
+            "total", "human", "automatic", "unknown_actor", "undo",
+            "undo_automatic", "undo_human_or_unknown", "undo_is_subset",
+        ):
+            add(
+                "product_identity_coverage", f"decisions_{metric}", "",
+                decisions_identity.get(metric), "",
+                "undo è sottoinsieme di umane/automatiche, non da sommare" if metric.startswith("undo") else "",
+            )
+        for dimension, value in decisions_identity.get("by_actor", {}).items():
+            add("product_identity_coverage", "decisions_by_actor", dimension, value)
         for dimension, value in coverage_identity.get("products", {}).get("by_status", {}).items():
             add("product_identity_coverage", "products_by_status", dimension, value)
         for dimension, value in coverage_identity.get("products", {}).get("by_identity_state", {}).items():
