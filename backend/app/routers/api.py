@@ -13,7 +13,7 @@ from ..importers import parse_document
 from ..models import AppSetting, AuditLog, CentralInvoiceCache, ImportJob, Invoice, InvoiceRow, InvoiceRowMatch, Product, ProductAlias, ProductConfig, ProductTracking, Supplier
 from ..schemas import InvoiceIn, ProductIn, ProductOut, SupplierIn, SupplierOut
 from ..services import answer_with_ollama, audit, create_backup, create_invoice, duplicate_candidates, ollama_status, search_records
-from ..central_service import central_product_page, central_product_summary
+from ..central_service import CENTRAL_CATALOG_RPC_LIMIT, central_product_page, central_product_summary
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product
 from ..product_variants import annotate_variants, sort_variants
 from ..normalization import normalize_text
@@ -21,6 +21,7 @@ from ..product_identity import get_product_identity_mode, identity_write_lock, r
 from ..product_identity_import import import_legacy_product_identity
 from ..product_identity_integration import (
     config_payload,
+    global_alias_conflict,
     identity_mode_semantics,
     identity_search_candidates_with_meta,
     load_row_identities,
@@ -167,7 +168,7 @@ def _shape(items: list, q: str, db: Session | None = None, *, add_alias_candidat
                                 names.append(name)
                         if names:
                             shaped_item["canonical_names"] = names
-                        for field in ("catalog_key", "stable_key", "product_uuid", "uuid", "canonical_name_ambiguous", "alias_conflict", "identity_ambiguous", "_identity_alias_conflict", "_identity_product_id"):
+                        for field in ("catalog_key", "stable_key", "product_uuid", "uuid", "canonical_name_ambiguous", "alias_conflict", "identity_ambiguous", "secondary_name_ambiguous", "_identity_alias_conflict", "_identity_product_id"):
                             if item.get(field) and not shaped_item.get(field):
                                 shaped_item[field] = item[field]
                 shaped.extend(shaped_items)
@@ -399,7 +400,7 @@ def _batch_local_products(db: Session, items: list) -> list:
     # archiviate incluse): una voce senza UUID omonima di una con UUID
     # non viene attribuita/fusa per nome, e filtrare l'archiviata dopo
     # questa marcatura non la sblocca.
-    pool_name_items: dict[str, set[int]] = {}
+    pool_name_items: dict[str, set[str]] = {}
     item_names_list: list[set[str]] = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
@@ -412,8 +413,14 @@ def _batch_local_products(db: Session, items: list) -> list:
         }
         names.discard("")
         item_names_list.append(names)
+        # Duplicati della stessa identità/chiave non sono omonimi.
+        pool_key = str(
+            item.get("product_uuid") or item.get("uuid")
+            or item.get("catalog_key") or item.get("stable_key")
+            or item.get("_identity_product_id") or f"index:{index}"
+        )
         for name in names:
-            pool_name_items.setdefault(name, set()).add(index)
+            pool_name_items.setdefault(name, set()).add(pool_key)
 
     out = []
     for item, item_names in zip(items, item_names_list):
@@ -460,6 +467,21 @@ def _batch_local_products(db: Session, items: list) -> list:
                 # Alias globale verso archiviato/altra identità su una
                 # voce non attribuibile: dichiarato, mai statistiche.
                 conflict = True
+        # Nome secondario in canonical_names che è canonico di altra
+        # identità (attiva/archiviata) o presente in altra voce del
+        # pool: ambiguo anche se il primario è pulito e anche se la
+        # voce secondaria è già nel pool (niente dipendenza dal pool).
+        secondary_ambiguous = any(
+            normalized != primary and (
+                len(pool_name_items.get(normalized, set())) > 1
+                or bool(canonical_all.get(normalized, set()) - {identity_id})
+            )
+            for normalized in item_names
+        )
+        if secondary_ambiguous:
+            item["canonical_name_ambiguous"] = True
+            item["identity_ambiguous"] = True
+            item["secondary_name_ambiguous"] = True
         if conflict:
             item["canonical_name_ambiguous"] = True
             item["alias_conflict"] = True
@@ -474,8 +496,11 @@ def _batch_local_products(db: Session, items: list) -> list:
             item["identity_ambiguous"] = True
         if explicit is not None:
             # Archiviato resta per essere filtrato in on; attivo in
-            # conflitto alias perde attribuzione/statistiche.
-            out.append(None if conflict and explicit.status == "active" else explicit)
+            # conflitto alias/secondario perde attribuzione/statistiche.
+            out.append(
+                None if (conflict or secondary_ambiguous)
+                and explicit.status == "active" else explicit
+            )
         elif explicit_unknown:
             out.append(None)
         elif item.get("canonical_name_ambiguous") or len(inferred) != 1:
@@ -827,7 +852,7 @@ def _dedupe_catalog_pool(db: Session, pool: list[dict]) -> list[dict]:
         for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
             if name and name not in names:
                 names.append(name)
-        for flag in ("_identity_alias_conflict", "alias_conflict", "canonical_name_ambiguous", "identity_ambiguous"):
+        for flag in ("_identity_alias_conflict", "alias_conflict", "canonical_name_ambiguous", "identity_ambiguous", "secondary_name_ambiguous"):
             if item.get(flag):
                 existing[flag] = True
         # Preferisci la voce alias/codice (search_reason) come rappresentante.
@@ -895,6 +920,7 @@ def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_cand
                 "badge": "conflict" if item.get("alias_conflict") else None,
                 "ambiguous": bool(item.get("canonical_name_ambiguous") or item.get("alias_conflict")),
                 "alias_conflict": bool(item.get("alias_conflict")),
+                "secondary_name_ambiguous": bool(item.get("secondary_name_ambiguous")),
                 "product_id": product.id if archived else None,
                 "product_uuid": central_uuid if archived else None,
                 "candidate_product_uuid": None if archived else central_uuid,
@@ -972,7 +998,7 @@ def _enrich_catalog_identity(db: Session, items: list, q: str, *, add_alias_cand
                 for name in [item.get("nome_canonico"), *(item.get("canonical_names") or [])]:
                     if name and name not in names:
                         names.append(name)
-                for flag in ("alias_conflict", "canonical_name_ambiguous", "identity_ambiguous"):
+                for flag in ("alias_conflict", "canonical_name_ambiguous", "identity_ambiguous", "secondary_name_ambiguous"):
                     if item.get(flag):
                         existing[flag] = True
                 continue
@@ -992,10 +1018,16 @@ async def products(
     limit = max(1, int(limit or 50))
     mode = get_product_identity_mode(db)
 
-    fetch_limit = min(2000, max(skip + limit, 200))
+    fetch_limit_requested = min(2000, max(skip + limit, 200))
+    # RPC catalogo repo cappata a 500/termine: pool raggiungibile e
+    # metadata dichiarano 500, non i 2000 richiesti.
+    fetch_limit = min(fetch_limit_requested, CENTRAL_CATALOG_RPC_LIMIT)
     alias_fetch_limit = min(2000, max(100, skip + limit))
 
-    def wrap(items, *, total, source, fetch_truncated=False, central_total=None, alias_meta=None):
+    def wrap(
+        items, *, total, source, fetch_truncated=False, central_total=None,
+        alias_meta=None, fetch_terms=1, central_meta=None,
+    ):
         if not meta:
             return items
         alias_meta = alias_meta or {}
@@ -1015,9 +1047,11 @@ async def products(
         # paginare all'infinito sulla stessa fonte cappata.
         has_more_unknown = bool(truncated and not has_more_known)
         max_reachable = (
-            fetch_limit + (alias_fetch_limit if mode == "on" and q.strip() else 0)
+            fetch_limit * max(1, int(fetch_terms or 1))
+            + (alias_fetch_limit if mode == "on" and q.strip() else 0)
             if source.startswith("central") else None
         )
+        central_meta = central_meta or {}
         return {
             "items": items,
             # total = pool noto dopo dedupe/filtri, non necessariamente
@@ -1037,6 +1071,10 @@ async def products(
             # più candidati alias locali cappati a parte (pool misto).
             "fetch_limit": fetch_limit,
             "fetch_limit_per_term": fetch_limit,
+            "fetch_limit_requested": fetch_limit_requested,
+            "central_rpc_limit": CENTRAL_CATALOG_RPC_LIMIT,
+            "fetch_terms": max(1, int(fetch_terms or 1)) if source.startswith("central") else 0,
+            "central_terms": central_meta.get("terms"),
             "alias_fetch_limit": alias_fetch_limit if mode == "on" and q.strip() else None,
             "fetch_truncated": bool(fetch_truncated),
             "alias_candidates_truncated": alias_truncated,
@@ -1045,9 +1083,7 @@ async def products(
             "total_truncated": truncated,
             "total_is_pool": True,
             "central_total": central_total,
-            "central_total_basis": (
-                "first_term_total_not_merged_pool" if central_total is not None else None
-            ),
+            "central_total_basis": central_meta.get("basis"),
             "total_basis": (
                 "pool_after_dedupe_before_page_shape" if mode == "on"
                 else "pool_before_legacy_page_grouping"
@@ -1063,6 +1099,61 @@ async def products(
             "max_reachable": max_reachable,
             "reachable_total": min(total, max_reachable) if max_reachable else total,
         }
+
+    def page_meta(term_list, page_list):
+        term_meta = []
+        totals = []
+        incoherent = False
+        truncated_any = False
+        for term, page in zip(term_list, page_list):
+            raw_items = page.get("items") or []
+            raw_fetched = len(raw_items) if isinstance(raw_items, list) else 0
+            page_total = page.get("total")
+            page_total = page_total if type(page_total) is int and page_total >= 0 else None
+            over_cap = raw_fetched > fetch_limit or bool(page.get("fetched_over_cap"))
+            page_incoherent = bool(page.get("total_incoherent")) or (
+                page_total is not None and page_total < raw_fetched
+            )
+            page_truncated = bool(
+                over_cap or page_incoherent
+                or (page_total is not None and page_total > raw_fetched)
+                or (page_total is None and raw_fetched >= fetch_limit)
+            )
+            incoherent = incoherent or page_incoherent
+            truncated_any = truncated_any or page_truncated
+            if page_total is not None and not page_incoherent:
+                totals.append(page_total)
+            term_meta.append({
+                "term": term,
+                "fetched": min(raw_fetched, fetch_limit),
+                "fetched_raw": raw_fetched,
+                "total": None if page_incoherent else page_total,
+                "truncated": page_truncated,
+                "over_cap": over_cap,
+                "total_incoherent": page_incoherent,
+            })
+        if incoherent:
+            return truncated_any, None, {
+                "terms": term_meta, "basis": "term_total_incoherent_not_merged_pool",
+            }
+        if not totals:
+            return truncated_any, None, {"terms": term_meta, "basis": None}
+        if len(term_list) == 1:
+            return truncated_any, totals[0], {
+                "terms": term_meta, "basis": "single_term_total",
+            }
+        return truncated_any, max(totals), {
+            "terms": term_meta,
+            "basis": "max_term_total_not_merged_pool",
+        }
+
+    def capped_pages(page_list):
+        return [
+            {**page, "items": (page.get("items") or [])[:fetch_limit]}
+            if isinstance(page, dict) else page
+            for page in page_list
+        ]
+
     # Paginazione stabile: filtro + candidati alias + ordinamento
     # deterministico prima di skip/limit.
     # Margine per filtri (archiviati/catalogo) prima di skip/limit.
@@ -1072,25 +1163,25 @@ async def products(
             terms.append(q.split()[0])
         terms = tuple(dict.fromkeys(terms))
         pages = list(await asyncio.gather(*(central_product_page(term, fetch_limit) for term in terms)))
+
         for page in pages:
             if page.get("message"):
                 log.warning("Catalogo centrale (/products q=%r): %s", q, page["message"])
         central = pages[0] if pages else {"enabled": False, "items": []}
         central_answered = any(not page.get("message") for page in pages)
         if central.get("enabled") and central_answered and (any(page.get("items") for page in pages) or q.strip()):
-            fetch_truncated = any(
-                len(page.get("items") or []) >= fetch_limit for page in pages
-            )
-            central_total = next(
-                (page.get("total") for page in pages if isinstance(page.get("total"), int)),
-                None,
-            )
-            pool = _merge_central_catalog_items(pages, q)
+            fetch_truncated, central_total, central_meta = page_meta(terms, pages)
+            fetch_terms = len(terms)
+            pool = _merge_central_catalog_items(capped_pages(pages), q)
             if not pool and len(q.strip()) >= 4:
-                typo_page = await central_product_page(q.strip()[:3], 2000)
-                fetch_truncated = len(typo_page.get("items") or []) >= 2000
-                central_total = typo_page.get("total") if isinstance(typo_page.get("total"), int) else central_total
-                pool = _merge_central_catalog_items([typo_page], q, typo=True)
+                typo_page = await central_product_page(q.strip()[:3], fetch_limit)
+                fetch_truncated, central_total, central_meta = page_meta(
+                    (q.strip()[:3],), [typo_page],
+                )
+                fetch_terms = 1
+                pool = _merge_central_catalog_items(
+                    capped_pages([typo_page]), q, typo=True,
+                )
             archived_names: set[str] = set()
             if mode == "on":
                 # Marcatura omonimi su tutto il pool PRIMA di filtrare gli
@@ -1123,7 +1214,8 @@ async def products(
             return wrap(
                 shaped, total=len(pool), source="central",
                 fetch_truncated=fetch_truncated, central_total=central_total,
-                alias_meta=alias_meta,
+                alias_meta=alias_meta, fetch_terms=fetch_terms,
+                central_meta=central_meta,
             )
     except Exception:  # noqa: BLE001 - si ripiega sull'archivio locale, ma lasciando traccia
         log.warning("Ricerca prodotti centrale fallita (q=%r), uso l'archivio locale", q, exc_info=True)
@@ -1269,9 +1361,11 @@ async def products(
         return wrap(shaped, total=len(candidates), source="local", alias_meta=alias_meta)
     try:
         central = await central_product_page(q, fetch_limit)
-        pool = _merge_central_catalog_items([central], q) if q.strip() else _merge_central_catalog_items(
+        fetch_truncated, central_total, central_meta = page_meta((q,), [central])
+        central_capped = capped_pages([central])[0]
+        pool = _merge_central_catalog_items([central_capped], q) if q.strip() else _merge_central_catalog_items(
             [{"items": [
-                item for item in central.get("items", [])
+                item for item in central_capped.get("items", [])
                 if isinstance(item, dict) and is_catalog_product(item.get("nome_canonico", ""))
             ]}], ""
         )
@@ -1287,8 +1381,9 @@ async def products(
         shaped = _shape(pool[skip:skip + limit], q, db, add_alias_candidates=False)
         return wrap(
             shaped, total=len(pool), source="central_fallback",
-            fetch_truncated=len(central.get("items") or []) >= fetch_limit,
-            central_total=central.get("total") if isinstance(central.get("total"), int) else None,
+            fetch_truncated=fetch_truncated,
+            central_total=central_total, fetch_terms=1,
+            central_meta=central_meta,
         )
     except Exception:  # noqa: BLE001
         log.warning("Ricerca prodotti: nessuna fonte disponibile (q=%r)", q, exc_info=True)
@@ -1356,6 +1451,14 @@ def _name_key_is_unambiguous(product, active_names: dict, all_names: dict) -> bo
     return (
         active_names.get(normalized) == {product.id}
         and all_names.get(normalized) == {product.id}
+    )
+
+
+def _name_key_usable(db: Session, product, active_names: dict, all_names: dict) -> bool:
+    """Chiave nome esponibile: canonico univoco e nessun alias globale
+    in conflitto (altra identità/archiviato/rejected verso il prodotto)."""
+    return _name_key_is_unambiguous(product, active_names, all_names) and not global_alias_conflict(
+        db, normalize_text(product.nome_canonico or ""), product.id,
     )
 
 
@@ -1432,16 +1535,20 @@ def _stable_configs_local(db: Session) -> dict[str, dict]:
             if not _name_key_is_unambiguous(owner, active_names, all_names):
                 continue
             payload = _sanitize_config_payload(dict(value))
+            name_usable = _name_key_usable(db, owner, active_names, all_names)
             payload.update({
                 "product_id": owner.id, "product_uuid": owner.uuid,
                 "stable_key": f"product:{owner.uuid}",
-                "name_fallback": "legacy_unique", "name_key_unique": True,
+                "name_fallback": "legacy_unique", "name_key_unique": name_usable,
             })
-            out[key] = payload
+            if name_usable:
+                out[key] = payload
             out[payload["stable_key"]] = payload
             continue
         candidates = active_names.get(normalized_key, set())
         if not all_names.get(normalized_key):
+            if global_alias_conflict(db, normalized_key):
+                continue
             # Config legacy per descrizione sorgente, nessun prodotto
             # canonico omonimo: resta dichiarata come legacy.
             payload = _sanitize_config_payload(dict(value))
@@ -1458,22 +1565,24 @@ def _stable_configs_local(db: Session) -> dict[str, dict]:
         if owner.id in db_configs:
             continue
         payload = _sanitize_config_payload(dict(value))
+        name_usable = _name_key_usable(db, owner, active_names, all_names)
         payload.update({
             "product_id": owner.id, "product_uuid": owner.uuid,
             "stable_key": f"product:{owner.uuid}",
-            "name_fallback": "legacy_unique",
+            "name_fallback": "legacy_unique", "name_key_unique": name_usable,
             "version": value.get("version") if isinstance(value.get("version"), int) else 0,
         })
-        out[key] = payload
+        if name_usable:
+            out[key] = payload
         out[payload["stable_key"]] = payload
 
     for config, owner, _is_predecessor in db_configs.values():
         payload = config_payload(config, owner)
         payload["product_id"] = owner.id
         payload["identity_state"] = owner.identity_state
-        payload["name_key_unique"] = _name_key_is_unambiguous(owner, active_names, all_names)
+        payload["name_key_unique"] = _name_key_usable(db, owner, active_names, all_names)
         out[payload["stable_key"]] = payload
-        if _name_key_is_unambiguous(owner, active_names, all_names):
+        if payload["name_key_unique"]:
             out[owner.nome_canonico] = payload
     return out
 
@@ -1533,27 +1642,32 @@ def _stable_tracking_local(db: Session) -> dict:
             if len(candidates) != 1 or len(all_names.get(normalized_key, set())) != 1:
                 # Nome legacy senza prodotto univoco: resta dichiarato solo
                 # se non corrisponde ad alcun prodotto (compatibilità).
-                if not all_names.get(normalized_key) and enabled:
+                if (
+                    not all_names.get(normalized_key) and enabled
+                    and not global_alias_conflict(db, normalized_key)
+                ):
                     out[key] = True
                 continue
             owner = by_id[next(iter(candidates))]
             if owner.id in db_tracking:
                 continue
         if enabled:
-            out[key] = True
+            name_usable = _name_key_usable(db, owner, active_names, all_names)
+            if name_usable:
+                out[key] = True
             out[f"product:{owner.uuid}"] = {
                 "enabled": True, "product_id": owner.id, "product_uuid": owner.uuid,
                 "stable_key": f"product:{owner.uuid}", "source_name": key,
-                "name_fallback": "legacy_unique", "name_key_unique": True,
+                "name_fallback": "legacy_unique", "name_key_unique": name_usable,
                 "version": value.get("version") if isinstance(value, dict) and isinstance(value.get("version"), int) else 0,
             }
     for item, owner, _is_predecessor in db_tracking.values():
         payload = tracking_payload(item, owner)
         payload["product_id"] = owner.id
         payload["identity_state"] = owner.identity_state
-        payload["name_key_unique"] = _name_key_is_unambiguous(owner, active_names, all_names)
+        payload["name_key_unique"] = _name_key_usable(db, owner, active_names, all_names)
         out[payload["stable_key"]] = payload
-        if _name_key_is_unambiguous(owner, active_names, all_names):
+        if payload["name_key_unique"]:
             if item.enabled:
                 out[owner.nome_canonico] = True
             else:
@@ -1566,7 +1680,7 @@ def _cleanup_product_json_keys(configs: dict, db: Session, product, source_name:
     by_id = _product_rows_by_id(db)
     active_names, all_names = _canonical_name_counts(by_id)
     owner_row = by_id.get(product.id)
-    unambiguous = bool(owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names))
+    unambiguous = bool(owner_row and _name_key_usable(db, owner_row, active_names, all_names))
     own_names = {
         normalize_text(name) for name in (product.nome_canonico, source_name, old_source) if name
     }
@@ -1604,6 +1718,13 @@ def _reject_ambiguous_source_name(db: Session, source_name: str, product, mode: 
         raise HTTPException(
             400,
             "Nome prodotto ambiguo (omonimi attivo/archiviato): serve riferimento univoco product_uuid/product_id",
+        )
+    if global_alias_conflict(
+        db, normalized, product.id if product is not None else None,
+    ):
+        raise HTTPException(
+            400,
+            "Nome prodotto con alias globale in conflitto: serve nome sorgente pulito e riferimento univoco",
         )
 
 
@@ -1736,7 +1857,7 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
             by_id = _product_rows_by_id(db)
             active_names, all_names = _canonical_name_counts(by_id)
             owner_row = by_id.get(product.id)
-            if owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names):
+            if owner_row and _name_key_usable(db, owner_row, active_names, all_names):
                 configs[product.nome_canonico] = stored
             record = record_existing or ProductConfig(product_id=product.id)
             if record_existing is None:
@@ -1773,7 +1894,7 @@ def update_product_config(payload: dict, db: Session = Depends(get_db)):
                         "identity_state": product.identity_state,
                         "identity_confirmed": product.identity_state == "confirmed",
                         "name_key_unique": bool(
-                            owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names)
+                            owner_row and _name_key_usable(db, owner_row, active_names, all_names)
                         ),
                     }
         if mode == "off":
@@ -1858,7 +1979,7 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
             by_id = _product_rows_by_id(db)
             active_names, all_names = _canonical_name_counts(by_id)
             owner_row = by_id.get(product.id)
-            if enabled and owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names):
+            if enabled and owner_row and _name_key_usable(db, owner_row, active_names, all_names):
                 tracking[product.nome_canonico] = True
             record = record_existing or ProductTracking(product_id=product.id)
             if record_existing is None:
@@ -1890,7 +2011,7 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
                         "identity_state": product.identity_state,
                         "identity_confirmed": product.identity_state == "confirmed",
                         "name_key_unique": bool(
-                            owner_row and _name_key_is_unambiguous(owner_row, active_names, all_names)
+                            owner_row and _name_key_usable(db, owner_row, active_names, all_names)
                         ),
                     }
         if mode == "off":
@@ -1902,7 +2023,7 @@ def update_product_tracking(payload: dict, db: Session = Depends(get_db)):
 
 
 @router.get("/products/{product_id}")
-def product_detail(product_id: int, db: Session = Depends(get_db)):
+def product_detail(product_id: int, history_limit: int = Query(500, ge=0, le=20000), history_offset: int | None = Query(None, ge=0), db: Session = Depends(get_db)):
     product = db.get(Product, product_id)
     if not product: raise HTTPException(404, "Prodotto non trovato")
     active = resolve_active_product(db, product) or product
@@ -1974,7 +2095,8 @@ def product_detail(product_id: int, db: Session = Depends(get_db)):
     for item in history_excluded or history_excluded_preview:
         reason = str((item.get("identity") or {}).get("exclusion_reason") or "identity_unknown")
         excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
-    return {
+    from ..supplier_orders import paginate_history_detail
+    return paginate_history_detail({
         "product": ProductOut.model_validate(active),
         "product_status": active.status,
         "canonical_name_ambiguous": canonical_ambiguous,
@@ -1999,7 +2121,7 @@ def product_detail(product_id: int, db: Session = Depends(get_db)):
         "stats": stats,
         "stats_preview": stats_preview,
         "stats_excluded_reason": (stats or {}).get("stats_excluded_reason") if mode == "on" else None,
-    }
+    }, history_limit, history_offset)
 
 
 @router.get("/invoices")

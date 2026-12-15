@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from .central_service import central_invoice_page
 from .database import SessionLocal
 from .models import AppSetting, CentralInvoiceCache
-from .normalization import fill_normalized_price
+from .db_migrations import normalize_supplier_code
+from .normalization import fill_normalized_price, normalize_text
 from .product_identity import get_product_identity_mode
 from .product_identity_integration import (
     central_identity_badge,
@@ -19,8 +20,11 @@ from .product_identity_integration import (
     identity_mode_semantics,
 )
 from .product_taxonomy import (
+    PRODUCT_FAMILY_ALIASES,
     QUESTION_FILLERS,
+    exact_phrases,
     extract_product_query,
+    match_terms,
     product_stem,
     search_terms,
 )
@@ -66,10 +70,22 @@ def cached_search(db: Session, query: str, limit: int, offset: int = 0) -> dict:
                 for pattern in patterns
             ]))
     mode = get_product_identity_mode(db)
+    total = int(db.scalar(total_stmt) or 0)
+    offset = max(0, int(offset or 0))
+    has_more = offset + len(items) < total
     return {
         "enabled": True, "local": True, "items": items, "count": len(items),
-        "total": db.scalar(total_stmt) or 0, "offset": max(0, offset),
+        "total": total, "pool_total": total, "offset": offset,
         "limit": limit,
+        "has_more": has_more, "has_more_known": has_more,
+        "has_more_unknown": False,
+        "next_offset": offset + len(items) if has_more else None,
+        "offset_beyond_pool": bool(offset >= total and (total or offset)),
+        "identity_preview_results": [], "identity_preview_total": 0,
+        "identity_preview_returned": 0, "identity_preview_offset": offset,
+        "identity_preview_next_offset": None,
+        "identity_preview_has_more": False,
+        "identity_preview_truncated": False,
         # Elenco fatture (non righe): nessun conteggio reliable di riga,
         # ma modo/ordinamento dichiarati come nella ricerca righe.
         "suppliers_reliable": [], "supplier_count_reliable": 0,
@@ -148,36 +164,92 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
             ).all()
         )
 
-    def _row_matches(hay: str, words: list[str]) -> float | None:
-        """Match famiglia prodotto: substring, stem (minibomboloni), fuzzy stretto."""
-        if tokens:
-            if any(t in hay for t in tokens):
-                return 95.0
-            if stem and len(stem) >= 6 and stem in hay.replace(" ", ""):
-                return 94.0
-            # Token contenuto in una parola composta (minibomboloni ← bomboloni).
-            for token in tokens:
-                core = token[:-1] if len(token) >= 7 else token
-                if len(core) >= 6 and any(core in word for word in words):
-                    return 93.0
-            score = max(
-                (
-                    fuzz.ratio(token, word)
-                    for token in tokens
-                    for word in words
-                    if abs(len(token) - len(word)) <= 2
-                ),
-                default=0,
+    exact = exact_phrases(query)
+    # Gruppi per token query: ogni token deve matchare (con sinonimi/
+    # plurali alternativi per quel token), mai un solo token su query
+    # multi-parola. Famiglia intera: varianti alternative complete.
+    def _tokens_of(text: str) -> tuple[str, ...]:
+        return tuple(
+            token for token in re.findall(
+                r"[a-zàèéìòù0-9]+", normalize_text(text)
             )
-            return float(score) if score >= 90 else None
-        if needle:
-            if needle in hay:
+            if token not in QUESTION_FILLERS
+        )
+
+    needle_normalized = normalize_text(needle)
+    token_groups: list[list[tuple[str, ...]]] = []
+    if needle_normalized in PRODUCT_FAMILY_ALIASES:
+        token_groups = [[
+            _tokens_of(variant)
+            for variant in PRODUCT_FAMILY_ALIASES[needle_normalized]
+            if _tokens_of(variant)
+        ]]
+    else:
+        for token in _tokens_of(needle):
+            alternatives: list[tuple[str, ...]] = [(token,)]
+            for variant in (
+                *PRODUCT_FAMILY_ALIASES.get(token, ()),
+                *search_terms(token),
+                *match_terms(token),
+            ):
+                variant_tokens = _tokens_of(variant)
+                if variant_tokens and variant_tokens not in alternatives:
+                    alternatives.append(variant_tokens)
+            token_groups.append(alternatives)
+
+    def _token_matches(token: str, words: list[str]) -> float | None:
+        if token in words:
+            return 95.0
+        core = token[:-1] if len(token) >= 7 and token[-1] in "aeiou" else token
+        if len(core) >= 6 and any(core in word for word in words):
+            return 93.0
+        score = max(
+            (
+                fuzz.ratio(token, word)
+                for word in words
+                if abs(len(token) - len(word)) <= 2
+            ),
+            default=0,
+        )
+        return float(score) if score >= 90 else None
+
+    def _row_matches(texts: list[str]) -> float | None:
+        """Match su una variante completa, mai un solo token multi-parola.
+
+        ``marmellata fragola`` non matcha ``marmellata albicocca``;
+        sinonimi/plurali sono varianti alternative, ognuna con tutti i
+        suoi token. Stem famiglia solo per query a una parola.
+        """
+        if not needle and not token_groups:
+            return 80.0
+        best: float | None = None
+        for text in texts:
+            if not text:
+                continue
+            normalized = normalize_text(text)
+            if exact:
+                if any(normalize_text(phrase) in normalized for phrase in exact):
+                    return 95.0
+                continue
+            if needle and normalize_text(needle) == normalized:
                 return 95.0
-            if stem and len(stem) >= 6 and stem in hay.replace(" ", ""):
-                return 94.0
-            score = max((fuzz.ratio(needle, word) for word in words), default=0)
-            return float(score) if score >= 90 else None
-        return 80.0
+            words = re.findall(r"[a-zàèéìòù0-9]+", normalized)
+            if stem and len(stem) >= 6 and len(token_groups) == 1 and stem in normalized.replace(" ", ""):
+                best = max(best or 0, 94.0)
+            group_scores: list[float] = []
+            for alternatives in token_groups:
+                alternative_scores = []
+                for variant in alternatives:
+                    scores = [_token_matches(token, words) for token in variant]
+                    if scores and all(score is not None for score in scores):
+                        alternative_scores.append(min(scores))  # type: ignore[arg-type]
+                if not alternative_scores:
+                    group_scores = []
+                    break
+                group_scores.append(max(alternative_scores))
+            if group_scores:
+                best = max(best or 0, min(group_scores))
+        return best
 
     identity_mode = get_product_identity_mode(db)
     ranked: list[tuple[tuple[int, float], dict]] = []
@@ -201,23 +273,31 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
             norm = str(row.get("normalized_description") or desc)
             contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else None
             supplier_code = row.get("supplier_code") or row.get("codice_articolo_fornitore")
-            contract_text = " ".join(str((contract or {}).get(key) or "") for key in (
-                "canonical_name", "candidate_canonical_name",
-                "supplier_code", "supplier_code_normalized",
-                "product_uuid", "candidate_product_uuid",
-            ))
-            # Legacy = descrizione fattura. Alias/canonico/candidato/codice/
-            # UUID sono prova identità: in off non fanno trovare la riga,
-            # in shadow vanno in preview separata fuori da risultati/totali
-            # legacy, in on entrano nel match set con tier identità.
-            legacy_hay = f"{desc} {norm}".lower()
-            legacy_score = _row_matches(
-                legacy_hay, re.findall(r"[a-zàèéìòù0-9]+", legacy_hay)
+            badge = central_identity_badge(
+                contract, consumer_mode=identity_mode, supplier_code=supplier_code
             )
-            identity_hay = f"{supplier_code or ''} {contract_text}".lower()
-            identity_score = _row_matches(
-                identity_hay, re.findall(r"[a-zàèéìòù0-9]+", identity_hay)
-            ) if identity_hay.strip() else None
+            # Legacy = descrizione fattura. Canonico/candidato/UUID sono
+            # prova identità solo se qualificati dal validatore nel
+            # badge: candidato rejected/conflict autodichiarato non fa
+            # trovare la riga. Il codice è quello della riga stessa.
+            # In off non fanno trovare la riga, in shadow vanno in
+            # preview separata, in on entrano con tier identità.
+            legacy_score = _row_matches([desc, norm])
+            identity_texts = [
+                str((badge or {}).get(key) or "")
+                for key in (
+                    "canonical_name", "candidate_canonical_name",
+                    "product_uuid", "candidate_product_uuid",
+                )
+            ]
+            identity_score = _row_matches(identity_texts) if badge else None
+            if (
+                identity_score is None and badge and supplier_code
+                and normalize_supplier_code(supplier_code)
+                and normalize_supplier_code(supplier_code)
+                == normalize_supplier_code(query)
+            ):
+                identity_score = 95.0
             if legacy_score is not None:
                 score = legacy_score
                 preview_only = False
@@ -257,9 +337,6 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
                 "preview_only": preview_only,
                 "search_basis": "identity_preview" if preview_only else "legacy_description" if legacy_score is not None else "identity",
             }
-            badge = central_identity_badge(
-                contract, consumer_mode=identity_mode, supplier_code=supplier_code
-            )
             if badge is not None:
                 item["identity"] = badge
             # Tier solo in on: off/shadow mantengono l'ordine legacy
@@ -290,13 +367,18 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
     items = ordered_items(ranked)
     preview_items_all = ordered_items(preview_ranked)
     total = len(items)
+    preview_total = len(preview_items_all)
     if unlimited:
-        page = items
-        preview_page = preview_items_all
-        page_size = total
+        # Unlimited non ignora offset: restituisce dal offset in poi,
+        # sia per i risultati sia per la preview shadow.
+        page = items[offset:]
+        preview_page = preview_items_all[offset:]
+        page_size = max(len(page), len(preview_page))
     else:
         page = items[offset: offset + page_size]
-        preview_page = preview_items_all[:page_size]
+        preview_page = preview_items_all[offset: offset + page_size]
+    has_more = offset + len(page) < total
+    preview_has_more = offset + len(preview_page) < preview_total
     preview_meta = central_search_identity_meta(
         preview_items_all, consumer_mode=identity_mode,
         counts_basis="full_cache_identity_preview_match_set",
@@ -305,12 +387,30 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         "items": page,
         "count": len(page),
         "total": total,
+        "pool_total": total,
         "offset": offset,
         "limit": page_size,
+        "unlimited": unlimited,
+        "has_more": has_more,
+        "has_more_known": has_more,
+        "has_more_unknown": False,
+        "next_offset": offset + len(page) if has_more else None,
+        "offset_beyond_pool": bool(offset >= total and (total or offset)),
         "identity_preview_results": preview_page,
-        "identity_preview_total": len(preview_items_all),
+        "identity_preview_total": preview_total,
         "identity_preview_returned": len(preview_page),
-        "identity_preview_truncated": len(preview_page) < len(preview_items_all),
+        "identity_preview_offset": offset,
+        "identity_preview_limit": page_size,
+        "identity_preview_has_more": preview_has_more,
+        "identity_preview_has_more_known": preview_has_more,
+        "identity_preview_has_more_unknown": False,
+        "identity_preview_next_offset": (
+            offset + len(preview_page) if preview_has_more else None
+        ),
+        "identity_preview_offset_beyond_pool": bool(
+            offset >= preview_total and (preview_total or offset)
+        ),
+        "identity_preview_truncated": len(preview_page) < preview_total,
         "identity_preview_suppliers": preview_meta["suppliers"],
         "identity_preview_supplier_count": preview_meta["supplier_count"],
         "identity_preview_suppliers_would_include": preview_meta["suppliers_would_include"],

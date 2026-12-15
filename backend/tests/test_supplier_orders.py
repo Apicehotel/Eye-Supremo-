@@ -29,7 +29,9 @@ def test_summary_nets_credit_notes_and_counts_rows():
     data = build_supplier_orders(INVOICES)
     water = next(r for r in data["summary"] if r["article"].startswith("ACQUA"))
     assert water["net_quantity"] == 3      # 2 + 2 - 1
-    assert water["credited_quantity"] == 1
+    # Segno coerente ordini/foglio: resi negativi, magnitudine in _abs.
+    assert water["credited_quantity"] == -1
+    assert water["credited_quantity_abs"] == 1
     assert water["rows"] == 3
     assert (water["first_date"], water["last_date"]) == ("2026-05-10", "2026-06-20")
     assert data["checks"]["credit_notes"] == 1 and data["checks"]["distinct_articles"] == 2

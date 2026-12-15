@@ -17,6 +17,44 @@ from .normalization import fill_normalized_price, normalize_text
 
 _TOLERANCE = 0.02  # come il foglio: |imponibile + IVA - totale| <= 0,02
 
+# Cap liste payload (identity/descrizioni/codici): oltre, metadata
+# ``<campo>_total``/``<campo>_truncated`` dichiarano il totale reale.
+LIST_CAP = 50
+
+
+def _capped(values) -> tuple[list, int, bool]:
+    values = list(values)
+    return values[:LIST_CAP], len(values), len(values) > LIST_CAP
+
+
+def _capped_fields(field: str, values) -> dict:
+    capped, total, truncated = _capped(values)
+    return {field: capped, f"{field}_total": total, f"{field}_truncated": truncated}
+
+
+def _pagination_meta(limit, offset, totals: dict, returned: dict, scope: str) -> dict:
+    sections = {}
+    for key, total in totals.items():
+        ret = returned.get(key, 0)
+        has_more = bool(limit is not None and offset + ret < total)
+        sections[key] = {
+            "total": total, "returned": ret, "has_more": has_more,
+            "next_offset": offset + limit if has_more else None,
+            "offset_beyond_total": bool(offset > 0 and offset >= total),
+            "truncated": has_more,
+        }
+    has_more = any(section["has_more"] for section in sections.values())
+    return {
+        "limit": limit, "offset": offset, "totals": totals,
+        "returned": returned, "sections": sections,
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more and limit is not None else None,
+        "offset_beyond_total": bool(
+            offset > 0 and totals and offset >= max(totals.values())
+        ),
+        "truncated": has_more, "scope": scope,
+    }
+
 
 def _d(value) -> str | None:
     if isinstance(value, datetime):
@@ -234,8 +272,18 @@ def _slim_identity(identity: dict | None) -> dict | None:
     slim["candidate_product_uuid"] = candidate_uuid if state in {
         "suggested", "provisional", "legacy", "legacy_unknown",
     } or would_be or reliable else None
+    # Proposta qualificata: suggested propone solo con prodotto attivo,
+    # identità confermata, UUID canonico e nome candidato. Provisional/
+    # legacy/archiviato/senza nome restano candidati da verificare, mai
+    # ``proposed_*`` (coerente con ordini/Excel).
+    suggested_qualified = bool(
+        state == "suggested" and shape_ok and candidate_uuid
+        and isinstance(slim.get("candidate_canonical_name"), str)
+        and slim["candidate_canonical_name"].strip()
+    )
     slim["proposed_product_uuid"] = (
-        applied_uuid if (reliable or would_be) else slim["candidate_product_uuid"]
+        applied_uuid if (reliable or would_be)
+        else candidate_uuid if suggested_qualified else None
     )
     if reliable or (would_be and state in {"confirmed", "auto_high"}):
         slim["product_uuid"] = applied_uuid
@@ -249,20 +297,24 @@ def _slim_identity(identity: dict | None) -> dict | None:
         if state not in {"suggested", "provisional", "legacy", "legacy_unknown"}:
             slim["candidate_product_id"] = None
             slim["candidate_canonical_name"] = None
-    # proposed_key coerente ordini/foglio: suggested con candidato
-    # utilizzabile e would-be/reliable propongono product:<uuid> anche
-    # se la mappa forniva la chiave originale.
+    # proposed_key ricalcolata sempre: una chiave proposta autodichiarata
+    # (unknown/conflict/extra) non sopravvive allo slim. Senza proposta
+    # qualificata resta None e il chiamante usa la chiave originale.
     proposed_uuid = _canonical_uuid(slim.get("proposed_product_uuid"))
-    if proposed_uuid and (
-        reliable or would_be
-        or (state == "suggested" and shape_ok and candidate_name
-            and isinstance(candidate_name, str) and candidate_name.strip())
-    ):
-        slim["proposed_key"] = f"product:{proposed_uuid}"
+    slim["proposed_key"] = f"product:{proposed_uuid}" if proposed_uuid else None
     if state == "suggested" and not band:
         slim["band"] = "suggested"
     slim.setdefault("label", _IDENTITY_LABELS.get(state, state))
     slim.setdefault("badge", state)
+    # Liste extra/aggregate cappate con metadata: niente payload
+    # illimitati da campi autodichiarati (aliases, codici, proposte...).
+    for field in list(slim):
+        value = slim[field]
+        if isinstance(value, list) and len(value) > LIST_CAP:
+            capped, total, truncated = _capped(value)
+            slim[field] = capped
+            slim[f"{field}_total"] = total
+            slim[f"{field}_truncated"] = truncated
     return slim
 
 
@@ -292,22 +344,25 @@ def _identity_fields(identity: dict | None) -> dict:
         "candidate_product_uuid": candidate,
     }
     # Liste multi-prodotto solo quando servono: niente duplicazioni
-    # vuote su ogni movimento/riga prezzo del payload.
-    if identity.get("multi_product") or len(identity.get("product_uuids") or []) > 1:
-        fields["product_uuids"] = identity.get("product_uuids") or []
-        fields["proposed_product_uuids"] = identity.get("proposed_product_uuids") or []
-        fields["canonical_names"] = identity.get("canonical_names") or []
-    if len(identity.get("candidate_product_uuids") or []) > 1:
-        fields["candidate_product_uuids"] = identity.get("candidate_product_uuids") or []
-    if len(identity.get("candidate_canonical_names") or []) > 1:
-        fields["candidate_canonical_names"] = identity.get("candidate_canonical_names") or []
+    # vuote su ogni movimento/riga prezzo del payload. Cappate con
+    # metadata; ``canonical_names`` solo multi-prodotto (mai mixed:
+    # nomi canonici misti non sono un prodotto canonico).
+    if state in {"multi_product_reliable", "multi_product_preview"}:
+        for field in ("product_uuids", "proposed_product_uuids", "canonical_names"):
+            values = identity.get(field) or []
+            if len(values) > 1:
+                fields.update(_capped_fields(field, values))
+    for field in ("candidate_product_uuids", "candidate_canonical_names"):
+        values = identity.get(field) or []
+        if len(values) > 1:
+            fields.update(_capped_fields(field, values))
     return fields
 
 def _proposed_aggregate(items: list[dict]) -> dict:
     proposed_keys = sorted({str(item.get("proposed_key")) for item in items if item.get("proposed_key")})
     return {
         "proposed_key": proposed_keys[0] if len(proposed_keys) == 1 else None,
-        "proposed_keys": proposed_keys,
+        **_capped_fields("proposed_keys", proposed_keys),
         "proposed_key_mixed": len(proposed_keys) > 1,
     }
 
@@ -324,8 +379,14 @@ def _aggregate_identity(items: list[dict], identity_mode: str) -> dict | None:
     if not raw_identities:
         return None
     identities = []
+    _slim_cache: dict[int, dict] = {}
     for raw in raw_identities:
-        identity = _slim_identity(raw) or {}
+        # Stesso dict identità condiviso da molte righe: slim una volta.
+        cached = _slim_cache.get(id(raw))
+        if cached is None:
+            cached = _slim_identity(raw) or {}
+            _slim_cache[id(raw)] = cached
+        identity = cached
         # Consumatore shadow: mai economico. Consumatore on con producer
         # shadow: preview dichiarata, mai reliable.
         if identity_mode == "shadow":
@@ -442,18 +503,40 @@ def _aggregate_identity(items: list[dict], identity_mode: str) -> dict | None:
         "product_uuid": next(iter(reliable_uuids)) if all_reliable and len(reliable_uuids) == 1 else (
             base.get("product_uuid") if all_would and len(would_uuids) == 1 and state in {"confirmed", "auto_high", "mixed_preview"} else None
         ),
-        "product_uuids": sorted(reliable_uuids) if multi_reliable else [],
-        "proposed_product_uuids": sorted(would_uuids) if multi_preview else [],
+        **_capped_fields(
+            "product_uuids", sorted(reliable_uuids) if multi_reliable else []
+        ),
+        **_capped_fields(
+            "proposed_product_uuids", sorted(would_uuids) if multi_preview else []
+        ),
         "candidate_product_uuid": next(iter(candidate_uuids)) if len(candidate_uuids) == 1 else None,
-        "candidate_product_uuids": sorted(candidate_uuids) if len(candidate_uuids) > 1 else [],
+        **_capped_fields(
+            "candidate_product_uuids",
+            sorted(candidate_uuids) if len(candidate_uuids) > 1 else [],
+        ),
         "canonical_name": next(iter(canonical_names)) if all_reliable and len(canonical_names) == 1 else (
             base.get("canonical_name") if all_would and len(would_uuids) == 1 and state in {"confirmed", "auto_high", "mixed_preview"} else None
         ),
-        "canonical_names": sorted(canonical_names or would_names) if (multi_reliable or multi_preview) else [],
-        "candidate_canonical_names": sorted(candidate_names) if len(candidate_names) > 1 else [],
+        **_capped_fields(
+            "canonical_names",
+            sorted(canonical_names or would_names) if (multi_reliable or multi_preview) else [],
+        ),
+        **_capped_fields(
+            "candidate_canonical_names",
+            sorted(candidate_names) if len(candidate_names) > 1 else [],
+        ),
+        # Proposto aggregato solo se univoco e qualificato dalle righe:
+        # mai ereditato dalla prima identità in mixed/multi.
+        "proposed_product_uuid": (
+            next(iter(would_uuids)) if all_would and len(would_uuids) == 1
+            else next(iter(reliable_uuids)) if all_reliable and len(reliable_uuids) == 1
+            else base.get("proposed_product_uuid")
+            if state == "suggested" and len(candidate_uuids) == 1
+            else None
+        ),
         **proposed,
     })
-    if state in {"mixed", "multi_product_reliable", "multi_product_preview"}:
+    if state in {"mixed", "multi_product_reliable", "multi_product_preview"} or len(candidate_names) != 1:
         base["candidate_canonical_name"] = None
     return base
 
@@ -531,6 +614,10 @@ def build_sheet_views(
     (limite residuo dichiarato in ``pagination.scope``).
     """
     identity_by_key = identity_by_key or {}
+    # Consumatore assente/invalido: fail-closed legacy, mai inferito
+    # dal producer nella mappa identità.
+    if identity_mode not in {"off", "shadow", "on"}:
+        identity_mode = "off"
     offset = max(0, int(offset or 0))
     limit = max(0, int(limit)) if limit is not None else None
     _lookup_cache: dict[int, dict] = {}
@@ -578,7 +665,11 @@ def build_sheet_views(
     # Riepilogo per articolo: descrittori leggeri, aggregato in pagina.
     by_code: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rows:
-        unit_key = normalize_text(str(r["unit"] or "")) if identity_mode == "on" else ""
+        # Unità vuota con normalizzata KG = KG esplicito (come ordini).
+        unit_key = (
+            normalize_text(str(r["unit"] or ""))
+            or str(r.get("normalized_unit") or "").strip().lower()
+        ) if identity_mode == "on" else ""
         r["group_unit"] = unit_key
         r["group_key"] = f"{r['internal_key']}|unit:{unit_key}" if identity_mode == "on" else r["internal_key"]
         by_code[(r["internal_key"], unit_key)].append(r)
@@ -611,7 +702,9 @@ def build_sheet_views(
         identity = _aggregate_identity(items, identity_mode)
         return {
             "code": items[0]["code"], "article": d["article"],
-            "source_descriptions": sorted({i["article"] for i in items}),
+            **_capped_fields(
+                "source_descriptions", sorted({i["article"] for i in items})
+            ),
             "unit": items[0]["unit"] if identity_mode != "on" else ", ".join(d["units"]),
             "key": items[0]["original_key"], "original_key": items[0]["original_key"],
             "original_key_type": items[0]["original_key_type"],
@@ -622,7 +715,9 @@ def build_sheet_views(
             **_identity_fields(identity),
             "identity": identity,
             "net_quantity": round(d["net_quantity"], 4),
+            # Segno coerente ordini/foglio: resi negativi, abs a parte.
             "credited_quantity": round(d["credited_quantity"], 4),
+            "credited_quantity_abs": round(abs(d["credited_quantity"]), 4),
             "rows": len(items),
             "first_date": d["first_date"], "last_date": d["last_date"],
         }
@@ -656,17 +751,17 @@ def build_sheet_views(
         identity = _aggregate_identity(items, identity_mode)
         days: dict[str, float] = {}
         day_prices: dict[str, float] = {}
-        invoice_date_days: list[str] = []
+        invoice_date_days_set: set[str] = set()
         for r in items:
             days[r["date"]] = round(days.get(r["date"], 0) + r["quantity"], 4)
             if r["unit_price"] is not None:
                 day_prices[r["date"]] = r["unit_price"]
-            if r["uses_invoice_date"] and r["date"] not in invoice_date_days:
-                invoice_date_days.append(r["date"])
+            if r["uses_invoice_date"]:
+                invoice_date_days_set.add(r["date"])
         return {
             "code": first["code"], "article": first["article"], "unit": first["unit"],
             "days": days, "prices": day_prices,
-            "invoice_date_days": invoice_date_days,
+            "invoice_date_days": sorted(invoice_date_days_set),
             "key": first["original_key"], "original_key": first["original_key"],
             "original_key_type": first["original_key_type"],
             "internal_key": first["internal_key"],
@@ -675,7 +770,9 @@ def build_sheet_views(
             **_proposed_aggregate(items),
             **_identity_fields(identity),
             "identity": identity,
-            "source_descriptions": sorted({i["article"] for i in items}),
+            **_capped_fields(
+                "source_descriptions", sorted({i["article"] for i in items})
+            ),
         }
 
     # Registro fatture: review leggera per checks, aggregato in pagina.
@@ -890,17 +987,12 @@ def build_sheet_views(
         "xml_checks": page(missing_rows),
         "verify_rows": [enrich_verify(r) for r in page(verify_source)],
     }
-    pagination = {
-        "limit": limit, "offset": offset, "totals": totals,
-        "returned": {key: len(values) for key, values in paged.items()},
-        "truncated": bool(limit is not None and any(
-            offset + len(paged[key]) < totals[key] for key in totals
-        )),
-        "scope": (
-            "full_pool" if limit is None
-            else "page_after_sort_checks_full_pool_aggregates_deferred_to_page"
-        ),
-    }
+    pagination = _pagination_meta(
+        limit, offset, totals,
+        {key: len(values) for key, values in paged.items()},
+        "full_pool" if limit is None
+        else "page_after_sort_checks_full_pool_aggregates_deferred_to_page",
+    )
     checks = {**checks, "verify_rows": paged["verify_rows"], "pagination": pagination}
     return {
         "source": "sheet", "movements": paged["movements"], "summary": paged["summary"],
@@ -910,40 +1002,103 @@ def build_sheet_views(
         "pagination": pagination,
         "identity": {"mode": identity_mode, "applied": identity_mode == "on", "states": identity_states},
     }
+HISTORY_DETAIL_DEFAULT_LIMIT = 500
+
+
+def _history_window(items: list, limit, offset) -> tuple[list, dict]:
+    """Finestra history: default ultime ``limit``, offset esplicito
+    cronologico. Totali sempre sull'intero pool."""
+    total = len(items)
+    if limit is None:
+        start = max(0, int(offset or 0))
+        window = items[start:]
+        meta_limit = None
+    else:
+        meta_limit = max(0, int(limit))
+        if offset is None:
+            start = max(0, total - meta_limit)
+            window = items[start:]
+        else:
+            start = max(0, int(offset))
+            window = items[start:start + meta_limit]
+    has_more = bool(start + len(window) < total)
+    return window, {
+        "limit": meta_limit, "offset": start, "total": total,
+        "returned": len(window), "truncated": len(window) < total,
+        "has_more": has_more,
+        "next_offset": start + len(window) if has_more else None,
+        "offset_beyond_total": bool(start > 0 and start >= total),
+        "window": "explicit_offset_chronological" if offset is not None
+        else "latest" if limit is not None else "full",
+    }
+
+
 def article_page(data: dict, code: str, identity_by_key: dict | None = None, identity_mode: str = "off",
-                 *, key_type: str | None = None, unit: str | None = None) -> dict:
-    views = build_sheet_views(data, identity_by_key=identity_by_key, identity_mode=identity_mode)
+                 *, key_type: str | None = None, unit: str | None = None,
+                 history_limit: int | None = HISTORY_DETAIL_DEFAULT_LIMIT,
+                 history_offset: int | None = None) -> dict:
+    if identity_mode not in {"off", "shadow", "on"}:
+        identity_mode = "off"
+    # Filtra i movimenti dell'articolo prima delle viste: niente
+    # costruzione pesante dell'intero foglio per un dettaglio.
     # Solo chiave originale interna: product:<uuid> non ri-aggrega chiavi
     # foglio diverse; codice e descrizione omonimi non si fondono.
-    candidates = sorted({
-        m["internal_key"] for m in views["movements"]
-        if m["original_key"] == code and (key_type is None or m["original_key_type"] == key_type)
-    })
+    matching = [
+        m for m in (data.get("movements") or [])
+        if _is_product_row(m) and sheet_original_key(m) == code
+        and (key_type is None or sheet_key_type(m) == key_type)
+    ]
+    candidates = sorted({sheet_internal_key(m) for m in matching})
     if len(candidates) > 1:
         return {
             "code": code, "ambiguous": True, "candidates": candidates,
             "candidate_key_types": sorted({candidate.split(":", 1)[0] for candidate in candidates}),
             "movements": [], "net_quantity": None, "credited_quantity": None,
+            "history_pagination": _history_window([], history_limit, history_offset)[1],
         }
-    items = [
-        m for m in views["movements"]
-        if m["original_key"] == code and (key_type is None or m["original_key_type"] == key_type)
-        and (unit is None or normalize_text(str(m["unit"] or "")) == normalize_text(unit))
+    prices = [
+        price for price in (data.get("prices") or [])
+        if _is_product_row(price)
+        and (price.get("code"), price.get("invoice_number"))
+        in {(m.get("code"), m.get("invoice_number")) for m in matching}
     ]
+    views = build_sheet_views(
+        {"movements": matching, "prices": prices, "invoices": []},
+        identity_by_key=identity_by_key, identity_mode=identity_mode,
+    )
+    def _unit_matches(item) -> bool:
+        if unit is None:
+            return True
+        wanted = normalize_text(unit)
+        actual = normalize_text(str(item["unit"] or "")) or str(
+            item.get("normalized_unit") or ""
+        ).strip().lower()
+        return actual == wanted
+    items = [m for m in views["movements"] if _unit_matches(m)]
     if not items:
-        return {"code": code, "movements": []}
+        return {
+            "code": code, "movements": [],
+            "history_pagination": _history_window([], history_limit, history_offset)[1],
+        }
     identity = _aggregate_identity(items, identity_mode)
     quantities_by_unit: dict[str, dict] = {}
     for item in items:
-        unit_key = normalize_text(str(item["unit"] or ""))
+        unit_key = normalize_text(str(item["unit"] or "")) or str(
+            item.get("normalized_unit") or ""
+        ).strip().lower()
         bucket = quantities_by_unit.setdefault(unit_key, {
-            "unit": item["unit"], "net_quantity": 0.0, "credited_quantity": 0.0, "rows": 0,
+            "unit": item["unit"] or item.get("normalized_unit") or "",
+            "net_quantity": 0.0, "credited_quantity": 0.0,
+            "credited_quantity_abs": 0.0, "rows": 0,
         })
         bucket["net_quantity"] = round(bucket["net_quantity"] + item["quantity"], 4)
         if item["quantity"] < 0:
             bucket["credited_quantity"] = round(bucket["credited_quantity"] + item["quantity"], 4)
+            bucket["credited_quantity_abs"] = round(abs(bucket["credited_quantity"]), 4)
         bucket["rows"] += 1
     mixed_units = unit is None and len(quantities_by_unit) > 1
+    credited = round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4)
+    window, history_pagination = _history_window(items, history_limit, history_offset)
     return {
         "code": items[0]["code"], "article": items[0]["article"], "unit": items[0]["unit"],
         "key": items[0].get("key"), "original_key": items[0].get("original_key"),
@@ -953,12 +1108,16 @@ def article_page(data: dict, code: str, identity_by_key: dict | None = None, ide
         **_proposed_aggregate(items),
         **_identity_fields(identity),
         "identity": identity,
-        "movements": items,
+        "movements": window,
+        "movements_total": len(items),
+        "history_total": len(items),
+        "history_pagination": history_pagination,
         "mixed_units": mixed_units,
         "quantities_by_unit": quantities_by_unit,
         "net_quantity": None if (mixed_units and identity_mode == "on") else round(sum(i["quantity"] for i in items), 4),
         "legacy_net_quantity": round(sum(i["quantity"] for i in items), 4) if mixed_units else None,
-        "credited_quantity": None if (mixed_units and identity_mode == "on") else round(sum(i["quantity"] for i in items if i["quantity"] < 0), 4),
+        "credited_quantity": None if (mixed_units and identity_mode == "on") else credited,
+        "credited_quantity_abs": None if (mixed_units and identity_mode == "on") else round(abs(credited), 4),
         "without_order_date": sum(1 for i in items if i["uses_invoice_date"]),
     }
 
@@ -1036,9 +1195,31 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
         return scope
 
     _row_counts: dict[int, int] = {}
+    _truncated_cells = [0]
+    _CELL_LIMIT = 32767
+    # Spazi Unicode (NBSP inclusa) prima di un carattere formula:
+    # alcuni fogli li ignorano, la cella va forzata a testo comunque.
+    _LEADING_SPACE = " \t\r\n\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u200b\u202f\u205f\u3000\ufeff"
+
+    def cell_safe(value):
+        value = _xml_safe(value)
+        if isinstance(value, str) and len(value) > _CELL_LIMIT:
+            # Excel tronca a 32767 in silenzio: tronchiamo noi con
+            # dichiarazione in cella e conteggio in «Ambito export».
+            marker = f"…[troncato Excel: {len(value)} caratteri totali, limite 32767]"
+            _truncated_cells[0] += 1
+            return value[:_CELL_LIMIT - len(marker)] + marker
+        return value
+
+    def formula_like(value: str) -> bool:
+        stripped = value.lstrip(_LEADING_SPACE)
+        return bool(
+            value[:1] in {"\t", "\r"}
+            or (stripped and stripped[0] in "=+-@|%")
+        )
 
     def safe_append(ws, row, *, fill=None):
-        row = [_xml_safe(value) for value in row]
+        row = [cell_safe(value) for value in row]
         # Niente ws.max_row per riga: openpyxl lo ricalcola su tutte le
         # celle (O(n^2) su export grandi).
         ws.append(row)
@@ -1053,25 +1234,22 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
                 ws.cell(row_no, idx).fill = fill
             if not isinstance(value, str) or not value:
                 continue
-            stripped = value.lstrip(" \t\r\n")
-            if value[0] in "\t\r" or (stripped and stripped[0] in "=+-@|%"):
+            if formula_like(value):
                 cell = ws.cell(row_no, idx)
                 cell.data_type = "s"
                 cell.quotePrefix = True
         return row_no
 
     def set_cell(ws, row_no, col_no, value, *, font=None, fill=None):
-        value = _xml_safe(value)
+        value = cell_safe(value)
         cell = ws.cell(row_no, col_no, value)
         if font is not None:
             cell.font = font
         if fill is not None:
             cell.fill = fill
-        if isinstance(value, str) and value:
-            stripped = value.lstrip(" \t\r\n")
-            if value[0] in "\t\r" or (stripped and stripped[0] in "=+-@|%"):
-                cell.data_type = "s"
-                cell.quotePrefix = True
+        if isinstance(value, str) and value and formula_like(value):
+            cell.data_type = "s"
+            cell.quotePrefix = True
         return cell
 
     def sheet(title, header, rows, first=False, preamble=None, row_fills=None):
@@ -1092,7 +1270,9 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
         return ws
 
     identity_mode = str((views.get("identity") or {}).get("mode") or "off")
-    mode_label = {"off": "legacy (identità non applicata)", "shadow": "anteprima identità", "on": "identità attiva"}.get(identity_mode, identity_mode)
+    if identity_mode not in {"off", "shadow", "on"}:
+        identity_mode = "off"
+    mode_label = {"off": "legacy (identità non applicata)", "shadow": "anteprima identità", "on": "identità attiva"}[identity_mode]
     state_labels = {
         "confirmed": "confermato", "auto_high": "automatico affidabile",
         "suggested": "suggerito da verificare", "unknown": "ignoto",
@@ -1118,27 +1298,49 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
 
         def joined(single, *list_fields):
             values: list[str] = []
+            declared_total = 0
             for field in list_fields:
                 raw = top(field)
                 if isinstance(raw, list):
                     values.extend(str(v) for v in raw if v)
+                    total = top(f"{field}_total")
+                    if isinstance(total, int) and total > len(raw):
+                        declared_total += total - len(raw)
             if single:
                 values.append(str(single))
             unique = list(dict.fromkeys(values))
-            return "; ".join(unique) if unique else None
+            if not unique:
+                return None
+            shown = unique[:LIST_CAP]
+            hidden = len(unique) - len(shown) + declared_total
+            text = "; ".join(shown)
+            if hidden:
+                text += f"; … (+{hidden} altri, totale {len(unique) + declared_total})"
+            return text
 
         canonical = top("canonical_name")
         candidate_name = top("candidate_canonical_name")
         product_uuid = top("product_uuid")
         candidate_uuid = top("candidate_product_uuid")
-        if state in {"provisional", "legacy", "legacy_unknown", "mixed"}:
+        # Canonico/UUID prodotto solo se qualificati: suggested/mixed/
+        # provisional/legacy/unknown mostrano solo il candidato, nelle
+        # colonne candidato. Liste nomi/UUID solo multi-prodotto.
+        qualified = state in {
+            "confirmed", "auto_high", "mixed_reliable", "mixed_preview",
+            "multi_product_reliable", "multi_product_preview",
+        }
+        multi = state in {"multi_product_reliable", "multi_product_preview"}
+        if not qualified:
             canonical = None
             product_uuid = None
-        canonical_cell = joined(canonical, "canonical_names")
+        canonical_cell = joined(
+            canonical, *(("canonical_names",) if multi else ())
+        )
         candidate_name_cell = joined(candidate_name, "candidate_canonical_names")
         product_uuid_cell = joined(
-            product_uuid, "product_uuids", "proposed_product_uuids"
-        ) if state not in {"provisional", "legacy", "legacy_unknown", "mixed"} else None
+            product_uuid,
+            *(("product_uuids", "proposed_product_uuids") if multi else ()),
+        ) if qualified else None
         candidate_uuid_cell = joined(candidate_uuid, "candidate_product_uuids")
         reliable = identity.get("reliable")
         would = identity.get("would_include_in_on")
@@ -1199,9 +1401,12 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
         for r in limited(deliveries["rows"]):
             cells = identity_cells(r, "")
             label = r["article"] + f" — {cells[1]}"
-            for value in (cells[3], cells[4], cells[5], cells[6]):
+            for prefix, value in (
+                ("canonico", cells[3]), ("candidato", cells[4]),
+                ("UUID", cells[5]), ("UUID candidato", cells[6]),
+            ):
                 if value:
-                    label += f" · {value}"
+                    label += f" · {prefix}: {value}"
             row_no = safe_append(ws, [label])
             invoice_days = set(r.get("invoice_date_days") or [])
             for day, value in (r.get("days") or {}).items():
@@ -1277,7 +1482,7 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
         ("Fatture ricevute", "invoices", invoices),
         ("Controlli XML", "xml_checks", xml_checks),
     ]
-    if any(returned_for(rows) < total_for(key, rows) for _, key, rows in _sections):
+    if _truncated_cells[0] or any(returned_for(rows) < total_for(key, rows) for _, key, rows in _sections):
         sheet(
             "Ambito export",
             ["Scheda", "Righe totali", "Righe esportate", "Troncato",
@@ -1287,7 +1492,13 @@ def build_workbook(views: dict, supplier: str, *, max_rows_per_sheet: int | None
                 "sì" if returned_for(rows) < total_for(key, rows) else "no",
                 limit if limit is not None else "nessuno",
                 scope_label(name, key, rows),
-            ] for name, key, rows in _sections],
+            ] for name, key, rows in _sections] + (
+                [["Celle troncate (limite Excel 32767 caratteri)",
+                  _truncated_cells[0], _truncated_cells[0], "sì",
+                  "32767 caratteri/cella",
+                  "Testo troncato con dichiarazione in cella"]]
+                if _truncated_cells[0] else []
+            ),
             preamble=[
                 [f"AMBITO EXPORT | ORDINI {supplier}"],
                 ["max_rows_per_sheet=0 esporta sole intestazioni e questo ambito."],

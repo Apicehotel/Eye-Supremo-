@@ -155,13 +155,13 @@ def test_on_generic_multi_uuid_selector_and_ask_contract_validation(db):
     ask = _report_from_rows([
         {"supplier": "A", "description": "Succo", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "row_total": 10, "product_identity": stale},
         mark_local_authoritative({"supplier": "B", "description": "Succo", "date": "2026-01-02", "unit": "pz", "unit_price": 30, "row_total": 30, "source": "local",
-         "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}}),
+         "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "applied": True, "would_be_reliable": True, "would_include_in_on": True, "exclusion_reason": None, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}}),
     ], "succo", identity_mode="on")
     assert ask["summary"]["average_price"] == 30.0
     assert ask["identity"]["excluded_rows"] == 1
-    assert _slim_invoice_rows([mark_local_authoritative({"source": "local", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}})])[0]["identity"]["product_uuid"] == pera.uuid
+    assert _slim_invoice_rows([mark_local_authoritative({"source": "local", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "applied": True, "would_be_reliable": True, "would_include_in_on": True, "exclusion_reason": None, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico}})], identity_mode="on")[0]["identity"]["product_uuid"] == pera.uuid
     # La sola stringa source=local in un payload non è provenienza.
-    assert _slim_invoice_rows([{"source": "local", "identity_source": "local_authoritative", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico, "source": "local_authoritative"}}])[0]["identity"]["product_uuid"] is None
+    assert _slim_invoice_rows([{"source": "local", "identity_source": "local_authoritative", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "applied": True, "would_be_reliable": True, "would_include_in_on": True, "exclusion_reason": None, "product_uuid": pera.uuid, "canonical_name": pera.nome_canonico, "source": "local_authoritative"}}], identity_mode="on")[0]["identity"]["product_uuid"] is None
     assert _slim_historical(report)["identity_matches"]
 
 

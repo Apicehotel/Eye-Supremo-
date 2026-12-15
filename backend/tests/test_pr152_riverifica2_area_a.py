@@ -516,16 +516,18 @@ def test_catalog_pagination_beyond_pool_and_mixed_cap(client, db, monkeypatch):
         "q": "Prodotto Misto Inventato", "skip": 2500, "limit": 50, "meta": 1,
     }).json()
     assert meta["source"] == "central"
-    assert meta["fetch_limit_per_term"] == 2000
+    assert meta["fetch_limit_per_term"] == 500
+    assert meta["fetch_limit_requested"] == 2000
+    assert meta["central_rpc_limit"] == 500
     assert meta["alias_fetch_limit"] == 2000
-    assert meta["max_reachable"] == 4000
+    assert meta["max_reachable"] == 500 * meta["fetch_terms"] + 2000
     assert meta["fetch_truncated"] is True
     assert meta["truncated"] is True
     assert meta["returned"] == 0
     assert meta["has_more"] is False
     assert meta["has_more_unknown"] is True
     assert meta["pagination_capped"] is True
-    assert meta["central_total_basis"] == "first_term_total_not_merged_pool"
+    assert meta["central_total_basis"] in {"single_term_total", "max_term_total_not_merged_pool"}
 
 
 def test_catalog_20k_page_batch_sql_performance(db, monkeypatch):

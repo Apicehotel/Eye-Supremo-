@@ -91,18 +91,79 @@ def _selector_identity_ok(match: dict[str, Any], product_uuid: str | None) -> bo
         return False
     if identity.get("product_status") != "active":
         return False
-    uuids = {
-        canonical_uuid(identity.get("product_uuid")),
-        canonical_uuid(identity.get("candidate_product_uuid")),
-    } - {None}
+    state = identity.get("state")
+    # Extra presenti ma incoerenti: fail-closed. Campi opzionali assenti
+    # (shape selettore storica) restano ammessi.
+    for field in ("match_status", "band"):
+        if field in identity and identity.get(field) != state:
+            return False
+    product_identity_uuid = canonical_uuid(identity.get("product_uuid"))
+    candidate_identity_uuid = canonical_uuid(identity.get("candidate_product_uuid"))
+    if "product_uuid" in identity and identity.get("product_uuid") is not None and product_identity_uuid is None:
+        return False
+    if "candidate_product_uuid" in identity and identity.get("candidate_product_uuid") is not None and candidate_identity_uuid is None:
+        return False
+    if (
+        product_identity_uuid and candidate_identity_uuid
+        and product_identity_uuid != candidate_identity_uuid
+    ):
+        return False
+    uuids = {product_identity_uuid, candidate_identity_uuid} - {None}
     if product_uuid not in uuids:
         return False
+    match_name = match.get("canonical_name")
+    match_name = match_name.strip() if isinstance(match_name, str) else None
+    for field in ("canonical_name", "candidate_canonical_name"):
+        if field in identity and identity.get(field) is not None:
+            name = identity.get(field)
+            if not isinstance(name, str) or not name.strip() or name.strip() != match_name:
+                return False
+    for field in ("reliable", "would_be_reliable", "would_include_in_on"):
+        if field in identity and type(identity.get(field)) is not bool:
+            return False
     if not (
         identity.get("reliable") is True
         or identity.get("would_include_in_on") is True
         or identity.get("would_be_reliable") is True
     ):
         return False
+    exclusion = identity.get("exclusion_reason", match.get("exclusion_reason"))
+    if exclusion not in (None, "identity_multiple_candidates"):
+        return False
+    if identity.get("would_include_in_on") is True and exclusion is not None:
+        return False
+    label = match.get("label")
+    if label is not None:
+        if label not in {
+            "identity_preview", "identity_multiple_candidates",
+            "identity_selected",
+        }:
+            return False
+        if label == "identity_multiple_candidates" and exclusion != "identity_multiple_candidates":
+            return False
+        if label in {"identity_preview", "identity_selected"} and exclusion is not None:
+            return False
+    purchases = match.get("purchases")
+    observations = match.get("observations", purchases)
+    if type(purchases) is int and type(observations) is int and purchases != observations:
+        return False
+    total_spend = finite_float(match.get("total_spend_eur"))
+    absolute_spend = finite_float(match.get("absolute_spend_eur"))
+    if (
+        total_spend is not None and absolute_spend is not None
+        and absolute_spend + 1e-9 < abs(total_spend)
+    ):
+        return False
+    occurrences = match.get("occurrences")
+    if occurrences is not None:
+        if isinstance(occurrences, list):
+            if type(purchases) is int and len(occurrences) != purchases:
+                return False
+        elif type(occurrences) is int:
+            if type(purchases) is int and occurrences != purchases:
+                return False
+        else:
+            return False
     return True
 
 
@@ -327,6 +388,20 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
     identity = row.get("identity") if isinstance(row.get("identity"), dict) else None
     contract = row.get("product_identity") if isinstance(row.get("product_identity"), dict) else None
     mode = identity_mode if identity_mode in {"off", "shadow", "on"} else None
+    if mode is None:
+        # Consumer mode assente/ignoto: mai derivarlo dal produttore né
+        # default on; identità non economica e nessun candidato esposto.
+        return {
+            "mode": "unknown", "state": "unknown", "band": "unknown",
+            "match_status": "unmatched", "match_score": None,
+            "identity_state": None, "product_status": None,
+            "reliable": False, "would_be_reliable": False,
+            "would_include_in_on": False, "product_uuid": None,
+            "candidate_product_uuid": None, "canonical_name": None,
+            "candidate_canonical_name": None,
+            "exclusion_reason": "central_identity_unverified",
+            "source": "unverified", "consumer_mode_unknown": True,
+        }
     if mode == "off":
         return {
             "mode": "off", "state": "legacy", "band": None, "match_status": None,
@@ -338,7 +413,7 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
         }
     if contract:
         validated = validate_central_identity_contract(contract)
-        consumer_mode = mode or (validated["mode"] if validated["mode"] in {"shadow", "on"} else "on")
+        consumer_mode = mode
         verified = bool(validated["reliable"])
         would = bool(validated["would_be_reliable"])
         would_include = bool(
@@ -378,7 +453,8 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
             "source": "central_contract",
         }
     if identity and _is_local_authoritative(row, identity):
-        consumer_mode = mode or (identity.get("mode") if identity.get("mode") in {"shadow", "on"} else "on")
+        consumer_mode = mode
+        producer_mode = identity.get("mode") if identity.get("mode") in {"shadow", "on"} else None
         raw_state = str(identity.get("state") or "unknown")
         state = raw_state if raw_state in KNOWN_IDENTITY_STATES else "unknown"
         match_status = identity.get("match_status")
@@ -411,8 +487,13 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
             state = "archived"
         elif identity_state in {"provisional", "legacy"} and state in {"confirmed", "auto_high", "suggested"}:
             state = str(identity_state)
-        applied = bool(
-            identity.get("would_include_in_on") is True
+        applied_shape = bool(
+            producer_mode in {"shadow", "on"}
+            and identity.get("would_include_in_on") is True
+            and identity.get("would_be_reliable") is True
+            and identity.get("reliable") is (producer_mode == "on")
+            and identity.get("exclusion_reason") is None
+            and ("applied" not in identity or identity.get("applied") is (producer_mode == "on"))
             and state in {"confirmed", "auto_high"}
             and match_status == state
             and band == state
@@ -423,18 +504,26 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
             and canonical_name
             and score_valid
         )
+        applied = bool(applied_shape and consumer_mode == "on" and producer_mode == "on")
+        preview_include = bool(applied_shape and consumer_mode == "shadow")
         proposed_candidate = candidate_uuid or product_uuid
+        proposed_name = candidate_name or canonical_name
         proposed = bool(
-            not applied
-            and identity.get("would_be_reliable") is True
+            not applied_shape
+            and producer_mode in {"shadow", "on"}
             and state == "suggested"
             and match_status == "suggested"
-            and band == "auto_high"
+            and band in {"suggested", "auto_high"}
+            and identity.get("would_be_reliable") is (band == "auto_high")
+            and identity.get("reliable") is False
+            and identity.get("would_include_in_on") is False
+            and identity.get("exclusion_reason") == "identity_suggested"
+            and ("applied" not in identity or identity.get("applied") is False)
             and proposed_candidate is not None
             and (candidate_uuid is None or product_uuid is None or candidate_uuid == product_uuid)
             and product_status == "active"
             and identity_state == "confirmed"
-            and (canonical_name or candidate_name)
+            and proposed_name
             and score_valid
         )
         return {
@@ -445,23 +534,31 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
             "match_score": score_value if score_valid else None,
             "identity_state": identity_state,
             "product_status": product_status,
-            "reliable": bool(applied and consumer_mode == "on"),
-            "would_be_reliable": bool(applied or proposed),
-            "would_include_in_on": applied,
-            "product_uuid": product_uuid if applied and consumer_mode == "on" else None,
+            "reliable": applied,
+            "would_be_reliable": bool(applied_shape or (proposed and band == "auto_high")),
+            "would_include_in_on": bool(applied or preview_include),
+            "product_uuid": product_uuid if applied else None,
             "candidate_product_uuid": (
-                candidate_uuid or (product_uuid if applied or proposed else None)
-            ) if applied or proposed else None,
-            "canonical_name": canonical_name if applied else (
-                candidate_name or canonical_name if proposed else None
+                proposed_candidate if proposed
+                else product_uuid if applied_shape and not applied else None
             ),
-            "candidate_canonical_name": candidate_name if proposed else None,
-            "exclusion_reason": None if applied else sanitized_exclusion_reason(
-                identity.get("exclusion_reason"), state
+            "canonical_name": canonical_name if applied_shape else (
+                proposed_name if proposed else None
+            ),
+            "candidate_canonical_name": (
+                proposed_name if proposed
+                else canonical_name if applied_shape and not applied else None
+            ),
+            "exclusion_reason": (
+                None if applied or preview_include
+                else "central_identity_unverified" if applied_shape
+                else sanitized_exclusion_reason(
+                    identity.get("exclusion_reason"), state
+                )
             ),
             "source": "local_authoritative",
         }
-    consumer_mode = mode or "on"
+    consumer_mode = mode
     # Dict identity non autorevole: stato dichiarato per badge/ragione, ma
     # mai economico e nessun product_uuid/canonico esposto come prova.
     declared_state = str((identity or {}).get("state") or "unknown")
@@ -473,8 +570,31 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
     band = (identity or {}).get("band")
     match_status = (identity or {}).get("match_status")
     candidate_uuid = canonical_uuid((identity or {}).get("candidate_product_uuid"))
+    candidate_name_raw = (identity or {}).get("candidate_canonical_name")
+    candidate_name = (
+        candidate_name_raw.strip()
+        if isinstance(candidate_name_raw, str) and candidate_name_raw.strip() else None
+    )
     identity_state = (identity or {}).get("identity_state")
     product_status = (identity or {}).get("product_status")
+    # Suggested qualificato dichiarato: candidato/nome esposti solo con
+    # shape completa coerente; extra reliable/applied/would incoerenti
+    # azzerano candidato e proposta.
+    suggested_qualified = bool(
+        declared_state == "suggested"
+        and match_status == "suggested"
+        and band in {"suggested", "auto_high"}
+        and identity_state == "confirmed"
+        and product_status == "active"
+        and candidate_uuid is not None
+        and candidate_name
+        and (identity or {}).get("reliable") is False
+        and (identity or {}).get("would_be_reliable") is (band == "auto_high")
+        and (identity or {}).get("would_include_in_on") is False
+        and (identity or {}).get("exclusion_reason") == "identity_suggested"
+        and ("applied" not in (identity or {}) or (identity or {}).get("applied") is False)
+        and canonical_uuid((identity or {}).get("product_uuid")) is None
+    )
     return {
         "mode": consumer_mode,
         "state": declared_state,
@@ -484,12 +604,12 @@ def _slim_identity(row: dict[str, Any], *, identity_mode: str | None = None) -> 
         "identity_state": identity_state if identity_state in KNOWN_IDENTITY_STATES else None,
         "product_status": product_status if product_status in {"active", "archived", "merged"} else None,
         "reliable": False,
-        "would_be_reliable": False,
+        "would_be_reliable": bool(suggested_qualified and band == "auto_high"),
         "would_include_in_on": False,
         "product_uuid": None,
-        "candidate_product_uuid": candidate_uuid if declared_state == "suggested" else None,
-        "canonical_name": None,
-        "candidate_canonical_name": None,
+        "candidate_product_uuid": candidate_uuid if suggested_qualified else None,
+        "canonical_name": candidate_name if suggested_qualified else None,
+        "candidate_canonical_name": candidate_name if suggested_qualified else None,
         "exclusion_reason": (
             identity_state_reason(declared_state)
             if declared_state != "unknown" else "central_identity_unverified"
@@ -939,10 +1059,12 @@ def _row_spend(row: dict[str, Any]) -> float:
 
 
 def _row_price(row: dict[str, Any]) -> float | None:
+    # normalized_price=0/non valido non nasconde unit_price/price validi.
     for key in ("normalized_price", "unit_price", "price"):
         if row.get(key) is not None:
             value = finite_float(row.get(key))
-            return value if value is not None and value > 0 else None
+            if value is not None and value > 0:
+                return value
     return None
 
 def _excluded_point(row: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any]:
@@ -1020,13 +1142,14 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             identity["label"] = label
         return identity, capped, meta
 
-    def selector_matches(pool: list[dict], *, label: str) -> list[dict]:
+    def selector_matches(pool: list[dict], *, label: str, only_unit: str | None = None) -> list[dict]:
         matches = []
         uuid_values = sorted({item["declared_uuid"] or item["uuid"] for item in pool if item["declared_uuid"] or item["uuid"]})
         for uuid_value in uuid_values:
             for unit_value in sorted({
                 item["unit"] for item in pool
                 if (item["declared_uuid"] or item["uuid"]) == uuid_value
+                and (only_unit is None or item["unit"] == only_unit)
             }):
                 values = [
                     item for item in pool
@@ -1049,7 +1172,12 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
                     identity.get("canonical_name") or identity.get("candidate_canonical_name")
                 )
                 if not name or not _selector_identity_ok(
-                    {"identity": identity}, uuid_value
+                    {
+                        "identity": identity, "canonical_name": name,
+                        "label": label,
+                        "exclusion_reason": identity["exclusion_reason"],
+                        **totals,
+                    }, uuid_value
                 ):
                     continue
                 matches.append({
@@ -1125,6 +1253,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
             matches = selector_matches(
                 preview_pool,
                 label="identity_multiple_candidates" if len(preview_uuids) > 1 else "identity_preview",
+                only_unit=preview_unit if len(preview_uuids) == 1 else None,
             )
         entries = []
         excluded = []
@@ -1321,6 +1450,7 @@ def _report_from_rows(rows: list[dict[str, Any]], product_needle: str, *, identi
         matches = selector_matches(
             preview_pool,
             label="identity_multiple_candidates" if len(declared_uuids) > 1 else "identity_preview",
+            only_unit=preview_dominant_unit if len(declared_uuids) == 1 else None,
         )
         if identity is not None:
             identity["preview_product_uuids"] = declared_uuids
@@ -1533,7 +1663,7 @@ def _selector_preview_entry_map(
             unit_counts[entry["identity"]["_selector_unit"]] += entry.get("rows_count", 1)
     dominant_unit = None
     if len(preview_uuids) == 1 and unit_counts:
-        dominant_unit = _dominant_unit(unit_counts, preferred=preferred_units)
+        dominant_unit = _dominant_unit(unit_counts)
     for entries in union.values():
         for entry in entries:
             identity = entry["identity"]
@@ -2021,7 +2151,39 @@ def _merge_selector_reports(
     (stesso report non raddoppia); senza, match identici deduplicati e
     match diversi sommati solo se non identici (limite dichiarato).
     """
-    mode = identity_mode if identity_mode in {"shadow", "on"} else "on"
+    if identity_mode not in {"shadow", "on"}:
+        # Mode esplicitamente assente/invalido: fail-closed, nessun
+        # match economico/preview e ragione dichiarata.
+        capped, meta = _union_excluded_points([report, row_report])
+        entries = [{
+            "spend_eur": finite_float(point.get("spend_eur")) or 0,
+            "identity": {
+                **(point.get("identity") or {}),
+                "mode": "unknown", "reliable": False,
+                "would_be_reliable": False, "would_include_in_on": False,
+                "exclusion_reason": "central_identity_unverified",
+            },
+        } for point in capped]
+        return {
+            **report, "summary": None, "suppliers": [], "dates": [],
+            "units": [],
+            "identity": {
+                **reliability_summary(entries, mode="shadow"),
+                "mode": "unknown", "consumer_mode_unknown": True,
+                "source": "identity_selector", "product_uuid": None,
+                "preview_product_uuids": [],
+                "preview_comparison_unit": None,
+                "exclusion_reason": "central_identity_unverified",
+                "label": "central_identity_unverified",
+                "excluded_points_total": meta["excluded_points_total"],
+                "excluded_points_truncated": meta["excluded_points_truncated"],
+                "excluded_points_total_is_upper_bound": meta["excluded_points_total_is_upper_bound"],
+                "selector_occurrences_unknown": False,
+            },
+            "identity_matches": [], "matches": [],
+            "excluded_identity_points": capped, **meta,
+        }
+    mode = identity_mode
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     occurrences_unknown = False
     for source in (report, row_report):
@@ -2178,6 +2340,9 @@ def _merge_selector_reports(
         for match in matches:
             preview_unit_counts[match["unit"]] += match["purchases"]
     preview_unit = _dominant_unit(preview_unit_counts)
+    if mode == "shadow" and len(selector_uuids) == 1 and preview_unit:
+        # Come report: singolo UUID preview solo unità dominante.
+        matches = [match for match in matches if match["unit"] == preview_unit]
     identity = {
         **(report.get("identity") or {}),
         **reliability_summary(entries, mode=mode),

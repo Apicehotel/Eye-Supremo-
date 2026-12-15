@@ -367,7 +367,7 @@ def test_diagnostics_and_central_contract(db):
     assert suggested_contract["candidate_product_uuid"] == suggested_product.uuid
     assert suggested_contract["reliable"] is False
     agent_report = _report_from_rows([
-        mark_local_authoritative({"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "source": "local", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "would_include_in_on": True, "product_uuid": product.uuid, "canonical_name": product.nome_canonico}}),
+        mark_local_authoritative({"supplier": "Fornitore Inventato", "description": "Prodotto inventato", "date": "2026-01-01", "unit": "pz", "unit_price": 10, "source": "local", "identity": {"mode": "on", "state": "confirmed", "band": "confirmed", "match_status": "confirmed", "product_status": "active", "identity_state": "confirmed", "reliable": True, "applied": True, "would_be_reliable": True, "would_include_in_on": True, "exclusion_reason": None, "product_uuid": product.uuid, "canonical_name": product.nome_canonico}}),
         {"supplier": "Altro Inventato", "description": "Prodotto inventato", "date": "2026-01-02", "unit": "pz", "unit_price": 1, "identity": {"reliable": False, "product_uuid": product.uuid}},
     ], "prodotto inventato", identity_mode="on")
     assert [block["supplier"] for block in agent_report["suppliers"]] == ["Fornitore Inventato"]

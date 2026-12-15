@@ -5,7 +5,7 @@ import logging
 from collections import Counter, defaultdict
 from types import SimpleNamespace
 from decimal import Decimal
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from .models import AppSetting, Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRowPolicy, Product, Supplier
@@ -115,7 +115,15 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
     Restituisce anche errore e metadati di troncamento: la cache non deve
     rompere il report, ma un cap non deve sembrare completezza.
     """
-    meta = {"cache_limit": REPORT_CACHE_LIMIT, "cache_total": None, "cache_truncated": False, "cache_preview_total": None, "cache_preview_returned": 0, "cache_preview_truncated": False}
+    meta = {
+        "cache_limit": REPORT_CACHE_LIMIT, "cache_total": None,
+        "cache_returned": 0, "cache_offset": 0, "cache_next_offset": None,
+        "cache_has_more": False, "cache_has_more_unknown": False,
+        "cache_truncated": False, "cache_preview_total": None,
+        "cache_preview_returned": 0, "cache_preview_offset": 0,
+        "cache_preview_next_offset": None, "cache_preview_has_more": False,
+        "cache_preview_truncated": False,
+    }
     try:
         from .central_cache import cached_row_search
 
@@ -126,9 +134,35 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
         preview_items = page.get("identity_preview_results") or []
         meta["cache_preview_total"] = page.get("identity_preview_total")
         meta["cache_preview_returned"] = len(preview_items)
+        meta["cache_preview_offset"] = page.get("identity_preview_offset", 0)
+        preview_total = page.get("identity_preview_total")
+        preview_has_more = bool(page.get("identity_preview_has_more")) or bool(
+            type(preview_total) is int
+            and meta["cache_preview_offset"] + len(preview_items) < preview_total
+        )
+        meta["cache_preview_has_more"] = preview_has_more
+        meta["cache_preview_next_offset"] = page.get("identity_preview_next_offset") or (
+            meta["cache_preview_offset"] + len(preview_items)
+            if preview_has_more and preview_items else None
+        )
         meta["cache_preview_truncated"] = bool(page.get("identity_preview_truncated"))
         items = [*items, *preview_items]
         meta["cache_total"] = page.get("total")
+        meta["cache_returned"] = len(page.get("items", []))
+        meta["cache_offset"] = page.get("offset", 0)
+        cache_has_more = bool(page.get("has_more")) or bool(
+            type(page.get("total")) is int
+            and meta["cache_offset"] + meta["cache_returned"] < page["total"]
+        )
+        meta["cache_has_more"] = cache_has_more
+        meta["cache_next_offset"] = page.get("next_offset") or (
+            meta["cache_offset"] + meta["cache_returned"]
+            if cache_has_more and meta["cache_returned"] else None
+        )
+        meta["cache_has_more_unknown"] = bool(
+            page.get("has_more_unknown")
+            or (cache_has_more and not meta["cache_returned"])
+        )
         meta["cache_truncated"] = bool(
             isinstance(page.get("total"), int) and page["total"] > len(page.get("items", []))
         )
@@ -150,15 +184,18 @@ def _cache_observations(db: Session, product_query: str) -> tuple[list[dict], st
             code and normalize_supplier_code(code)
             and normalize_supplier_code(code) == normalize_supplier_code(product_query)
         )
+        # Solo nomi qualificati dal validatore: un candidato rejected/
+        # conflict autodichiarato non rende rilevante la riga cache.
+        validated_contract = validate_central_identity_contract(contract) if contract else {}
         contract_names = {
-            normalize_text(str(contract.get(key) or ""))
+            normalize_text(str(validated_contract.get(key) or ""))
             for key in ("canonical_name", "candidate_canonical_name")
         }
         contract_name_matches = normalize_text(product_query) in contract_names - {""}
         if not description_matches and not contract and not code_matches:
             continue
-        raw = item.get("normalized_price")
-        price = _money(raw if raw not in (None, 0, "0") else item.get("unit_price"))
+        raw = finite_float(item.get("normalized_price"))
+        price = _money(raw if raw is not None and raw > 0 else item.get("unit_price"))
         if not item.get("invoice_date"):
             continue
         out.append({
@@ -385,6 +422,7 @@ def historical_product_report(
     *,
     product_uuid: str | None = None,
     product_id: int | None = None,
+    offset: int = 0,
 ) -> dict:
     # Estrae il prodotto dalla domanda («chi mi vende meglio i bomboloni» → bomboloni).
     product_query = extract_product_query(query) or normalize_text(query)
@@ -493,17 +531,60 @@ def historical_product_report(
         .where(or_(*semantic_clauses, *identity_clauses))
         .where(or_(InvoiceRowPolicy.analysis_status.is_(None), InvoiceRowPolicy.analysis_status == "product"))
     )
-    # Tetto di materializzazione dichiarato: oltre il cap si tengono le
-    # osservazioni più recenti e ``sources.local_truncated`` lo dichiara.
-    local_truncated = False
+    # Totale locale esatto prima del cap/pagina: il cap non perde il
+    # totale, lo dichiara in sources insieme a offset/next/beyond.
+    local_offset = max(0, int(offset or 0))
+    count_stmt = (
+        select(func.count(func.distinct(InvoiceRow.id)))
+        .select_from(InvoiceRow)
+        .join(Invoice, Invoice.id == InvoiceRow.invoice_id)
+        .join(Supplier, Supplier.id == Invoice.supplier_id)
+        .outerjoin(Product, Product.id == InvoiceRow.product_id)
+        .outerjoin(InvoiceRowPolicy, InvoiceRowPolicy.row_id == InvoiceRow.id)
+        .outerjoin(InvoiceRowMatch, InvoiceRowMatch.invoice_row_id == InvoiceRow.id)
+        .where(or_(*semantic_clauses, *identity_clauses))
+        .where(or_(InvoiceRowPolicy.analysis_status.is_(None), InvoiceRowPolicy.analysis_status == "product"))
+    )
+    local_total = int(db.scalar(count_stmt) or 0)
+    # Tetto di materializzazione dichiarato: senza limit esplicito oltre
+    # il cap si tengono le osservazioni più recenti; con limit esplicito
+    # la pagina è cronologica ascendente (semantica storica).
     if limit is not None and limit > 0:
-        stmt = stmt.order_by(Invoice.data.asc(), InvoiceRow.id.asc()).limit(limit)
+        local_limit = min(int(limit), REPORT_RECORD_LIMIT)
+        stmt = (
+            stmt.order_by(Invoice.data.asc(), InvoiceRow.id.asc())
+            .offset(local_offset).limit(local_limit)
+        )
         records = db.execute(stmt).all()
+        local_ordering = "invoice_date_asc"
     else:
-        stmt = stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc()).limit(REPORT_RECORD_LIMIT + 1)
-        records = db.execute(stmt).all()
-        local_truncated = len(records) > REPORT_RECORD_LIMIT
-        records = list(reversed(records[:REPORT_RECORD_LIMIT]))
+        local_limit = REPORT_RECORD_LIMIT
+        stmt = (
+            stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())
+            .offset(local_offset).limit(local_limit)
+        )
+        records = list(reversed(db.execute(stmt).all()))
+        local_ordering = "invoice_date_desc_page_then_asc"
+    local_returned = len(records)
+    local_has_more = local_offset + local_returned < local_total
+    local_meta = {
+        "local_total": local_total,
+        "local_returned": local_returned,
+        "local_offset": local_offset,
+        "local_limit": local_limit,
+        "local_requested_limit": limit,
+        "local_cap": REPORT_RECORD_LIMIT,
+        "local_truncated": local_returned < local_total,
+        "local_has_more": local_has_more,
+        "local_has_more_known": local_has_more,
+        "local_has_more_unknown": False,
+        "local_next_offset": local_offset + local_returned if local_has_more else None,
+        "local_offset_beyond_total": bool(
+            local_offset >= local_total and (local_total or local_offset)
+        ),
+        "local_ordering": local_ordering,
+        "local_total_basis": "matching_local_rows_before_cap_page",
+    }
 
     def _record_tuple(values):
         (
@@ -561,7 +642,10 @@ def historical_product_report(
     identity_entries: list[dict] = []
     excluded_identity_points: list[dict] = []
     excluded_point_objects: set[int] = set()
-    excluded_occurrence_counts: Counter = Counter()
+    # Conteggio per chiave -> sorgente: il confronto con le altre
+    # sorgenti è O(sorgenti), mai una scansione di tutte le chiavi
+    # per ogni escluso (niente dedupe quadratico su 20k righe).
+    excluded_occurrence_counts: dict[tuple, Counter] = {}
     excluded_points_total = 0
 
     def add_excluded_point(point: dict) -> None:
@@ -579,13 +663,13 @@ def historical_product_report(
         source = str(point.get("source") or "local")
         if point.get("invoice") and point.get("description"):
             key = occurrence_key(point)
-            same_source = excluded_occurrence_counts[(key, source)]
+            counts = excluded_occurrence_counts.setdefault(key, Counter())
+            same_source = counts[source]
             other_sources = max(
-                (count for (k, src), count in excluded_occurrence_counts.items()
-                 if k == key and src != source),
+                (count for src, count in counts.items() if src != source),
                 default=0,
             )
-            excluded_occurrence_counts[(key, source)] += 1
+            counts[source] += 1
             if same_source < other_sources:
                 return  # copia di un'occorrenza già contata da altra sorgente
         excluded_points_total += 1
@@ -599,6 +683,27 @@ def historical_product_report(
             "excluded_points_truncated": excluded_points_total > len(excluded_identity_points),
             "excluded_points_limit": EXCLUDED_POINTS_LIMIT,
         }
+
+    def reconcile_excluded_points() -> None:
+        """Esclusi finali = entry con would_include falso, una volta.
+
+        I gate intermedi (multi-candidato shadow, unità, selettore)
+        possono ribaltare would_include/ragione: senza riconciliazione
+        un punto incluso in preview restava anche tra gli esclusi, e un
+        terzo UUID escluso restava would_include senza ragione.
+        """
+        nonlocal excluded_points_total
+        excluded_identity_points.clear()
+        excluded_point_objects.clear()
+        excluded_occurrence_counts.clear()
+        excluded_points_total = 0
+        if mode == "off":
+            return
+        for entry in identity_entries:
+            identity = entry.get("identity") or {}
+            candidate = entry.get("candidate")
+            if candidate is not None and not identity.get("would_include_in_on"):
+                add_excluded_point(candidate)
     grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
     supplier_names: dict[str, str] = {}
     supplier_ids: dict[str, object] = {}
@@ -694,13 +799,17 @@ def historical_product_report(
                 identity_product is not None
                 and candidate_product_ids
                 and identity_product.id not in candidate_product_ids
-                and (clause_relevant or target_product is not None)
+                and entry_identity.get("state") in {"confirmed", "auto_high", "suggested"}
             )
             if other_product:
+                # Anche multi-candidato senza target/clausola: il terzo
+                # UUID è escluso dichiarato, mai would_include/summary.
                 entry_identity["would_include_in_on"] = False
                 entry_identity["reliable"] = False if mode == "on" else entry_identity.get("reliable")
                 entry_identity["exclusion_reason"] = "identity_other_product"
                 entry_identity["label"] = "identity_other_product"
+                if not clause_kind:
+                    entry_identity["search_reason"] = "identity_other_product"
             elif mode == "shadow" and len(identity_candidates) > 1 and entry_identity.get("would_include_in_on"):
                 entry_identity["would_include_in_on"] = False
                 entry_identity["exclusion_reason"] = "identity_multiple_candidates"
@@ -879,11 +988,19 @@ def historical_product_report(
         contract_uuid = canonical_uuid(central_identity.get("product_uuid")) or canonical_uuid(
             central_identity.get("candidate_product_uuid")
         )
-        contract_name = central_identity.get("canonical_name") or central_identity.get("candidate_canonical_name")
+        # Rilevanza solo da UUID/nome qualificati dal validatore (o da
+        # UUID locale provisional/legacy noto, per dichiarare il blocco):
+        # candidato rejected/conflict autodichiarato non è rilevante.
+        prevalidated = validate_central_identity_contract(central_identity) if central_identity else {}
+        qualified_uuid = canonical_uuid(prevalidated.get("product_uuid")) or canonical_uuid(
+            prevalidated.get("candidate_product_uuid")
+        )
+        qualified_name = prevalidated.get("canonical_name") or prevalidated.get("candidate_canonical_name")
         contract_relevant = bool(
             item.get("description_matches") or item.get("code_matches")
-            or (contract_uuid and contract_uuid in candidate_uuids)
-            or (contract_name and normalize_text(str(contract_name)) == q)
+            or (qualified_uuid and qualified_uuid in candidate_uuids)
+            or (contract_uuid and contract_uuid in unconfirmed_candidate_uuids)
+            or (qualified_name and normalize_text(str(qualified_name)) == q)
         )
         if mode == "off":
             if not item.get("description_matches") or not item.get("price_valid"):
@@ -895,13 +1012,16 @@ def historical_product_report(
         if mode != "off":
             target = selected_product or preview_product
             expected_uuid = canonical_uuid(target.uuid) if target and identity_product_usable(target) else None
-            validated = validate_central_identity_contract(
-                central_identity, expected_product_uuid=expected_uuid
+            validated = prevalidated
+            verified = bool(
+                validated.get("reliable")
+                and (expected_uuid is None or qualified_uuid == expected_uuid)
+                and (not candidate_uuids or qualified_uuid in candidate_uuids)
             )
-            verified = bool(validated["reliable"])
             other_product = bool(
-                expected_uuid and contract_uuid and contract_uuid != expected_uuid
-                and central_identity.get("match_status") in {"confirmed", "auto_high", "suggested"}
+                qualified_uuid and candidate_uuids
+                and qualified_uuid not in candidate_uuids
+                and validated.get("state") in {"confirmed", "auto_high", "suggested"}
             )
             blocked_state = unconfirmed_candidate_uuids.get(contract_uuid) if contract_uuid else None
             # Contratto shadow would-be coerente con ``on``: in shadow è
@@ -1030,19 +1150,22 @@ def historical_product_report(
             if not entry.get("_would_original"):
                 continue
             identity = entry.get("identity") or {}
-            if len(preview_uuids) > 1:
+            if not entry.get("_price"):
+                identity["would_include_in_on"] = False
+                identity["exclusion_reason"] = "invalid_price"
+                identity["label"] = "invalid_price"
+            elif len(preview_uuids) > 1:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "identity_multiple_candidates"
                 identity["label"] = "identity_multiple_candidates"
-            elif not entry.get("_price"):
-                identity["would_include_in_on"] = False
-                identity["exclusion_reason"] = "invalid_price"
             elif preview_dominant and str(entry.get("_unit") or "pz").lower() != preview_dominant:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "unit_incompatible"
+                identity["label"] = "unit_incompatible"
             else:
                 identity["would_include_in_on"] = True
                 identity["exclusion_reason"] = None
+                identity.pop("label", None)
             if not identity.get("would_include_in_on") and entry.get("candidate"):
                 add_excluded_point(entry["candidate"])
 
@@ -1062,12 +1185,17 @@ def historical_product_report(
             if identity.get("would_include_in_on"):
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "identity_multiple_candidates"
+                identity["label"] = "identity_multiple_candidates"
         for entry in identity_entries:
             if entry.get("candidate"):
                 add_excluded_point(entry["candidate"])
         for match_item in matches:
             match_item["exclusion_reason"] = "identity_multiple_candidates"
             match_item["label"] = "identity_multiple_candidates"
+            if isinstance(match_item.get("identity"), dict):
+                match_item["identity"]["exclusion_reason"] = "identity_multiple_candidates"
+                match_item["identity"]["label"] = "identity_multiple_candidates"
+                match_item["identity"]["would_include_in_on"] = False
         if len(matches) < 2:
             matches = []
             for uuid_value in sorted(reliable_uuids):
@@ -1107,6 +1235,7 @@ def historical_product_report(
                     ],
                     "recognition": None,
                     })
+        reconcile_excluded_points()
         return {
             "query": query, "summary": None, "suppliers": [], "dates": [], "units": [],
             "identity": {
@@ -1120,7 +1249,7 @@ def historical_product_report(
             "excluded_identity_points": excluded_identity_points,
             **excluded_meta(),
             "comparison_note": "Più prodotti affidabili corrispondono alla ricerca: scegli la variante prima del confronto economico.",
-            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
+            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, **local_meta, **cache_meta},
         }
     if mode == "on" and selected_product is None and len(reliable_uuids) == 1:
         selected_product = reliable_products.get(next(iter(reliable_uuids)))
@@ -1170,6 +1299,7 @@ def historical_product_report(
             "preview_product_uuids": sorted(preview_uuids) if mode == "shadow" and "preview_uuids" in locals() else [],
             "source": "local",
         } if mode != "off" else {**identity_mode_semantics(mode), "applied": False}
+        reconcile_excluded_points()
         return {
             "query": query,
             "summary": None,
@@ -1180,7 +1310,7 @@ def historical_product_report(
             "identity_matches": _identity_candidate_matches(db, identity_candidates, mode, entries=identity_entries) if mode != "off" else [],
             "excluded_identity_points": excluded_identity_points,
             **excluded_meta(),
-            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
+            "sources": {"local": local_points, "cache": cache_points, "suppliers": 0, "cache_complete": _cache_complete(db), "cache_error": cache_error, **local_meta, **cache_meta},
         }
 
     # Do not compare unlike units. The dominant unit is the one with the most observations.
@@ -1234,6 +1364,7 @@ def historical_product_report(
             if identity.get("would_include_in_on") and key in point_keys and key not in comparable_keys:
                 identity["would_include_in_on"] = False
                 identity["exclusion_reason"] = "unit_incompatible"
+                identity["label"] = "unit_incompatible"
                 add_excluded_point(candidate)
         selected_payload = product_identity_payloads(db, [selected_product.id], mode=mode, include_aliases=True).get(selected_product.id) if selected_product else {}
         identity = {
@@ -1275,6 +1406,7 @@ def historical_product_report(
         }
     else:
         identity = {**identity_mode_semantics(mode), "applied": False}
+    reconcile_excluded_points()
     return {
         "query": query,
         "summary": summary,
@@ -1292,7 +1424,7 @@ def historical_product_report(
             if mode == "shadow" else
             "I confronti tra fornitori usano solo prezzi con la stessa unità normalizzata."
         ),
-        "sources": {"local": local_points, "cache": cache_points, "suppliers": len(supplier_blocks), "cache_complete": _cache_complete(db), "cache_error": cache_error, "local_truncated": local_truncated, "local_limit": REPORT_RECORD_LIMIT, **cache_meta},
+        "sources": {"local": local_points, "cache": cache_points, "suppliers": len(supplier_blocks), "cache_complete": _cache_complete(db), "cache_error": cache_error, **local_meta, **cache_meta},
     }
 
 

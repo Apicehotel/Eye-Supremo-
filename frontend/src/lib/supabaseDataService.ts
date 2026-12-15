@@ -5,7 +5,7 @@
 import type { ApiArea, DataService } from "./dataService.ts";
 import { HOTELS } from "./reviewLexicon.ts";
 import * as reviewsEngine from "./reviewsEngine.ts";
-import { ONLINE_SEARCH_FETCH_CAP, shapeOnlineSearchResult } from "./productIdentity.ts";
+import { ONLINE_SEARCH_FETCH_CAP, shapeOnlineInvoicePage, shapeOnlineSearchResult } from "./productIdentity.ts";
 
 const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env || {};
 const baseUrl = String(env.VITE_SUPABASE_URL || "").replace(/\/+$/, "");
@@ -222,7 +222,7 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
     }
     const r = await gateway({ action: "invoice_page", limit, offset });
     if (r.status !== 200) return failure(r);
-    return reply({ enabled: true, items: r.data.items || [], count: (r.data.items || []).length, total: r.data.total, total_declared: r.data.total_declared ?? r.data.total, fetched_count: (r.data.items || []).length, fetch_truncated: r.data.fetch_truncated, truncated: r.data.truncated, has_more: r.data.has_more, scope: r.data.scope, counts_scope: r.data.counts_scope, offset: r.data.offset ?? offset, limit: r.data.limit ?? limit, source: "supabase", identity: r.data.identity, suppliers: r.data.suppliers, supplier_count: r.data.supplier_count, supplier_count_all: r.data.supplier_count_all, suppliers_reliable: r.data.suppliers_reliable, supplier_count_reliable: r.data.supplier_count_reliable, suppliers_would_include: r.data.suppliers_would_include, supplier_count_would_include: r.data.supplier_count_would_include, reliable_rows: r.data.reliable_rows, would_include_rows: r.data.would_include_rows });
+    return reply(shapeOnlineInvoicePage(r.data, { limit, offset }));
   }
   return unavailable();
 }
@@ -257,7 +257,9 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
       total_truncated: fetchTruncated, total_is_pool: true,
       central_total: centralTotal,
       total_basis: "online_page_only",
-      has_more: fetchTruncated || skip + items.length < allItems.length,
+      has_more: skip + items.length < allItems.length,
+      next_offset: skip + items.length < allItems.length ? skip + items.length : null,
+      beyond_pool: allItems.length > 0 && skip >= allItems.length,
       pagination_capped: fetchTruncated,
       max_reachable: fetchTruncated ? limit : null,
     });

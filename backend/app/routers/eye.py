@@ -673,6 +673,13 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                         "identity_preview_results": row_page.get("identity_preview_results") or [],
                         "identity_preview_total": row_page.get("identity_preview_total") or 0,
                         "identity_preview_returned": row_page.get("identity_preview_returned") or 0,
+                        "identity_preview_offset": row_page.get("identity_preview_offset", offset),
+                        "identity_preview_limit": row_page.get("identity_preview_limit", limit),
+                        "identity_preview_has_more": bool(row_page.get("identity_preview_has_more")),
+                        "identity_preview_has_more_known": bool(row_page.get("identity_preview_has_more_known")),
+                        "identity_preview_has_more_unknown": bool(row_page.get("identity_preview_has_more_unknown")),
+                        "identity_preview_next_offset": row_page.get("identity_preview_next_offset"),
+                        "identity_preview_offset_beyond_pool": bool(row_page.get("identity_preview_offset_beyond_pool")),
                         "identity_preview_truncated": bool(row_page.get("identity_preview_truncated")),
                         "identity_preview_suppliers": row_page.get("identity_preview_suppliers") or [],
                         "identity_preview_supplier_count": row_page.get("identity_preview_supplier_count") or 0,
@@ -680,10 +687,13 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                         "identity_preview_supplier_count_would_include": row_page.get("identity_preview_supplier_count_would_include") or 0,
                         "fetched_total": row_page.get("fetched_total"),
                         "fetched_truncated": bool(row_page.get("fetched_truncated")),
-                        "has_more": bool(offset + row_page["count"] < row_page["total"]),
-                        "has_more_known": bool(offset + row_page["count"] < row_page["total"]),
-                        "has_more_unknown": False,
-                        "next_offset": offset + row_page["count"] if offset + row_page["count"] < row_page["total"] else None,
+                        "pool_total": row_page.get("pool_total", row_page["total"]),
+                        "unlimited": bool(row_page.get("unlimited")),
+                        "has_more": bool(row_page.get("has_more")),
+                        "has_more_known": bool(row_page.get("has_more_known")),
+                        "has_more_unknown": bool(row_page.get("has_more_unknown")),
+                        "next_offset": row_page.get("next_offset"),
+                        "offset_beyond_pool": bool(row_page.get("offset_beyond_pool")),
                         "source": "sqlite-cache",
                         "scope": row_page.get("scope") or "full-cache",
                         "sync": status,
@@ -724,27 +734,56 @@ async def central_invoices(q: str = "", limit: int = Query(50, ge=1, le=5000), o
                 if badge is not None:
                     copy["identity"] = badge
                 items.append(copy)
+            effective_limit = max(1, min(int(limit or 50), 500))
+            raw_count = len(items)
+            items = items[:effective_limit]
+            producer_total = central.get("total")
+            producer_total = producer_total if type(producer_total) is int and producer_total >= 0 else None
+            total_incoherent = bool(
+                producer_total is not None and producer_total < offset + raw_count
+            ) or raw_count > effective_limit
+            pool_total = max(producer_total or 0, offset + len(items))
+            has_more_known = offset + len(items) < pool_total
+            has_more_unknown = bool(
+                not has_more_known
+                and (central.get("has_more") or central.get("has_more_unknown") or total_incoherent)
+            )
+            preview_total = central.get("identity_preview_total")
+            preview_total = preview_total if type(preview_total) is int and preview_total >= 0 else 0
+            preview_results = central.get("identity_preview_results") or []
+            preview_returned = len(preview_results) if isinstance(preview_results, list) else 0
+            preview_has_more = preview_returned < preview_total
             central = {
                 **central,
                 "items": items,
                 "count": len(items),
-                "total": central.get("total", len(items)),
-                "offset": central.get("offset", offset),
-                "pool_total": central.get("pool_total", central.get("total", len(items))),
+                "total": pool_total,
+                "offset": offset,
+                "pool_total": pool_total,
                 "total_is_fetched_pool": True,
-                "fetched_total": central.get("fetched_total", len(items)),
-                "fetched_truncated": bool(central.get("fetched_truncated")),
-                "truncated": bool(central.get("truncated") or central.get("fetched_truncated")),
+                "fetched_total": central.get("fetched_total", raw_count),
+                "fetched_truncated": bool(central.get("fetched_truncated") or total_incoherent),
+                "fetched_total_incoherent": total_incoherent,
+                "fetched_over_cap": raw_count > effective_limit,
+                "truncated": bool(central.get("truncated") or central.get("fetched_truncated") or total_incoherent),
                 "scope": central.get("scope") or "fetched_pool_page_items_only",
-                "has_more": bool(central.get("has_more")),
-                "has_more_known": bool(central.get("has_more_known")),
-                "has_more_unknown": bool(central.get("has_more_unknown")),
-                "next_offset": central.get("next_offset"),
-                "identity_preview_results": central.get("identity_preview_results") or [],
-                "identity_preview_total": central.get("identity_preview_total") or 0,
-                "identity_preview_returned": central.get("identity_preview_returned") or 0,
-                "identity_preview_truncated": bool(central.get("identity_preview_truncated")),
-                "limit": central.get("limit", limit),
+                "has_more": has_more_known,
+                "has_more_known": has_more_known,
+                "has_more_unknown": has_more_unknown,
+                "next_offset": offset + len(items) if has_more_known else None,
+                "offset_beyond_pool": bool(offset >= pool_total and (pool_total or offset)),
+                "identity_preview_results": preview_results,
+                "identity_preview_total": preview_total,
+                "identity_preview_returned": preview_returned,
+                "identity_preview_offset": 0,
+                "identity_preview_limit": effective_limit,
+                "identity_preview_has_more": preview_has_more,
+                "identity_preview_has_more_known": preview_has_more,
+                "identity_preview_has_more_unknown": bool(not preview_has_more and total_incoherent),
+                "identity_preview_next_offset": preview_returned if preview_has_more else None,
+                "identity_preview_offset_beyond_pool": False,
+                "identity_preview_truncated": bool(central.get("identity_preview_truncated") or preview_returned < preview_total),
+                "limit": effective_limit,
                 **central_search_identity_meta(
                     items, consumer_mode=mode, counts_basis="page_items_only"
                 ),
@@ -948,6 +987,8 @@ async def central_product_detail_route(
     canonical_name: str,
     product_uuid: str | None = None,
     expected_product_uuid: str | None = None,
+    history_limit: int = Query(500, ge=0, le=20000),
+    history_offset: int | None = Query(None, ge=0),
     role: str = Depends(current_role),
 ):
     if role not in {"developer", "supremo"}:
@@ -1244,7 +1285,8 @@ async def central_product_detail_route(
                 detail["source"] = "central"
             finally:
                 db.close()
-            return detail
+            from ..supplier_orders import paginate_history_detail
+            return paginate_history_detail(detail, history_limit, history_offset)
     except HTTPException:
         raise
     except Exception:
@@ -1371,7 +1413,7 @@ async def central_product_detail_route(
         }
         if stats is not None:
             product_payload.update(stats)
-        return {
+        detail = {
             "offline": True, "source": "local", "identity": identity,
             "aliases": (identity or {}).get("aliases", []),
             "aliases_total": (identity or {}).get("aliases_total"),
@@ -1393,6 +1435,8 @@ async def central_product_detail_route(
             "stats_excluded_reason": "identity_archived" if mode == "on" and product.status == "archived" else None,
             "product": product_payload, "history": history_items,
         }
+        from ..supplier_orders import paginate_history_detail
+        return paginate_history_detail(detail, history_limit, history_offset)
     finally:
         db.close()
 
@@ -1479,7 +1523,7 @@ async def _shared_sheet(db: Session, supplier: str) -> dict | None:
 
 
 @router.get("/central/supplier-orders")
-async def central_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, limit: int | None = Query(None, ge=0, le=20000), offset: int = Query(0, ge=0), role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def central_supplier_orders(supplier: str = Query(..., min_length=1), year: int | None = None, limit: int | None = Query(None, ge=0, le=20000), offset: int = Query(0, ge=0), history_limit: int = Query(200, ge=0, le=20000), history_offset: int | None = Query(None, ge=0), role: str = Depends(current_role), db: Session = Depends(get_db)):
     """Ordini del fornitore: dal foglio caricato se c'è, altrimenti dalle fatture in cache del PC."""
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
@@ -1488,7 +1532,7 @@ async def central_supplier_orders(supplier: str = Query(..., min_length=1), year
     sheet = await _shared_sheet(db, supplier)
     if sheet:
         return {"supplier": supplier, "filename": sheet["filename"], "imported_at": sheet["imported_at"], **build_sheet_views(sheet["data"], year, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), limit=limit, offset=offset)}
-    return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year, limit=limit, offset=offset))}
+    return {"supplier": supplier, "source": "invoices", **(await supplier_orders(db, supplier, year, limit=limit, offset=offset, history_limit=history_limit, history_offset=history_offset))}
 
 
 @router.get("/central/supplier-extras")
@@ -1539,7 +1583,7 @@ async def export_supplier_orders(supplier: str = Query(..., min_length=1), year:
 
 
 @router.get("/central/supplier-orders/article")
-async def central_supplier_order_article(supplier: str = Query(..., min_length=1), code: str = Query(..., min_length=1), key_type: str | None = None, unit: str | None = None, role: str = Depends(current_role), db: Session = Depends(get_db)):
+async def central_supplier_order_article(supplier: str = Query(..., min_length=1), code: str = Query(..., min_length=1), key_type: str | None = None, unit: str | None = None, history_limit: int = Query(500, ge=0, le=20000), history_offset: int | None = Query(None, ge=0), role: str = Depends(current_role), db: Session = Depends(get_db)):
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
     from ..supplier_orders import sheet_identity_map
@@ -1549,7 +1593,7 @@ async def central_supplier_order_article(supplier: str = Query(..., min_length=1
         raise HTTPException(404, "Nessun foglio ordini caricato per questo fornitore")
     if key_type not in (None, "code", "description"):
         raise HTTPException(400, "key_type non valido")
-    return article_page(sheet["data"], code, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), key_type=key_type, unit=unit)
+    return article_page(sheet["data"], code, identity_by_key=sheet_identity_map(db, supplier, sheet["data"]), identity_mode=get_product_identity_mode(db), key_type=key_type, unit=unit, history_limit=history_limit, history_offset=history_offset)
 
 
 @router.get("/central/sync/status")

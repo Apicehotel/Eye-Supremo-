@@ -14,21 +14,19 @@ import {useLatestRequest} from "../../hooks/useLatestRequest";
 import { HistoricalReportPage } from "../HistoricalReport";
 
 import {SortHeader, ariaSort, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
-import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, onlineSearchScopeText, searchOrderingLabel} from "../../lib/productIdentity";
+import {identityBadgeText, identityCandidateCapText, identitySearchCountsText, onlineSearchScopeText, searchOrderingLabel, registerEscapeHandler} from "../../lib/productIdentity";
 import { supabaseOnline } from "../../lib/supabaseDataService";
 function DetailPreview({ detail, loading, onClose, consumerMode }: { detail: any; loading: boolean; onClose: () => void; consumerMode?: string | null }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (detail || loading) closeRef.current?.focus(); }, [detail, loading]);
   useEffect(() => {
     if (!detail && !loading) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return registerEscapeHandler(onClose);
   }, [detail, loading, onClose]);
   if (!detail && !loading) return null;
   return (
     <article className="panel detail-panel detail-preview-panel" role="region" aria-labelledby="invoice-preview-heading">
-      <div className="panel-title"><h2 id="invoice-preview-heading">Anteprima · Fattura {detail?.invoice_number || ""}</h2><button ref={closeRef} type="button" className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={onClose}>×</button></div>
+      <div className="panel-title"><h2 id="invoice-preview-heading">Anteprima · Fattura {detail?.invoice_number || ""}</h2><button ref={closeRef} type="button" className="secondary-btn preview-close" aria-label={`Chiudi anteprima fattura ${detail?.invoice_number || ""}${detail?.supplier_name ? `, fornitore ${detail.supplier_name}` : ""}${detail?.invoice_date ? `, data ${detail.invoice_date}` : ""}`} title="Chiudi anteprima" onClick={onClose}>×</button></div>
       {loading && !detail ? <Loading label="Carico anteprima fattura…" /> : detail?.error ? <Empty title="Dettaglio non disponibile" text={detail.error} /> : detail ? <>
         <p><b>Fornitore:</b> {detail.supplier_name || "—"} · <b>Data:</b> {detail.invoice_date || "—"} · <b>Totale:</b> {euro(Number(detail.total))}</p>
         {detail.rows?.length ? <div className="table-wrap"><table><caption className="sr-only">Righe della fattura in anteprima</caption><thead><tr><th scope="col">Descrizione</th><th scope="col">Quantità</th><th scope="col">Prezzo unit.</th><th scope="col">Prezzo normalizzato</th><th scope="col">Totale riga</th></tr></thead><tbody>{detail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; const badge = identityBadgeText(row, consumerMode || detail.identity?.mode); return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{badge && <small className="recognized-tag">{badge}</small>}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>; })}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
@@ -224,7 +222,7 @@ export function Invoices() {
                         <td>
                           <b>{euro(r.row_total)}</b>
                         </td>
-                        <td><OpenInvoiceButton id={r.invoice_id} highlight={q} onOpen={setInvoiceRef} label={r.invoice} /></td>
+                        <td><OpenInvoiceButton id={r.invoice_id} highlight={q} onOpen={setInvoiceRef} label={r.invoice} context={[r.supplier ? `fornitore ${r.supplier}` : "", r.date ? `data ${r.date}` : "", r.description || ""].filter(Boolean).join(", ")} /></td>
                       </tr>
                     ); })}
                   </tbody>
@@ -293,7 +291,7 @@ export function Invoices() {
                         <td data-label="Prezzo">{euro(Number(r.unit_price))}</td>
                         <td data-label="Totale">
                           <b>{euro(Number(r.line_total))}</b>
-                        </td><td><OpenInvoiceButton id={r.source_hash || r.id} highlight={q} onOpen={setInvoiceRef} label={r.invoice_number} /></td>
+                        </td><td><OpenInvoiceButton id={r.source_hash || r.id} highlight={q} onOpen={setInvoiceRef} label={r.invoice_number} context={[r.supplier_name ? `fornitore ${r.supplier_name}` : "", r.invoice_date ? `data ${r.invoice_date}` : "", r.original_description || ""].filter(Boolean).join(", ")} /></td>
                       </tr>
                     ); })}
                   </tbody>
@@ -396,7 +394,7 @@ export function Invoices() {
                           <td data-label="Prezzo">{euro(Number(r.unit_price))}</td>
                           <td data-label="Totale">
                             <b>{euro(Number(r.line_total))}</b>
-                          </td><td><OpenInvoiceButton id={r.source_hash || r.id} highlight={q} onOpen={setInvoiceRef} label={r.invoice_number} /></td>
+                          </td><td><OpenInvoiceButton id={r.source_hash || r.id} highlight={q} onOpen={setInvoiceRef} label={r.invoice_number} context={[r.supplier_name ? `fornitore ${r.supplier_name}` : "", r.invoice_date ? `data ${r.invoice_date}` : "", r.original_description || ""].filter(Boolean).join(", ")} /></td>
                         </tr>
                       ); })}
                     </tbody>

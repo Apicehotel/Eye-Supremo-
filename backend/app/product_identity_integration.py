@@ -966,20 +966,29 @@ def central_search_identity_meta(
     reliable/would-include non dipendono dalla pagina restituita.
     Fornitori uniti per forma societaria.
     """
+    # Consumer assente/ignoto: fail-closed, nessun conteggio economico
+    # o would-include viene dedotto da badge/contratti autodichiarati.
+    consumer_known = consumer_mode in {"off", "shadow", "on"}
     # Un solo passaggio sul match set (ricerca cache fino a 20k righe).
     grouped_all: dict[str, dict[str, Any]] = {}
     grouped_reliable: dict[str, dict[str, Any]] = {}
     grouped_would: dict[str, dict[str, Any]] = {}
+    producer_modes: Counter = Counter()
     for item in items:
         raw = str(item.get("supplier_name") or "—")
         key = supplier_occurrence_key(raw) or "—"
         grouped_all.setdefault(key, {"supplier": raw, "rows": 0})["rows"] += 1
         identity = item.get("identity") or {}
-        if identity.get("reliable") is True:
+        contract = item.get("product_identity") if isinstance(item.get("product_identity"), dict) else {}
+        producer_mode = identity.get("producer_mode") or contract.get("mode")
+        producer_modes[
+            producer_mode if producer_mode in {"off", "shadow", "on"} else "unknown"
+        ] += 1
+        if consumer_known and identity.get("reliable") is True:
             grouped_reliable.setdefault(
                 key, {"supplier": raw, "rows": 0}
             )["rows"] += 1
-        if identity.get("would_include_in_on") is True:
+        if consumer_known and identity.get("would_include_in_on") is True:
             grouped_would.setdefault(
                 key, {"supplier": raw, "rows": 0}
             )["rows"] += 1
@@ -1001,12 +1010,24 @@ def central_search_identity_meta(
         "suppliers_would_include": suppliers_would,
         "supplier_count_would_include": len(suppliers_would),
         "identity": {
-            **identity_mode_semantics(consumer_mode),
+            **identity_mode_semantics(consumer_mode if consumer_known else "off"),
+            **({} if consumer_known else {
+                "mode": "unknown",
+                "economic_effect": "none_consumer_mode_unknown",
+                "consumer_mode_unknown": True,
+            }),
             "ordering": (
                 "reliable_first_then_supplier_diversified"
                 if consumer_mode == "on" else "legacy_supplier_diversified"
             ),
+            "ordering_scope": counts_basis,
             "counts_basis": counts_basis,
+            # Produttori misti dichiarati: shadow/on/off/unknown nello
+            # stesso pool non vengono presentati come un unico modo.
+            "producer_modes": dict(sorted(producer_modes.items())),
+            "producer_modes_mixed": len([
+                mode for mode, count in producer_modes.items() if count
+            ]) > 1,
         },
     }
 
@@ -1768,6 +1789,57 @@ def tracking_payload(tracking: ProductTracking, product: Product | None) -> dict
     }
 
 
+def global_alias_conflict(
+    db: Session, normalized_name: str, candidate_id: int | None = None
+) -> bool:
+    """Conflitto alias globale come nel catalogo, per config/tracking.
+
+    Confermato valido verso altra identità (archiviata inclusa, dopo
+    risoluzione predecessore merged -> successore) o rejected valido
+    verso il candidato blocca l'attribuzione per nome. Rejected verso
+    altra identità non blocca il candidato pulito. Senza candidato,
+    alias confermati verso più identità, verso un archiviato o insieme
+    a un rejected sulla stessa identità sono ambigui.
+    """
+    normalized = normalize_text(normalized_name or "")
+    if not normalized:
+        return False
+    today = date.today()
+    confirmed: set[int] = set()
+    confirmed_archived: set[int] = set()
+    rejected: set[int] = set()
+    for alias in db.scalars(
+        select(ProductAlias).where(
+            ProductAlias.normalized == normalized,
+            ProductAlias.scope == "global",
+            ProductAlias.supplier_id.is_(None),
+            ProductAlias.status.in_(("confirmed", "rejected")),
+        )
+    ).all():
+        if (alias.valid_from and alias.valid_from > today) or (
+            alias.valid_to and alias.valid_to < today
+        ):
+            continue
+        candidate = db.get(Product, alias.product_id)
+        resolved = resolve_active_product(db, candidate) if candidate else None
+        if resolved is None:
+            continue
+        if alias.status == "rejected":
+            rejected.add(resolved.id)
+        elif resolved.status == "archived":
+            confirmed.add(resolved.id)
+            confirmed_archived.add(resolved.id)
+        elif resolved.status == "active":
+            confirmed.add(resolved.id)
+    if candidate_id is not None:
+        return bool(confirmed - {int(candidate_id)} or int(candidate_id) in rejected)
+    return bool(
+        len(confirmed) > 1
+        or confirmed_archived
+        or (confirmed & rejected)
+    )
+
+
 def resolve_product_reference(
     db: Session,
     *,
@@ -1836,6 +1908,13 @@ def resolve_product_reference(
                     coherent_names.add(alias.normalized)
         if normalized_source not in coherent_names:
             return None
+        if active is not None and global_alias_conflict(
+            db, normalized_source, active.id
+        ):
+            # Nome sorgente con alias globale verso altra identità/
+            # archiviato o rejected verso questo prodotto: come nel
+            # catalogo, il riferimento esplicito non sblocca quel nome.
+            return None
     if product is None and source_name:
         normalized = normalize_text(source_name)
         candidates: dict[int, Product] = {}
@@ -1871,6 +1950,7 @@ def resolve_product_reference(
                 select(ProductAlias).where(
                     ProductAlias.normalized == normalized,
                     ProductAlias.scope == "global",
+                    ProductAlias.supplier_id.is_(None),
                     ProductAlias.status == "confirmed",
                 )
             ).all():
@@ -1882,7 +1962,13 @@ def resolve_product_reference(
                     alias_products[active.id] = active
             candidates = alias_products
         if len(candidates) == 1:
-            product = next(iter(candidates.values()))
+            candidate = next(iter(candidates.values()))
+            if global_alias_conflict(db, normalized, candidate.id):
+                # Alias globale confermato verso archiviato/altra
+                # identità o rejected verso il candidato: fail-closed
+                # anche se il nome canonico/alias attivo è univoco.
+                return None
+            product = candidate
     if product is None:
         return None
     active = resolve_active_product(db, product)
@@ -2367,9 +2453,14 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
         int(pid): SimpleNamespace(
             id=int(pid), uuid=uuid_value, status=status,
             merged_into_id=merged_into_id, identity_state=identity_state,
+            nome_canonico=canonical_name,
         )
-        for pid, uuid_value, status, merged_into_id, identity_state in db.execute(
-            select(Product.id, Product.uuid, Product.status, Product.merged_into_id, Product.identity_state)
+        for pid, uuid_value, status, merged_into_id, identity_state, canonical_name in db.execute(
+            select(
+                Product.id, Product.uuid, Product.status,
+                Product.merged_into_id, Product.identity_state,
+                Product.nome_canonico,
+            )
         ).all()
     }
 
@@ -2410,6 +2501,10 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
         usable = (
             product_status == "active" and identity_state == "confirmed"
             and canonical_uuid(product_uuid) is not None
+            # Canonico vuoto: stessa semantica identity_product_usable,
+            # mai incluso nella fotografia would-include.
+            and isinstance(getattr(resolved, "nome_canonico", None), str)
+            and bool(resolved.nome_canonico.strip())
         )
         if state in RELIABLE_MATCH_STATUSES | {"suggested"} and not usable:
             if product_status == "archived":
@@ -2605,24 +2700,25 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
         or_(ProductAlias.valid_from.is_(None), ProductAlias.valid_from <= today),
         or_(ProductAlias.valid_to.is_(None), ProductAlias.valid_to >= today),
     )
-    alias_conflicts = int(db.scalar(
-        select(func.count()).select_from(
-            select(ProductAlias.scope, ProductAlias.supplier_id, ProductAlias.normalized)
-            .where(valid_alias)
-            .group_by(ProductAlias.scope, ProductAlias.supplier_id, ProductAlias.normalized)
-            .having(func.count(func.distinct(ProductAlias.product_id)) > 1)
-            .subquery()
-        )
-    ) or 0)
-    code_conflicts = int(db.scalar(
-        select(func.count()).select_from(
-            select(ProductAlias.supplier_id, ProductAlias.supplier_code_normalized)
-            .where(valid_alias, ProductAlias.supplier_id.is_not(None), ProductAlias.supplier_code_normalized.is_not(None))
-            .group_by(ProductAlias.supplier_id, ProductAlias.supplier_code_normalized)
-            .having(func.count(func.distinct(ProductAlias.product_id)) > 1)
-            .subquery()
-        )
-    ) or 0)
+    # Conflitti su identità risolta: alias verso predecessore merged e
+    # verso il suo successore sono la stessa identità, non un conflitto;
+    # predecessore di un successore + altro attivo resta conflitto.
+    alias_groups: dict[tuple, set[int]] = defaultdict(set)
+    code_groups: dict[tuple, set[int]] = defaultdict(set)
+    for scope, supplier_id, normalized, code, alias_product_id in db.execute(
+        select(
+            ProductAlias.scope, ProductAlias.supplier_id,
+            ProductAlias.normalized, ProductAlias.supplier_code_normalized,
+            ProductAlias.product_id,
+        ).where(valid_alias).distinct()
+    ).all():
+        resolved = resolved_product(alias_product_id)
+        resolved_id = resolved.id if resolved is not None else int(alias_product_id)
+        alias_groups[(scope, supplier_id, normalized)].add(resolved_id)
+        if supplier_id is not None and code:
+            code_groups[(supplier_id, code)].add(resolved_id)
+    alias_conflicts = sum(1 for ids in alias_groups.values() if len(ids) > 1)
+    code_conflicts = sum(1 for ids in code_groups.values() if len(ids) > 1)
 
     products_by_status = {
         str(status): int(count)
@@ -2720,6 +2816,22 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
             "total": sum(products_by_status.values()),
             "by_status": products_by_status,
             "by_identity_state": products_by_identity,
+            "empty_canonical_name": sum(
+                1 for product in product_map.values()
+                if not (
+                    isinstance(product.nome_canonico, str)
+                    and product.nome_canonico.strip()
+                )
+            ),
+            "empty_canonical_name_active_confirmed": sum(
+                1 for product in product_map.values()
+                if product.status == "active"
+                and product.identity_state == "confirmed"
+                and not (
+                    isinstance(product.nome_canonico, str)
+                    and product.nome_canonico.strip()
+                )
+            ),
         },
         "review_items": {
             "total": sum(review_by_status.values()),

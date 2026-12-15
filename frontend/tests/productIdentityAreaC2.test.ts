@@ -49,24 +49,24 @@ function contract(extra: Record<string, unknown> = {}) {
 
 test("1 shadow would-be: badge would-include coerente, mai economico/incluso", () => {
   const row = { supplier_code: "INV1", product_identity: contract() };
-  const identity = centralContractIdentity(row);
+  const identity = centralContractIdentity(row, "shadow");
   assert.equal(identity?.reliable, false);
   assert.equal(identity?.would_be_reliable, true);
   assert.equal(identity?.would_include_in_on, true);
   assert.equal(identity?.applied, false);
   assert.equal(identity?.product_uuid, null);
   assert.equal(identity?.candidate_product_uuid, UUID_A);
-  const badge = identityBadgeText(row);
+  const badge = identityBadgeText(row, "shadow");
   assert.match(badge, /sarebbe inclusa se l’identità fosse attiva · ora non applicata, numeri invariati/);
   assert.match(badge, /candidato: Prodotto Inventato C/);
   assert.doesNotMatch(badge, /affidabile e inclusa|canonico:/);
   // autodichiarazione identity reliable ignorata se c'è il contratto shadow
   const selfDeclared = { ...row, identity: { mode: "on", state: "confirmed", reliable: true } };
-  assert.doesNotMatch(identityBadgeText(selfDeclared), /affidabile e inclusa/);
+  assert.doesNotMatch(identityBadgeText(selfDeclared, "shadow"), /affidabile e inclusa/);
   // suggested auto_high: would-be ma mai would-include
   const suggested = centralContractIdentity({
-    product_identity: contract({ match_status: "suggested", match_band: "auto_high", would_include_in_on: false }),
-  });
+    product_identity: contract({ state: "suggested", exclusion_reason: "identity_suggested", match_status: "suggested", match_band: "auto_high", would_include_in_on: false }),
+  }, "shadow");
   assert.equal(suggested?.would_be_reliable, true);
   assert.equal(suggested?.would_include_in_on, false);
   assert.match(identityReliabilityLabel(suggested), /proposta non applicata · esclusa/);
@@ -84,14 +84,14 @@ test("validatore shape invalide e legacy allineato backend", () => {
     { would_include_in_on: 1 },
     { supplier_code: 42 },
   ]) {
-    const identity = centralContractIdentity({ product_identity: contract(extra) });
+    const identity = centralContractIdentity({ product_identity: contract(extra) }, "shadow");
     assert.equal(identity?.would_be_reliable, false, JSON.stringify(extra));
     assert.equal(identity?.would_include_in_on, false, JSON.stringify(extra));
     assert.equal(identity?.candidate_product_uuid, null, JSON.stringify(extra));
   }
   const legacy = centralContractIdentity({
-    product_identity: contract({ mode: "on", reliable: true, identity_state: "legacy" }),
-  });
+    product_identity: contract({ mode: "on", state: "legacy", exclusion_reason: "identity_legacy_not_confirmed", reliable: false, would_be_reliable: false, would_include_in_on: false, applied: false, product_uuid: null, candidate_product_uuid: null, candidate_canonical_name: null, identity_state: "legacy" }),
+  }, "on");
   assert.equal(legacy?.reliable, false);
   assert.equal(legacy?.state, "legacy");
   assert.equal(legacy?.exclusion_reason, "identity_legacy_not_confirmed");

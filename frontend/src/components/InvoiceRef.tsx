@@ -2,18 +2,19 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { FileText } from "lucide-react";
 import { eyeApi, euro, shortDate } from "../lib/api";
 import { filterRows, isHighlighted } from "../lib/invoiceRows";
+import { registerEscapeHandler } from "../lib/productIdentity";
 
 export type InvoiceRefTarget = { id: string; highlight?: string };
 
 /** Pulsante standard "Apri fattura" da mettere in ogni riga prodotto. */
-export function OpenInvoiceButton({ id, highlight, onOpen, label }: { id?: string | number | null; highlight?: string; onOpen: (t: InvoiceRefTarget) => void; label?: string }) {
+export function OpenInvoiceButton({ id, highlight, onOpen, label, context }: { id?: string | number | null; highlight?: string; onOpen: (t: InvoiceRefTarget) => void; label?: string; context?: string }) {
   if (id === undefined || id === null || id === "") return <span className="muted" title="Riferimento fattura non disponibile">—</span>;
   return (
     <button
       type="button"
       className="secondary-btn open-invoice-btn"
       title="Apri la fattura di riferimento"
-      aria-label={label ? `Apri fattura ${label}` : "Apri la fattura di riferimento"}
+      aria-label={[label ? `Apri fattura ${label}` : "Apri la fattura di riferimento", context, highlight ? `riga ${highlight}` : ""].filter(Boolean).join(", ")}
       onClick={(event) => { event.stopPropagation(); onOpen({ id: String(id), highlight }); }}
     >
       <FileText size={14} /> Apri
@@ -57,8 +58,11 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
   }, [target]);
   useEffect(() => {
     if (!target) return;
+    return registerEscapeHandler(onClose);
+  }, [target, onClose]);
+  useEffect(() => {
+    if (!target) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { onClose(); return; }
       if (event.key !== "Tab" || !dialogRef.current) return;
       const focusable = [...dialogRef.current.querySelectorAll<HTMLElement>(
         'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
@@ -90,7 +94,7 @@ export function InvoiceViewer({ target, onClose }: { target?: InvoiceRefTarget; 
       <article ref={dialogRef} className="panel detail-panel detail-preview-panel invoice-ref-panel" role="dialog" aria-modal="true" aria-labelledby="invoice-ref-heading">
         <div className="panel-title">
           <h2 id="invoice-ref-heading">Fattura {data?.invoice_number || ""}</h2>
-          <button ref={closeRef} className="secondary-btn preview-close" aria-label="Chiudi fattura" title="Chiudi" onClick={onClose}>×</button>
+          <button ref={closeRef} className="secondary-btn preview-close" aria-label={`Chiudi fattura ${data?.invoice_number || ""}${data?.supplier_name ? `, fornitore ${data.supplier_name}` : ""}${data?.invoice_date ? `, data ${data.invoice_date}` : ""}`} title="Chiudi" onClick={onClose}>×</button>
         </div>
         {error ? <p role="alert">{error}</p> : !data ? <p className="muted" role="status" aria-live="polite" aria-busy="true">Carico la fattura…</p> : (
           <>

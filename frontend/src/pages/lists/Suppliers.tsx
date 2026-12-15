@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Download, ChevronRight, Bell, Search } from "lucide-react";
 import { api, eyeApi, euro, shortDate } from "../../lib/api";
 import { InvoiceViewer, OpenInvoiceButton, type InvoiceRefTarget } from "../../components/InvoiceRef";
@@ -16,6 +16,7 @@ import { SupplierOrders } from "./SupplierOrders";
 import { SupplierExtras } from "./SupplierExtras";
 
 import {SortHeader, compareValues, sortIndicator, type SortDirection, type SortKey} from "./TableSort";
+import { identityBadgeText, registerEscapeHandler, restoreFocus } from "../../lib/productIdentity";
 export function Suppliers() {
   const requests = useLatestRequest();
   const detailRequests = useLatestRequest();
@@ -62,7 +63,24 @@ export function Suppliers() {
   });
   const visibleItems = sortedItems.slice(page * pageSize, (page + 1) * pageSize);
   const totalItems = items?.length || 0;
+  const detailHeadingRef = useRef<HTMLHeadingElement>(null);
+  const invoiceHeadingRef = useRef<HTMLHeadingElement>(null);
+  const detailOpenerRef = useRef<HTMLElement | null>(null);
+  const invoiceOpenerRef = useRef<HTMLElement | null>(null);
+  const closeDetail = () => {
+    detailRequests.cancel(); invoiceRequests.cancel();
+    setDetail(undefined); setInvoiceDetail(undefined); setSelectedSupplierId(undefined);
+    window.setTimeout(() => restoreFocus(detailOpenerRef.current), 0);
+  };
+  const closeInvoiceDetail = () => {
+    invoiceRequests.cancel(); setInvoiceDetail(undefined);
+    window.setTimeout(() => restoreFocus(invoiceOpenerRef.current), 0);
+  };
+  useEffect(() => { if (detail && !detail.error) detailHeadingRef.current?.focus(); }, [detail]);
+  useEffect(() => { if (invoiceDetail && !invoiceDetail.error) invoiceHeadingRef.current?.focus(); }, [invoiceDetail]);
   const openDetail = async (id: string) => {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body) detailOpenerRef.current = active;
     const request = detailRequests.start(); invoiceRequests.cancel();
     setSelectedSupplierId(id); setDetail(undefined); setInvoiceDetail(undefined);
     try {const result=await eyeApi<any>(`/central/suppliers/${encodeURIComponent(id)}`, {signal:request.signal}); if(request.current())setDetail(result);}
@@ -70,15 +88,14 @@ export function Suppliers() {
   };
   useEffect(() => {
     if (!detail && !invoiceDetail) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (invoiceDetail) setInvoiceDetail(undefined);
-      else { setDetail(undefined); setSelectedSupplierId(undefined); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return registerEscapeHandler(() => {
+      if (invoiceDetail) closeInvoiceDetail();
+      else closeDetail();
+    });
   }, [detail, invoiceDetail]);
   const openInvoiceDetail = async (sourceHash: string) => {
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body) invoiceOpenerRef.current = active;
     const request=invoiceRequests.start();
     try {const result=await eyeApi<any>(`/central/invoices/${encodeURIComponent(sourceHash)}`, {signal:request.signal});if(request.current())setInvoiceDetail(result);}
     catch(error:any){if(request.current())setInvoiceDetail({error:error.message});}
@@ -135,7 +152,7 @@ export function Suppliers() {
                       <td colSpan={6}>
                         <article className="detail-panel detail-preview-panel">
                           {detail.error ? <Empty title="Dettaglio fornitore non disponibile" text={detail.error} /> : <>
-                          <div className="panel-title"><h2>Anteprima · {detail.supplier?.ragione_sociale || "Dettaglio fornitore"}</h2><button className="secondary-btn preview-close" aria-label="Chiudi anteprima" title="Chiudi anteprima" onClick={() => { setDetail(undefined); setSelectedSupplierId(undefined); }}>×</button></div>
+                          <div className="panel-title"><h2 ref={detailHeadingRef} tabIndex={-1}>Anteprima · {detail.supplier?.ragione_sociale || "Dettaglio fornitore"}</h2><button className="secondary-btn preview-close" aria-label={`Chiudi dettaglio fornitore ${detail.supplier?.ragione_sociale || ""}${detail.supplier?.partita_iva ? `, partita IVA ${detail.supplier.partita_iva}` : ""}`} title="Chiudi anteprima" onClick={closeDetail}>×</button></div>
                           <div className="kpi-grid">
                             <div><span>Partita IVA</span><b>{detail.supplier?.partita_iva || "—"}</b></div>
                             <div><span>Codice fiscale</span><b>{detail.supplier?.codice_fiscale || "—"}</b></div>
@@ -151,9 +168,9 @@ export function Suppliers() {
                           {detail.invoices?.length ? <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Destinazione</th><th>Imponibile</th><th>Totale</th></tr></thead><tbody>{detail.invoices.map((i: any) => <tr key={i.id} onClick={() => openInvoiceDetail(i.source_hash)} style={{ cursor: "pointer" }} title="Apri dettaglio fattura"><td>{shortDate(i.invoice_date)}</td><td><button type="button" className="link-button" aria-label={`Apri dettaglio fattura ${i.invoice_number}, fornitore ${detail.supplier?.ragione_sociale || "non dichiarato"}`} onClick={(event) => { event.stopPropagation(); openInvoiceDetail(i.source_hash); }}><b>{i.invoice_number}</b></button></td><td>{i.destination_hotel || "—"}</td><td>{euro(Number(i.taxable || 0))}</td><td>{euro(Number(i.total || 0))}</td></tr>)}</tbody></table></div> : <p>Nessuna fattura collegata.</p>}
                           {invoiceDetail && <article className="panel detail-panel detail-preview-panel">
                             {invoiceDetail.error ? <Empty title="Dettaglio fattura non disponibile" text={invoiceDetail.error} /> : <>
-                              <div className="panel-title"><h3>Anteprima · Fattura {invoiceDetail.invoice_number || ""}</h3><button className="secondary-btn preview-close" aria-label="Chiudi fattura" title="Chiudi fattura" onClick={() => setInvoiceDetail(undefined)}>×</button></div>
+                              <div className="panel-title"><h3 ref={invoiceHeadingRef} tabIndex={-1}>Anteprima · Fattura {invoiceDetail.invoice_number || ""}</h3><button className="secondary-btn preview-close" aria-label={`Chiudi fattura ${invoiceDetail.invoice_number || ""}, fornitore ${invoiceDetail.supplier_name || detail.supplier?.ragione_sociale || "non dichiarato"}${invoiceDetail.invoice_date ? `, data ${invoiceDetail.invoice_date}` : ""}`} title="Chiudi fattura" onClick={closeInvoiceDetail}>×</button></div>
                               <p><b>Data:</b> {invoiceDetail.invoice_date || "—"} · <b>Fornitore:</b> {invoiceDetail.supplier_name || "—"} · <b>Totale:</b> {euro(Number(invoiceDetail.total || 0))}</p>
-                              {invoiceDetail.rows?.length ? <div className="table-wrap"><table><thead><tr><th>Descrizione</th><th>Quantità</th><th>Prezzo unit.</th><th>Prezzo normalizzato</th><th>Totale riga</th></tr></thead><tbody>{invoiceDetail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>})}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
+                              {invoiceDetail.rows?.length ? <div className="table-wrap"><table><thead><tr><th>Descrizione</th><th>Quantità</th><th>Prezzo unit.</th><th>Prezzo normalizzato</th><th>Totale riga</th></tr></thead><tbody>{invoiceDetail.rows.map((row: any, i: number) => { const normalized = row.normalized_price != null ? Number(row.normalized_price) : Number(row.quantity) > 0 && row.line_total != null ? Number(row.line_total) / Number(row.quantity) : null; const unit = row.normalized_unit || row.original_unit || "unità"; return <tr key={`${row.original_description}-${i}`}><td>{row.original_description || row.normalized_description || "—"}{(() => { const badge = identityBadgeText(row, invoiceDetail.identity?.mode || detail.identity?.mode); return badge ? <small className="recognized-tag">{badge}</small> : null; })()}</td><td>{row.quantity ?? "—"} {row.original_unit || row.normalized_unit || ""}</td><td>{row.unit_price != null ? euro(Number(row.unit_price)) : "—"}</td><td>{normalized != null && Number.isFinite(normalized) ? `${euro(normalized)} / ${unit}` : "Non disponibile"}</td><td>{row.line_total != null ? euro(Number(row.line_total)) : "—"}</td></tr>})}</tbody></table></div> : <p>Nessuna riga prodotto disponibile.</p>}
                             </>}
                           </article>}
                           {detail.categories?.length ? <><h3>Principali voci acquistate</h3><div className="table-wrap"><table><thead><tr><th>Descrizione</th><th>Riferimento fattura</th><th>Acquisti</th><th>Totale</th></tr></thead><tbody>{detail.categories.map((c: any, i: number) => <tr key={`${c.description}-${i}`}><td>{c.description}</td><td>{c.invoice_references || "—"}</td><td>{c.purchases}</td><td>{euro(Number(c.total || 0))}</td></tr>)}</tbody></table></div></> : null}

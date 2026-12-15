@@ -60,23 +60,23 @@ test("UI provisional/legacy mai affidabile anche se dichiarato reliable", () => 
   );
 });
 
-test("badge centrale online/query dal contratto validato, senza modalità locale", () => {
+test("badge centrale online/query dal contratto validato, consumatore esplicito", () => {
   const row = { supplier_code: "C1", product_identity: contract() };
-  assert.match(identityBadgeText(row), /Confermato · affidabile e inclusa · codice C1 · canonico: Prodotto C Inventato/);
-  assert.equal(centralContractIdentity(row)?.reliable, true);
+  assert.match(identityBadgeText(row, "on"), /Confermato · affidabile e inclusa · codice C1 · canonico: Prodotto C Inventato/);
+  assert.equal(centralContractIdentity(row, "on")?.reliable, true);
 
-  const provisional = { supplier_code: "C1", product_identity: contract({ identity_state: "provisional" }) };
-  assert.equal(centralContractIdentity(provisional)?.reliable, false);
-  assert.match(identityBadgeText(provisional), /Provvisorio · da verificare/);
-  assert.doesNotMatch(identityBadgeText(provisional), /affidabile e inclusa/);
+  const provisional = { supplier_code: "C1", product_identity: contract({ state: "provisional", exclusion_reason: "identity_provisional", reliable: false, would_be_reliable: false, would_include_in_on: false, applied: false, product_uuid: null, candidate_product_uuid: null, candidate_canonical_name: null, identity_state: "provisional" }) };
+  assert.equal(centralContractIdentity(provisional, "on")?.reliable, false);
+  assert.match(identityBadgeText(provisional, "on"), /Provvisorio · da verificare/);
+  assert.doesNotMatch(identityBadgeText(provisional, "on"), /affidabile e inclusa/);
 
   const bogus = { product_identity: contract({ product_uuid: "uuid-bogus", candidate_product_uuid: "uuid-bogus" }) };
-  assert.equal(centralContractIdentity(bogus)?.reliable, false);
-  assert.doesNotMatch(identityBadgeText(bogus), /affidabile e inclusa/);
+  assert.equal(centralContractIdentity(bogus, "on")?.reliable, false);
+  assert.doesNotMatch(identityBadgeText(bogus, "on"), /affidabile e inclusa/);
 
   assert.doesNotMatch(identityBadgeText(row, "shadow"), /affidabile e inclusa/);
   const selfDeclared = { identity: undefined, product_identity: { mode: "on", state: "confirmed", reliable: true } };
-  assert.doesNotMatch(identityBadgeText(selfDeclared), /affidabile e inclusa/);
+  assert.doesNotMatch(identityBadgeText(selfDeclared, "on"), /affidabile e inclusa/);
 });
 
 test("CSV candidato dichiarato come candidato, non canonico applicato", () => {
