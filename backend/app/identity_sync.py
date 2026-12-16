@@ -9,8 +9,10 @@ Semantica flag ``central_identity_sync_mode`` (default ``off``):
   mutazioni stabili Fase 1 scrivono un evento in ``identity_outbox`` nella
   stessa transazione e il push batch raccoglie ack/duplicate/conflict/
   rejected per evento. Il pull è C3: ``on`` qui non applica nulla dal
-  centrale e non cambia numeri economici locali. C2 è preparatorio:
-  asserzioni riga restano sospese fino a C6 e resolve/merge/undo fino a C4.
+  centrale e non cambia numeri economici locali. C2 era preparatorio:
+  asserzioni riga restano sospese fino a C6; da C4 resolve/merge/undo/
+  archive/unarchive sono riattivati in modo fail-closed (barriera effetti
+  fino ad ack della decisione, risoluzione solo umana da coda conflitti).
 
 Mai sincronizzati: candidati ``suggested``, snooze/coda, id SQLite,
 evidenze grezze/testo libero. Nessuna fusione automatica, nessun LWW:
@@ -706,7 +708,7 @@ def primary_status(db: Session) -> dict[str, Any]:
         "central_primary_verified_mismatch": bool(
             verified_evidence and not central_verified),
         "central_primary_verified_at": verified_at if central_verified else None,
-        "preparatory_until": "G1_C4",
+        "preparatory_until": "G1",
     }
 
 
@@ -1259,6 +1261,10 @@ def _summary(db: Session, raw: str | None, decision: ProductMatchDecision) -> di
             out["pieces_per_pack"] = pieces
         if isinstance(parsed.get("enabled"), bool):
             out["enabled"] = parsed["enabled"]
+        conflict_id = parsed.get("conflict_id")
+        if isinstance(conflict_id, int) and not isinstance(conflict_id, bool) \
+                and 1 <= conflict_id <= MAX_SAFE_INTEGER:
+            out["conflict_id"] = conflict_id
         # UUID storici dichiarati nello snapshot: mai sostituirli con lo
         # stato corrente (before/after devono restare distinguibili).
         for key in ("product_uuid", "related_product_uuid", "alias_uuid"):
@@ -1288,6 +1294,12 @@ def decision_payload(db: Session, decision: ProductMatchDecision) -> dict[str, A
     actor = _actor(decision.actor)
     if not actor or actor in {"system", "migration", "matcher", "auto", "automatic", "unknown", "ai", "agent", "n/a", "none", "legacy", "import"}:
         return None
+    if decision.action == "resolve_conflict" \
+            and _decision_conflict_id(decision) is None:
+        # Risoluzione di un conflitto solo locale (inbox/outbox senza
+        # conflict_id centrale): resta decisione storica locale, non è un
+        # evento sincronizzabile (il gateway richiede il conflict_id).
+        return None
     undo_uuid = None
     if decision.action == "undo":
         target = _by_id(db, ProductMatchDecision, decision.undo_of_id)
@@ -1316,8 +1328,33 @@ def decision_payload(db: Session, decision: ProductMatchDecision) -> dict[str, A
         "before_summary": _summary(db, decision.before_json, decision),
         "after_summary": _summary(db, decision.after_json, decision),
         "undo_of_uuid": undo_uuid,
-        "conflict_id": None,
+        "conflict_id": _decision_conflict_id(decision),
     }
+
+
+def _decision_conflict_id(decision: ProductMatchDecision) -> int | None:
+    """conflict_id centrale dichiarato negli snapshot ridotti (C4).
+
+    Solo ``resolve_conflict`` lo porta: viene letto dall'after snapshot
+    locale (unico posto dove la decisione di risoluzione lo dichiara),
+    mai inventato. Per le altre azioni resta ``None`` come da contratto.
+    """
+    if decision.action != "resolve_conflict":
+        return None
+    for raw in (decision.after_json, decision.before_json):
+        if not isinstance(raw, str):
+            continue
+        try:
+            parsed = _loads_no_duplicates(raw)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict):
+            summary = parsed.get("summary") if isinstance(parsed.get("summary"), dict) else parsed
+            value = summary.get("conflict_id") if isinstance(summary, dict) else None
+            if isinstance(value, int) and not isinstance(value, bool) \
+                    and 1 <= value <= MAX_SAFE_INTEGER:
+                return value
+    return None
 
 
 def config_payload(db: Session, config: ProductConfig) -> dict[str, Any] | None:
@@ -1840,10 +1877,12 @@ def _suspension_code(entity_type: str, payload: dict[str, Any]) -> str | None:
         return invalid
     if entity_type == "row_assertion":
         return "row_assertion_suspended_until_c6"
-    if entity_type == "decision" and _enum_ok(payload.get("action"), _SUSPENDED_DECISION_ACTIONS):
-        return "decision_suspended_until_c4"
-    if entity_type == "product" and payload.get("status") == "merged":
-        return "merge_suspended_until_c4"
+    # C4: decisioni undo/resolve_conflict/merge/archive/unarchive e prodotti
+    # merged non sono più sospesi a priori. Restano fail-closed: gli effetti
+    # restano barriera finché la decisione non è ackata
+    # (``decision_effect_suspended_until_c4`` derivato dallo stato), la
+    # fusione richiede ``merged_into_uuid`` valido (controlli payload) e il
+    # gateway ricontrolla target/conflitto/undo tardivo per ogni decisione.
     if entity_type in {"alias", "relationship"} and _enum_ok(payload.get("status"), {"confirmed", "rejected"}):
         method = str(payload.get("method") or "")
         decided_by = _actor(payload.get("decided_by"))
@@ -2277,48 +2316,81 @@ def _suspended_decision_effect_refs(db: Session) -> set[tuple[str, str]]:
     decisions += [o for o in list(db.new) + list(db.dirty)
                   if isinstance(o, ProductMatchDecision)
                   and o.action in _SUSPENDED_DECISION_ACTIONS and o not in decisions]
-    signature = tuple(sorted((d.id or 0, str(d.uuid or ""), d.product_id or 0,
-                              d.related_product_id or 0, d.alias_id or 0)
-                             for d in decisions))
-    cached = db.info.get("identity_sync_suspended_effect_cache")
-    if isinstance(cached, tuple) and cached[0] == signature:
-        return cached[1]
-    refs: set[tuple[str, str]] = set()
+    # C4: un'entità è "effetto" di una decisione non ackata solo se il suo
+    # evento outbox più recente è causale-successivo all'evento della
+    # decisione (device_counter maggiore). Eventi precedenti sono
+    # prerequisiti della decisione, non effetti: sospenderli crea un
+    # deadlock decisione<->effetti nello snapshot di attivazione.
+    # Decisione senza evento outbox: counter 0, conservativo.
+    decision_counters: dict[str, int] = {}
+    latest_event_counter: dict[tuple[str, str], int] = {}
+    for outbox_event in db.scalars(select(IdentityOutbox),
+                                   execution_options={"autoflush": False}):
+        key = (outbox_event.entity_type,
+               str(outbox_event.entity_uuid or "").lower())
+        # Counter raw corrotti (righe manipolate) non devono crashare la
+        # rivalutazione: valore non valido = nessun counter noto (-1).
+        raw_counter = outbox_event.device_counter
+        counter = raw_counter if _counter_ok(
+            raw_counter, 0, MAX_SAFE_INTEGER) else -1
+        if counter > latest_event_counter.get(key, -1):
+            latest_event_counter[key] = counter
+        if outbox_event.entity_type == "decision":
+            decision_counters[key[1]] = counter
     acked = {_lower_uuid(state.entity_uuid) for state in db.scalars(select(
         IdentitySyncEntityState).where(
         IdentitySyncEntityState.entity_type == "decision"),
         execution_options={"autoflush": False})
         if _coherent_acked_payload(state) is not None}
+    signature = tuple(sorted((d.id or 0, str(d.uuid or ""), d.product_id or 0,
+                              d.related_product_id or 0, d.alias_id or 0)
+                             for d in decisions)) + (
+        tuple(sorted(acked)),
+        tuple(sorted(decision_counters.items())),
+        tuple(sorted(latest_event_counter.items())))
+    cached = db.info.get("identity_sync_suspended_effect_cache")
+    if isinstance(cached, tuple) and cached[0] == signature:
+        return cached[1]
+    refs: set[tuple[str, str]] = set()
     products: set[str] = set()
+    product_decision_counter: dict[str, int] = {}
     for decision in decisions:
         if decision.uuid and str(decision.uuid).lower() in acked:
             continue
-        for product_id in (decision.product_id, decision.related_product_id):
+        decision_counter = decision_counters.get(
+            str(decision.uuid or "").lower(), 0)
+
+        def is_effect(entity_type: str, entity_uuid: str) -> bool:
+            latest = latest_event_counter.get((entity_type, entity_uuid))
+            return latest is None or latest > decision_counter
+
+        def add_product(product_id: Any) -> None:
             product_uuid = _product_uuid(db, product_id)
-            if product_uuid:
+            if product_uuid and is_effect("product", product_uuid):
                 products.add(product_uuid)
+                product_decision_counter[product_uuid] = min(
+                    product_decision_counter.get(product_uuid, decision_counter),
+                    decision_counter)
+
+        for product_id in (decision.product_id, decision.related_product_id):
+            add_product(product_id)
         alias = _by_id(db, ProductAlias, decision.alias_id)
         if alias is not None:
-            if alias.uuid:
+            if alias.uuid and is_effect("alias", str(alias.uuid).lower()):
                 refs.add(("alias", str(alias.uuid).lower()))
-            product_uuid = _product_uuid(db, alias.product_id)
-            if product_uuid:
-                products.add(product_uuid)
+            add_product(alias.product_id)
         # Undo: anche riferimenti della decisione target sono effetti.
         if decision.action == "undo" and decision.undo_of_id:
             target = _by_id(db, ProductMatchDecision, decision.undo_of_id)
             if target is not None:
                 for product_id in (target.product_id, target.related_product_id):
-                    product_uuid = _product_uuid(db, product_id)
-                    if product_uuid:
-                        products.add(product_uuid)
+                    add_product(product_id)
                 target_alias = _by_id(db, ProductAlias, target.alias_id)
                 if target_alias is not None:
-                    if target_alias.uuid:
+                    if target_alias.uuid and is_effect(
+                            "alias", str(target_alias.uuid).lower()):
                         refs.add(("alias", str(target_alias.uuid).lower()))
-                    product_uuid = _product_uuid(db, target_alias.product_id)
-                    if product_uuid:
-                        products.add(product_uuid)
+                    add_product(target_alias.product_id)
     for product_uuid in products:
         refs.add(("product", product_uuid))
         refs.add(("config", product_uuid))
@@ -2326,11 +2398,21 @@ def _suspended_decision_effect_refs(db: Session) -> set[tuple[str, str]]:
     if products:
         for alias in db.scalars(select(ProductAlias), execution_options={"autoflush": False}):
             if alias.uuid and _product_uuid(db, alias.product_id) in products:
-                refs.add(("alias", str(alias.uuid).lower()))
+                alias_uuid = str(alias.uuid).lower()
+                latest = latest_event_counter.get(("alias", alias_uuid))
+                if latest is None or latest > product_decision_counter.get(
+                        _product_uuid(db, alias.product_id) or "", 0):
+                    refs.add(("alias", alias_uuid))
         for rel in db.scalars(select(ProductRelationship), execution_options={"autoflush": False}):
             if rel.uuid and {_product_uuid(db, rel.source_product_id),
                              _product_uuid(db, rel.target_product_id)} & products:
-                refs.add(("relationship", str(rel.uuid).lower()))
+                rel_uuid = str(rel.uuid).lower()
+                latest = latest_event_counter.get(("relationship", rel_uuid))
+                if latest is None or latest > min(
+                        (product_decision_counter.get(p or "", 0) for p in
+                         (_product_uuid(db, rel.source_product_id),
+                          _product_uuid(db, rel.target_product_id))), default=0):
+                    refs.add(("relationship", rel_uuid))
     db.info["identity_sync_suspended_effect_cache"] = (signature, refs)
     return refs
 
@@ -6469,6 +6551,16 @@ def _pull_diagnostics_block(db: Session) -> dict[str, Any]:
                 "uuid_map_entries": 0, "last_pull": None}
 
 
+def _conflicts_diagnostics_block(db: Session) -> dict[str, Any]:
+    """Blocco coda conflitti C4 per la diagnostica: import pigro."""
+    try:
+        from .identity_conflicts import conflicts_diagnostics
+        return conflicts_diagnostics(db)
+    except Exception:  # noqa: BLE001 - diagnostica mai crasha su tabelle C4 assenti
+        return {"open": 0, "proposed": 0, "resolved": 0, "dismissed": 0,
+                "by_type": {}, "last_fetch": None}
+
+
 def sync_diagnostics(db: Session) -> dict[str, Any]:
     """Diagnostica Salute dati: sola lettura, nessun device creato."""
     mode = get_sync_mode(db)
@@ -6867,7 +6959,7 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
             "primary_device_id": primary["primary_device_id"],
             "activation_blocked": mode == "on" and not primary["primary_confirmed"],
             "preparatory_until": primary["preparatory_until"],
-            "economic_effect": "none" if mode != "on" else "push_and_pull_c3",
+            "economic_effect": "none" if mode != "on" else "push_pull_conflicts_c4",
             "outbox": {
                 "pending": counts.get("pending", 0),
                 "pushing": counts.get("pushing", 0),
@@ -6923,10 +7015,13 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
             "last_shadow": last_shadow,
             "pull_applied": True,
             "pull": _pull_diagnostics_block(db),
+            "conflicts": _conflicts_diagnostics_block(db),
             "note": ("Off: legacy, nessuna cattura/invio. Shadow: dry-run senza "
                      "scritture centrali/outbox (solo riepiloghi diagnostici locali). "
                      "On: PC primario confermato per push; pull C3 applica i "
                      "change centrali con cursore e inbox, conflitti fail-closed; "
-                     "risoluzione/merge/undo C4, asserzioni riga C6."),
+                     "da C4 i conflitti si risolvono solo da decisione umana "
+                     "con anteprima (coda conflitti), fusione assistita e undo "
+                     "consapevole; asserzioni riga C6."),
         }
     }

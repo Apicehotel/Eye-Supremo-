@@ -56,10 +56,12 @@ from .identity_sync import (
     supplier_key,
 )
 from .models import (
+    IdentityConflictItem,
     IdentityInbox,
     IdentityOutbox,
     IdentitySyncEntityState,
     IdentityUuidMap,
+    InvoiceRow,
     Product,
     ProductAlias,
     ProductConfig,
@@ -463,10 +465,116 @@ def _apply_relationship(db: Session, change: dict[str, Any]) -> str:
     return "applied"
 
 
+def apply_product_merge(db: Session, absorbed: Product, survivor: Product, *,
+                        decided_by: str | None = None) -> dict[str, Any]:
+    """Fusione assistita C4: ripuntamento transazionale verso il sopravvissuto.
+
+    Convenzione decisioni ``merge``: ``product_uuid`` = prodotto assorbito,
+    ``related_product_uuid`` = sopravvissuto. Nessuna cancellazione:
+    l'assorbito resta come ``merged`` con ``merged_into_id`` e la mappa
+    UUID viene registrata come ``human_merge``. Ritorna il riepilogo dei
+    ripuntamenti (usato negli snapshot before/after per l'undo).
+    """
+    if absorbed.id == survivor.id:
+        return {"merged": False, "reason": "same_product"}
+    if absorbed.status == "merged" and absorbed.merged_into_id == survivor.id:
+        return {"merged": False, "reason": "already_merged"}
+    if absorbed.status == "merged":
+        return {"merged": False, "reason": "already_merged_elsewhere"}
+    if survivor.status != "active":
+        return {"merged": False, "reason": "survivor_not_active"}
+    repointed_aliases: list[str] = []
+    for alias in db.scalars(select(ProductAlias).where(
+            ProductAlias.product_id == absorbed.id)).all():
+        alias.product_id = survivor.id
+        if alias.uuid:
+            repointed_aliases.append(str(alias.uuid).lower())
+    rows = db.scalars(select(InvoiceRow).where(
+        InvoiceRow.product_id == absorbed.id)).all()
+    for row in rows:
+        row.product_id = survivor.id
+    for rel in db.scalars(select(ProductRelationship).where(
+            (ProductRelationship.source_product_id == absorbed.id)
+            | (ProductRelationship.target_product_id == absorbed.id))).all():
+        source_id = survivor.id if rel.source_product_id == absorbed.id else rel.source_product_id
+        target_id = survivor.id if rel.target_product_id == absorbed.id else rel.target_product_id
+        if source_id == target_id:
+            rel.status = "superseded"
+            continue
+        duplicate = db.scalars(select(ProductRelationship).where(
+            ProductRelationship.source_product_id == source_id,
+            ProductRelationship.target_product_id == target_id,
+            ProductRelationship.relation_type == rel.relation_type,
+            ProductRelationship.id != rel.id)).first()
+        if duplicate is not None:
+            rel.status = "superseded"
+        else:
+            rel.source_product_id, rel.target_product_id = source_id, target_id
+    config_moved = False
+    absorbed_config = db.get(ProductConfig, absorbed.id)
+    if absorbed_config is not None and db.get(ProductConfig, survivor.id) is None:
+        values = {field: getattr(absorbed_config, field) for field in
+                  ("display_name", "manufacturer", "category", "subcategory",
+                   "pieces_per_pack", "normalization_unit")}
+        db.delete(absorbed_config)
+        db.flush()
+        db.add(ProductConfig(product_id=survivor.id, **values))
+        config_moved = True
+    tracking_moved = False
+    absorbed_tracking = db.get(ProductTracking, absorbed.id)
+    if absorbed_tracking is not None and db.get(ProductTracking, survivor.id) is None:
+        survivor_tracking = ProductTracking(
+            product_id=survivor.id, enabled=absorbed_tracking.enabled)
+        db.add(survivor_tracking)
+        tracking_moved = True
+    previous_status = absorbed.status
+    absorbed.status = "merged"
+    absorbed.merged_into_id = survivor.id
+    absorbed.updated_at = datetime.now()
+    if absorbed.uuid and survivor.uuid:
+        record_uuid_map(db, str(absorbed.uuid).lower(), str(survivor.uuid).lower(),
+                        reason="human_merge", decided_by=decided_by)
+    db.flush()
+    return {"merged": True, "previous_status": previous_status,
+            "repointed_alias_uuids": repointed_aliases,
+            "invoice_rows_repointed": len(rows),
+            "config_moved": config_moved, "tracking_moved": tracking_moved}
+
+
+def apply_merge_undo(db: Session, merge_decision: ProductMatchDecision) -> str:
+    """Undo consapevole di una fusione: ripristina l'assorbito e i suoi alias.
+
+    Config/tracking e righe fattura NON tornano indietro (restano sul
+    sopravvissuto): è dichiarato nell'anteprima obbligatoria C4, perché le
+    righe ripuntate non sono più distinguibili da quelle native.
+    """
+    if merge_decision.product_id is None:
+        return "conflict:dependency_missing"
+    absorbed = db.get(Product, merge_decision.product_id)
+    if absorbed is None or absorbed.status != "merged":
+        return "conflict:dependency_missing"
+    before = {}
+    after = {}
+    try:
+        before = json.loads(merge_decision.before_json or "{}")
+        after = json.loads(merge_decision.after_json or "{}")
+    except (TypeError, ValueError):
+        return "conflict:dependency_missing"
+    alias_uuids = {str(value).lower() for value in
+                   (after.get("repointed_alias_uuids") or []) if isinstance(value, str)}
+    for alias in db.scalars(select(ProductAlias).where(
+            ProductAlias.product_id == absorbed.merged_into_id)).all():
+        if alias.uuid and str(alias.uuid).lower() in alias_uuids:
+            alias.product_id = absorbed.id
+    absorbed.status = str(before.get("absorbed_status") or "active")
+    absorbed.merged_into_id = None
+    absorbed.updated_at = datetime.now()
+    db.flush()
+    return "applied"
+
+
 def _apply_decision(db: Session, change: dict[str, Any]) -> str:
     payload = change["payload"]
-    if payload.get("action") in _SUSPENDED_DECISION_ACTIONS:
-        return "conflict:decision_suspended_until_c4"
     existing = db.scalars(select(ProductMatchDecision).where(
         func.lower(ProductMatchDecision.uuid) == change["entity_uuid"])).first()
     if existing is not None:
@@ -507,6 +615,76 @@ def _apply_decision(db: Session, change: dict[str, Any]) -> str:
         created_at=datetime.now())
     db.add(decision)
     db.flush()
+    # C4: effetti delle decisioni riattivate, sempre fail-closed. Gli
+    # effetti entità (alias/prodotto/config) viaggiano anche come eventi
+    # propri; qui si applica solo ciò che è effetto diretto della
+    # decisione stessa e non può essere ricostruito dagli eventi entità.
+    action = payload.get("action")
+    if action == "merge":
+        if product is None or related is None:
+            return "conflict:dependency_missing"
+        outcome = apply_product_merge(db, product, related,
+                                      decided_by=payload.get("actor"))
+        if not outcome.get("merged") and outcome.get("reason") != "already_merged":
+            return f"conflict:{outcome.get('reason') or 'merge_not_applicable'}"
+    elif action == "archive":
+        if product is None:
+            return "conflict:dependency_missing"
+        if product.status == "merged":
+            return "conflict:product_merged"
+        product.status = "archived"
+        product.updated_at = datetime.now()
+        db.flush()
+    elif action == "unarchive":
+        if product is None:
+            return "conflict:dependency_missing"
+        if product.status == "merged":
+            return "conflict:product_merged"
+        product.status = "active"
+        product.updated_at = datetime.now()
+        db.flush()
+    elif action == "resolve_conflict":
+        conflict_id = payload.get("conflict_id")
+        if isinstance(conflict_id, int) and not isinstance(conflict_id, bool):
+            item = db.scalars(select(IdentityConflictItem).where(
+                IdentityConflictItem.central_conflict_id == conflict_id)).first()
+            if item is not None and item.status in {"open", "proposed"}:
+                item.status = "resolved"
+                item.resolution = "resolve_conflict"
+                item.resolution_decision_uuid = change["entity_uuid"]
+                item.resolved_at = datetime.now()
+                item.resolved_by = payload.get("actor")
+                item.updated_at = datetime.now()
+                db.flush()
+    elif action == "undo" and undo_of is not None:
+        if undo_of.action == "merge":
+            outcome = apply_merge_undo(db, undo_of)
+            if outcome != "applied":
+                return outcome
+        elif undo_of.action in {"archive", "unarchive"} and product is not None:
+            if product.status == "merged":
+                return "conflict:product_merged"
+            product.status = "active" if undo_of.action == "archive" else "archived"
+            product.updated_at = datetime.now()
+            db.flush()
+        elif undo_of.action == "resolve_conflict":
+            conflict_id = None
+            try:
+                summary = json.loads(undo_of.after_json or "{}")
+                conflict_id = summary.get("conflict_id") if isinstance(summary, dict) else None
+            except (TypeError, ValueError):
+                conflict_id = None
+            if isinstance(conflict_id, int):
+                item = db.scalars(select(IdentityConflictItem).where(
+                    IdentityConflictItem.central_conflict_id == conflict_id)).first()
+                if item is not None and item.status == "resolved":
+                    item.status = "open"
+                    item.resolved_at = None
+                    item.resolved_by = None
+                    item.updated_at = datetime.now()
+                    db.flush()
+        # Altri target: la decisione di undo è registrata append-only e le
+        # compensazioni entità viaggiano come eventi propri (come in locale).
     return "applied"
 
 
@@ -568,10 +746,22 @@ def _classify_shadow(db: Session, change: dict[str, Any], seen: set[tuple[str, s
         return "conflict"
     payload = change["payload"]
     if entity_type == "decision":
-        # Coerenza shadow/on: azioni sospese e riferimenti mancanti
-        # sono conflict anche in dry-run, mai would_apply.
-        if payload.get("action") in _SUSPENDED_DECISION_ACTIONS:
-            return "conflict"
+        # Coerenza shadow/on: riferimenti mancanti sono conflict anche in
+        # dry-run, mai would_apply. Da C4 anche undo/resolve/merge/
+        # archive/unarchive si classificano nel merito come in ``on``.
+        if payload.get("action") == "merge":
+            absorbed = _product_by_uuid(db, resolve_uuid(db, payload.get("product_uuid")))
+            survivor = _product_by_uuid(db, resolve_uuid(db, payload.get("related_product_uuid")))
+            if absorbed is not None and survivor is not None:
+                if absorbed.status == "merged" and absorbed.merged_into_id != survivor.id:
+                    return "conflict"
+                if survivor.status != "active" and not (
+                        absorbed.status == "merged" and absorbed.merged_into_id == survivor.id):
+                    return "conflict"
+        if payload.get("action") in {"archive", "unarchive"}:
+            target = _product_by_uuid(db, resolve_uuid(db, payload.get("product_uuid")))
+            if target is not None and target.status == "merged":
+                return "conflict"
         for key in ("product_uuid", "related_product_uuid"):
             dep = payload.get(key)
             if dep:
@@ -651,8 +841,30 @@ def apply_changes(db: Session, changes: list[dict[str, Any]], *,
             status, error_code = "conflict", "row_assertion_suspended_until_c6"
             counts["conflict"] += 1
         elif change["entity_type"] == "conflict":
-            status, error_code = "conflict", "conflict_resolution_until_c4"
+            # C4: il change conflitto non si applica mai da solo, ma entra
+            # nella coda conflitti locale come voce aperta risolvibile da
+            # una persona (nessuna risoluzione automatica).
+            status, error_code = "conflict", "conflict_queued_c4"
             counts["conflict"] += 1
+            payload = change["payload"] if isinstance(change["payload"], dict) else {}
+            conflict_key = f"central-change:{change['entity_uuid']}"
+            if db.scalars(select(IdentityConflictItem).where(
+                    IdentityConflictItem.conflict_key == conflict_key)).first() is None:
+                db.add(IdentityConflictItem(
+                    conflict_key=conflict_key, source="central",
+                    central_conflict_id=payload.get("conflict_id")
+                    if isinstance(payload.get("conflict_id"), int) else None,
+                    conflict_type=str(payload.get("conflict_type") or "central_conflict")[:60],
+                    entity_type=str(payload.get("entity_type") or "conflict")[:30],
+                    entity_key=str(payload.get("entity_key") or change["entity_uuid"])[:200],
+                    entity_uuid=change["entity_uuid"],
+                    incumbent_json=json.dumps(payload.get("incumbent"), ensure_ascii=False, sort_keys=True)
+                    if payload.get("incumbent") is not None else None,
+                    challenger_json=json.dumps(payload.get("challenger"), ensure_ascii=False, sort_keys=True)
+                    if payload.get("challenger") is not None else None,
+                    status="resolved" if change["change_type"] == "conflict_resolved" else "open",
+                    created_at=datetime.now(), updated_at=datetime.now()))
+                db.flush()
         else:
             state = _state(db, change["entity_type"], change["entity_uuid"])
             if state is not None and state.last_seq is not None \

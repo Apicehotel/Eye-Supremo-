@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Database, Download, HardDrive, RefreshCw }
 import { euro, eyeApi, eyeBlob } from "../lib/api";
 import { useLatestRequest } from "../hooks/useLatestRequest";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
+import { IdentityConflictsPanel } from "../components/IdentityConflictsPanel";
 import { aliasValidityLabel, excludedSummaryText, identityExcludedHeading, identityModeLabel, identityStateCountLabel, identityStateLabel, identitySummaryText, identityTone, isIdentityPreview, isIdentityVisible, italianCodeLabel, safeCount, isQualifiedWouldIncludeIdentity } from "../lib/productIdentity";
 import { supabaseOnline } from "../lib/supabaseDataService";
 import { identitySyncActionAlert, identitySyncActionMessage, identitySyncActionValid, identitySyncDateLabel, identitySyncExportReason, identitySyncInvalidPayloadEvents, identitySyncLastShadowLabel, identitySyncModeLabel, identitySyncPrimaryLabel, identitySyncReferenteBasis, identitySyncReferenteDistinct, identitySyncSummaryText, identitySyncTone, identitySyncValid, type IdentitySyncStatus } from "../lib/identitySync";
@@ -402,8 +403,9 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
     if (kind === "on" && !window.confirm(
       "Confermi che questo è il PC primario Eye Supremo? Snapshot in outbox, " +
       "nessun invio finché non premi Push; il Pull C3 applica i change " +
-      "centrali solo quando lo premi. Resolve/merge/undo C4 e asserzioni " +
-      "riga C6 restano non attivi.")) return;
+      "centrali solo quando lo premi. Da C4 i conflitti si risolvono solo " +
+      "dalla coda conflitti, con anteprima obbligatoria; le asserzioni " +
+      "riga C6 restano non attive.")) return;
     const invokingId = document.activeElement instanceof HTMLElement
       ? document.activeElement.id : "";
     setSyncBusy(true); setSyncMessage(""); setSyncMessageAlert(false);
@@ -745,6 +747,8 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
               {!syncBusy && syncMessageAlert ? syncMessage : ""}
             </p>
           </article>
+
+          <IdentityConflictsPanel mode={syncStatus?.mode || "off"} />
 
           <article className="panel">
             <div className="panel-title"><h2>Prezzi normalizzati</h2><Status tone={quality.normalized_prices.stored_missing_or_zero.rows ? "warn" : "ok"}>{percent(quality.normalized_prices.stored_present.percent_rows)} presente</Status></div>

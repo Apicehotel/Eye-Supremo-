@@ -35,7 +35,7 @@ const status = (over: Partial<IdentitySyncStatus> = {}): IdentitySyncStatus => (
     product_groups: "gruppi legacy totali dichiarati, base diversa" },
   row_assertions_basis: "non conteggiate: sync o identità prodotti non on",
   device_mismatch_basis: "eventi non ackati di altro device; ackati esclusi",
-  preparatory_until: "G1_C4",
+  preparatory_until: "G1",
   note: "Off: legacy, nessuna cattura/invio. Shadow: dry-run senza " +
     "scritture centrali/outbox (solo riepiloghi diagnostici locali). " +
     "On: PC primario confermato per push; pull C3 applica i " +
@@ -80,11 +80,12 @@ const status = (over: Partial<IdentitySyncStatus> = {}): IdentitySyncStatus => (
   pull_applied: true,
   pull: { cursor: 0, inbox: { applied: 0, duplicate: 0, skipped_own: 0, conflict: 0 },
     uuid_map_entries: 0, last_pull: null },
+  conflicts: { open: 0, proposed: 0, resolved: 0, dismissed: 0, by_type: {}, last_fetch: null },
   ...over,
 });
 const onConfirmed = (over: Partial<IdentitySyncStatus> = {}) => status({
   mode: "on", primary_confirmed: true, primary_locally_confirmed: true,
-  primary_device_id: "11111111-1111-4111-8111-111111111111", economic_effect: "push_and_pull_c3", ...over,
+  primary_device_id: "11111111-1111-4111-8111-111111111111", economic_effect: "push_pull_conflicts_c4", ...over,
 });
 
 test("sync identità: off legacy e shadow dry-run senza primario", () => {
@@ -127,7 +128,7 @@ test("sync identità: on primario confermato solo locale vs verificato centrale"
 });
 
 test("sync identità: on senza primary_confirmed dichiara non confermato, non Pull C3", () => {
-  const unconfirmed = status({ mode: "on", activation_blocked: true, economic_effect: "push_and_pull_c3" });
+  const unconfirmed = status({ mode: "on", activation_blocked: true, economic_effect: "push_pull_conflicts_c4" });
   const text = identitySyncSummaryText(unconfirmed);
   assert.match(text, /Attivazione bloccata: conferma PC primario richiesta/);
   assert.doesNotMatch(text, /Pull C3/);
@@ -138,7 +139,7 @@ test("sync identità: on senza primary_confirmed dichiara non confermato, non Pu
 
 test("sync identità: activation_blocked dichiarato in summary, label e tone", () => {
   // Shape reale: activation_blocked = mode on && primario non confermato.
-  const blocked = status({ mode: "on", activation_blocked: true, economic_effect: "push_and_pull_c3" });
+  const blocked = status({ mode: "on", activation_blocked: true, economic_effect: "push_pull_conflicts_c4" });
   assert.match(identitySyncSummaryText(blocked),
     /Attivazione bloccata: conferma PC primario richiesta/);
   assert.doesNotMatch(identitySyncSummaryText(blocked), /Pull C3/);
@@ -192,7 +193,7 @@ test("sync identità: acked mancanti in locale dichiarati in ogni modalità", ()
   for (const s of [status({ acked_decisions_missing_local: 2 }),
                    status({ mode: "shadow", acked_decisions_missing_local: 2 }),
                    onConfirmed({ acked_decisions_missing_local: 2 }),
-                   status({ mode: "on", activation_blocked: true, economic_effect: "push_and_pull_c3",
+                   status({ mode: "on", activation_blocked: true, economic_effect: "push_pull_conflicts_c4",
                             acked_decisions_missing_local: 2 })]) {
     assert.match(identitySyncSummaryText(s),
       /2 decisioni confermate sul centrale mancano in locale/);
@@ -877,7 +878,7 @@ test("C2 verifica c9b38b7: relationship/primario/oldest/assigned/mode_changed/de
     referente_blocked: 3, referente_blocked_distinct_products: 3 } })), false);
   const unconfirmedSame = status({ mode: "on", activation_blocked: true,
     primary_device_id: "11111111-1111-4111-8111-111111111111",
-    economic_effect: "push_and_pull_c3" });
+    economic_effect: "push_pull_conflicts_c4" });
   assert.equal(identitySyncValid(unconfirmedSame), true);
   assert.equal(identitySyncTone(unconfirmedSame), "warn");
   const invalidTs = status({ outbox: { ...status().outbox,
@@ -965,7 +966,7 @@ test("C2 residui: diagnostica reale referente/assigned/min/last_shadow accettata
   // Primario stesso device ma non confermato: shape reale, warn dichiarato.
   const unconfirmed = status({ mode: "on", activation_blocked: true,
     primary_device_id: "11111111-1111-4111-8111-111111111111",
-    economic_effect: "push_and_pull_c3" });
+    economic_effect: "push_pull_conflicts_c4" });
   assert.equal(identitySyncValid(unconfirmed), true);
   assert.equal(identitySyncTone(unconfirmed), "warn");
 });
@@ -1093,7 +1094,7 @@ test("sync identità: ghost mode/row/code/timestamp respinti", () => {
   assert.equal(identitySyncValid(status({ sync_mode_invalid: true, mode: "on",
     primary_confirmed: true, primary_locally_confirmed: true,
     primary_device_id: "11111111-1111-4111-8111-111111111111",
-    economic_effect: "push_and_pull_c3" })), false);
+    economic_effect: "push_pull_conflicts_c4" })), false);
   assert.equal(identitySyncValid(status({
     row_assertions_suspended_until_c6: 5 })), false);
   assert.equal(identitySyncValid(status({ last_push: {

@@ -23,15 +23,16 @@ from tests.test_central_identity_sync_c2_verifica5 import _provisional_seed
 def test_root_sospeso_tentato_barriera_e_diagnostica(db):
     _seed(db)
     set_sync_mode(db, "on", confirm_primary=True, actor=ACTOR)
-    root = _events(db, "decision")[0]
+    root = _events(db, "alias")[0]
+    # C4: le decisioni undo non sono più sospese; la root sospesa che
+    # resta valida è un alias senza provenienza umana (fail-closed).
     payload = json.loads(root.payload_json)
-    payload["action"] = "undo"
-    payload["undo_of_uuid"] = str(uuid.uuid4())
+    payload["method"] = "matcher"
+    payload["decided_by"] = "system"
     root.payload_json = json.dumps(payload, sort_keys=True)
     root.payload_hash = identity_sync._payload_hash(payload)
-    root.change_type = "undo"
     root.status = "suspended"
-    root.last_error_code = "decision_suspended_until_c4"
+    root.last_error_code = "provenance_missing_local"
     root.shipping_counter = 10
     root.shipping_actor = ACTOR
     root.attempts = 1

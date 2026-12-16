@@ -46,7 +46,14 @@ from ..product_review import (
     undo_decision,
 )
 from ..central_service import central_identity_gateway_action
+from ..identity_conflicts import (
+    fetch_central_conflicts,
+    list_conflicts,
+    preview_resolution,
+    resolve_conflict,
+)
 from ..identity_pull import pull_identity_sync
+from ..models import IdentityConflictItem
 from ..identity_sync import deactivate_primary_local, get_device_id, get_device_secret, get_sync_mode, push_identity_sync, retry_dead_letters, set_sync_mode, sync_diagnostics
 from ..security import current_role
 
@@ -672,6 +679,89 @@ async def product_identity_sync_pull(
             else "gateway_unavailable"
         raise HTTPException(503, {"code": code,
                                   "message": "Centrale identità non disponibile: cursore invariato."}) from error
+
+
+@router.get("/sync/conflicts")
+def product_identity_sync_conflicts(
+    status: str = Query(default="open"),
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    """Coda conflitti C4: sola lettura locale, nessun contatto col centrale."""
+    _require_role(role)
+    if status not in {"open", "proposed", "resolved", "dismissed", "all"}:
+        raise HTTPException(422, {"code": "invalid_conflict_status"})
+    return list_conflicts(db, status=status)
+
+
+@router.post("/sync/conflicts/fetch")
+async def product_identity_sync_conflicts_fetch(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Legge i conflitti centrali via gateway e li materializza in coda."""
+    try:
+        return await fetch_central_conflicts(
+            db, actor=actor, transport=central_identity_gateway_action)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error), "message": "Lettura conflitti non valida."}) from error
+    except RuntimeError as error:
+        db.rollback()
+        raw_code = str(error)
+        code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) \
+            else "gateway_unavailable"
+        raise HTTPException(503, {"code": code,
+                                  "message": "Centrale identità non disponibile: coda locale invariata."}) from error
+
+
+def _conflict_item_or_404(db: Session, item_id: int) -> IdentityConflictItem:
+    item = db.get(IdentityConflictItem, item_id)
+    if item is None:
+        raise HTTPException(404, {"code": "conflict_not_found"})
+    return item
+
+
+@router.post("/sync/conflicts/{item_id}/preview")
+def product_identity_sync_conflict_preview(
+    item_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Anteprima impatto obbligatoria prima di qualunque risoluzione C4."""
+    _require_payload_fields(payload, {"resolution", "survivor_uuid", "decision_uuid", "confirm_conscious", "product_uuid"})
+    item = _conflict_item_or_404(db, item_id)
+    params = {key: payload[key] for key in
+              ("survivor_uuid", "decision_uuid", "confirm_conscious", "product_uuid") if key in payload}
+    try:
+        return preview_resolution(db, item, str(payload.get("resolution") or ""), params)
+    except ValueError as error:
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Anteprima risoluzione non valida."}) from error
+
+
+@router.post("/sync/conflicts/{item_id}/resolve")
+def product_identity_sync_conflict_resolve(
+    item_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Risoluzione umana C4: mai automatica, D2 solo primario decide."""
+    _require_payload_fields(payload, {"resolution", "preview_token", "survivor_uuid",
+                                      "decision_uuid", "confirm_conscious", "product_uuid"})
+    item = _conflict_item_or_404(db, item_id)
+    params = {key: payload[key] for key in
+              ("survivor_uuid", "decision_uuid", "confirm_conscious", "product_uuid") if key in payload}
+    try:
+        return resolve_conflict(db, item, str(payload.get("resolution") or ""),
+                                actor=actor,
+                                preview_token=str(payload.get("preview_token") or ""),
+                                params=params)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Risoluzione conflitto non valida."}) from error
 
 
 @router.post("/sync/retry-dead-letter")

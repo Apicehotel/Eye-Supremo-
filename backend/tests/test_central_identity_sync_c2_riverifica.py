@@ -89,7 +89,9 @@ def test_downgrade_prodotto_ackato_riasserito_per_conflitto(db):
     assert pending and json.loads(pending[-1].payload_json)["identity_state"] == "provisional"
 
 
-def test_undo_effetti_cattura_sospesi_c4(db):
+def test_undo_effetti_cattura_non_piu_sospesi_c4(db):
+    # C4: undo e i suoi effetti non sono più sospesi alla cattura; la
+    # barriera effetti resta solo finché la decisione non è ackata.
     _supplier, product, _other, alias, *_ = _seed(db)
     set_sync_mode(db, "on", confirm_primary=True, actor="utente-inventato")
     original = db.scalar(select(ProductMatchDecision))
@@ -101,10 +103,14 @@ def test_undo_effetti_cattura_sospesi_c4(db):
     db.commit()
     suspended = db.scalars(select(IdentityOutbox).where(
         IdentityOutbox.status == "suspended")).all()
-    assert suspended and all(
-        event.last_error_code in {
-            "decision_suspended_until_c4", "decision_effect_suspended_until_c4"}
-        for event in suspended)
+    # Nessuna decisione è più sospesa con il vecchio codice blanket C4;
+    # restano possibili sospensioni fail-closed puntuali (dipendenza
+    # mancante) e la barriera effetti finché la decisione non è ackata.
+    assert not [event for event in suspended
+                if event.last_error_code == "decision_suspended_until_c4"]
+    undo_events = db.scalars(select(IdentityOutbox).where(
+        IdentityOutbox.entity_type == "decision")).all()
+    assert undo_events
 
 
 def test_shadow_oltre_200_dependency_aware(db):

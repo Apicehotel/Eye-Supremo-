@@ -1413,12 +1413,12 @@ async function applyEvent(
   // morto in C2 (row_assertion_row_not_central/product_not_central/
   // divergent/duplicate_row_assertion mai emessi, fuori vocabolario).
   if (entityType === "row_assertion") return rejected("row_assertion_suspended_until_c6");
-  if (entityType === "decision" && ["undo", "resolve_conflict", "merge", "archive", "unarchive"].includes(String(payload.action))) {
-    return rejected("decision_suspended_until_c4");
-  }
-  if (entityType === "product" && payload.status === "merged") {
-    return rejected("merge_suspended_until_c4");
-  }
+  // C4: decisioni undo/resolve_conflict/merge/archive/unarchive e prodotti
+  // merged non sono più rifiutati a priori. Restano fail-closed: sotto, la
+  // decisione resolve_conflict richiede un conflitto aperto, l'undo tardivo
+  // diventa conflitto undo_vs_later_decision, le decisioni opposte umane
+  // diventano decision_vs_decision e un prodotto merged richiede un
+  // merged_into_uuid valido e presente (controlli dipendenze sotto).
   const counterPrior = await tx`
     select event_uuid from eye_supremo.eye_identity_changes
     where device_id = ${event.device_id} and device_counter = ${event.device_counter}
@@ -1562,18 +1562,26 @@ async function applyEvent(
           "decision_alias_incoherent");
       }
     }
-    for (const field of ["product_uuid", "related_product_uuid"] as const) {
-      if (!payload[field]) continue;
-      const productRow = (await tx`
-        select status, identity_state from eye_supremo.eye_identity_products
-        where product_uuid = ${payload[field]} limit 1`)[0];
-      if (productRow && productRow.status !== "active" &&
-          !["mark_different"].includes(String(payload.action))) {
-        return await conflictResult(tx, event, extra, "archive_vs_confirm",
-          `decision_product:${entityUuid}:${field}`,
-          { product_uuid: payload[field], product_status: productRow.status,
-            identity_state: productRow.identity_state },
-          "archive_vs_confirm");
+    // C4: il divieto di referenziare prodotti non attivi vale solo per
+    // le azioni confermanti. archive/unarchive/merge/undo/resolve devono
+    // poter referenziare prodotti archiviati/fusi: sono le azioni che
+    // creano o rimuovono quegli stati (prima erano sospese, il divieto
+    // assoluto non era mai emerso).
+    const confirmingProductActions = ["confirm_same", "assign_cluster",
+      "create_product_assign", "create_product", "mark_variants"];
+    if (confirmingProductActions.includes(String(payload.action))) {
+      for (const field of ["product_uuid", "related_product_uuid"] as const) {
+        if (!payload[field]) continue;
+        const productRow = (await tx`
+          select status, identity_state from eye_supremo.eye_identity_products
+          where product_uuid = ${payload[field]} limit 1`)[0];
+        if (productRow && productRow.status !== "active") {
+          return await conflictResult(tx, event, extra, "archive_vs_confirm",
+            `decision_product:${entityUuid}:${field}`,
+            { product_uuid: payload[field], product_status: productRow.status,
+              identity_state: productRow.identity_state },
+            "archive_vs_confirm");
+        }
       }
     }
     if (payload.action === "resolve_conflict") {
@@ -1820,15 +1828,31 @@ async function applyEvent(
         `product:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
         "identity_state_downgrade");
     }
-    if (current.status === "merged" && payload.status !== "merged") {
-      return await conflictResult(tx, event, extra, "archive_vs_confirm",
-        `product:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
-        "product_unmerge_suspended_until_c4");
-    }
+    // C4: unmerge/unarchive non sono più sospesi a priori, ma restano
+    // fail-closed: serve una decisione centrale a supporto (unarchive o
+    // undo per l'archiviazione, undo per la fusione), già registrata o
+    // applicata prima nello stesso batch; senza, il conflitto resta
+    // quello storico *_suspended_until_c4.
     if (current.status === "archived" && payload.status === "active") {
-      return await conflictResult(tx, event, extra, "archive_vs_confirm",
-        `product:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
-        "product_unarchive_suspended_until_c4");
+      const support = await tx`
+        select 1 from eye_supremo.eye_identity_decisions
+        where product_uuid = ${entityUuid}
+          and action in ('unarchive', 'undo') limit 1`;
+      if (!support[0]) {
+        return await conflictResult(tx, event, extra, "archive_vs_confirm",
+          `product:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
+          "product_unarchive_suspended_until_c4");
+      }
+    }
+    if (current.status === "merged" && payload.status !== "merged") {
+      const support = await tx`
+        select 1 from eye_supremo.eye_identity_decisions
+        where product_uuid = ${entityUuid} and action = 'undo' limit 1`;
+      if (!support[0]) {
+        return await conflictResult(tx, event, extra, "archive_vs_confirm",
+          `product:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
+          "product_unmerge_suspended_until_c4");
+      }
     }
     if (current.identity_state !== "confirmed" && payload.identity_state === "confirmed") {
       if (!batchReferencedProducts.has(entityUuid) &&
@@ -1843,13 +1867,29 @@ async function applyEvent(
     // resta evidenza storica. Divergenza concorrente = base divergente.
   }
 
+  // C4: la resurrezione di alias/relationship terminali (undo umano)
+  // non è più sospesa a priori, ma richiede una decisione undo centrale
+  // a supporto (alias_uuid per gli alias; prodotto sorgente/target per
+  // le relationship); senza, resta il conflitto storico.
   if (existing && ["alias", "relationship"].includes(entityType)) {
     const current = currentPayload(entityType, existing);
     if (["superseded", "expired"].includes(String(current.status)) &&
         payload.status === "confirmed") {
-      return await conflictResult(tx, event, extra, "config_divergent",
-        `${entityType}:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
-        `${entityType}_terminal_resurrection_suspended_until_c4`);
+      const support = entityType === "alias"
+        ? await tx`
+            select 1 from eye_supremo.eye_identity_decisions
+            where alias_uuid = ${entityUuid} and action = 'undo' limit 1`
+        : await tx`
+            select 1 from eye_supremo.eye_identity_decisions
+            where action = 'undo' and (product_uuid = ${payload.source_uuid}
+              or product_uuid = ${payload.target_uuid}
+              or related_product_uuid = ${payload.source_uuid}
+              or related_product_uuid = ${payload.target_uuid}) limit 1`;
+      if (!support[0]) {
+        return await conflictResult(tx, event, extra, "config_divergent",
+          `${entityType}:${entityUuid}`, { ...current, revision: Number(existing.revision ?? 1) },
+          `${entityType}_terminal_resurrection_suspended_until_c4`);
+      }
     }
   }
   // Verifica finale referente: alias creato poi superseded/expired/
@@ -3625,8 +3665,6 @@ export async function applyIdentityPush(
     // merged_into, summary e conflict challenger inclusi; gli
     // indipendenti non sono bloccati. Root gia' risolto a centrale o
     // replay settled non fa barriera.
-    const suspendedActions = new Set(
-      ["undo", "resolve_conflict", "merge", "archive", "unarchive"]);
     const rootIndices = new Set<number>();
     const blockedIndices = new Set<number>();
     if (authorized) {
@@ -3643,10 +3681,13 @@ export async function applyIdentityPush(
         const payload = event.payload as Record<string, unknown>;
         const precomputedRoot = precomputed.has(i) &&
           suspendedCodes.has(String(precomputed.get(i)?.code));
-        const decisionRoot = event.entity_type === "decision" &&
-          suspendedActions.has(String(payload.action));
-        const mergedRoot = event.entity_type === "product" &&
-          payload.status === "merged";
+        // C4: le decisioni undo/resolve/merge/archive/unarchive e i
+        // prodotti merged non sono più root sospesi a priori: vengono
+        // valutati nel merito (accepted/conflict/rejected) e solo gli
+        // esiti sospesi precomputati (C6, resurrezioni terminali) restano
+        // barriera per i dipendenti dello stesso batch.
+        const decisionRoot = false;
+        const mergedRoot = false;
         if (!precomputedRoot && !decisionRoot && !mergedRoot) return;
         // Replay settled (duplicate/accepted) senza rifiuto counter/
         // validazione: effetto gia' deciso, nessuna barriera.
@@ -4654,6 +4695,13 @@ export type IdentityPullResponse = {
   snapshot_seq?: number;
 };
 
+export type IdentityConflictsResponse = {
+  ok: boolean; code: string; contract_version: string;
+  server_contract_versions: string[]; persisted: false;
+  conflicts: Record<string, unknown>[]; next_after_id: number;
+  has_more: boolean;
+};
+
 const PULL_MAX_LIMIT = 500;
 
 export async function pullIdentityChanges(
@@ -4739,6 +4787,93 @@ export async function pullIdentityChanges(
       ...base, ok: true, code: snapshot ? "snapshot_ok" : "pull_ok",
       changes, next_since: nextSince, has_more: hasMore,
       ...(snapshot ? { snapshot_seq: ceiling } : {}),
+    };
+  };
+  return await beginIdentityTransaction(sql, run);
+}
+
+// C4: elenco conflitti centrali (sola lettura). Stessa autenticazione
+// dispositivo del pull: registrato, non revocato, owner = actor della
+// sessione, segreto corrispondente. Paginazione per conflict_id
+// crescente, max 500; la risoluzione non avviene qui: viaggia come
+// decisione umana resolve_conflict nel push (append-only).
+export async function listIdentityConflicts(
+  sql: Sql, body: unknown, actor: string,
+): Promise<IdentityConflictsResponse> {
+  const base: IdentityConflictsResponse = {
+    ok: false, code: "conflicts_invalid", contract_version: IDENTITY_SYNC_CONTRACT,
+    server_contract_versions: [IDENTITY_SYNC_CONTRACT], persisted: false,
+    conflicts: [], next_after_id: 0, has_more: false,
+  };
+  const owner = canonicalActor(actor) ?? "";
+  if (!isRecord(body) || !boundedStructure(body, 6, 512) ||
+      Object.keys(body).some((key) => !["contract_version", "device_id",
+        "device_secret", "after_id", "limit", "status",
+        "action", "username", "pin"].includes(key)) ||
+      body.contract_version !== IDENTITY_SYNC_CONTRACT ||
+      !isUuid(body.device_id) || !owner ||
+      (body.after_id !== undefined && !isInt(body.after_id, 0, 9007199254740991)) ||
+      (body.limit !== undefined && !isInt(body.limit, 1, PULL_MAX_LIMIT)) ||
+      (body.status !== undefined &&
+        !["open", "resolved", "dismissed", "all"].includes(String(body.status)))) {
+    return { ...base, code: "conflicts_request_invalid" };
+  }
+  const deviceId = String(body.device_id).toLowerCase();
+  const afterId = body.after_id === undefined ? 0 : Number(body.after_id);
+  const limit = body.limit === undefined ? PULL_MAX_LIMIT : Number(body.limit);
+  const status = body.status === undefined ? "open" : String(body.status);
+  const secretHash = await deviceSecretHash(body);
+  if (!secretHash) return { ...base, code: "device_secret_required", next_after_id: afterId };
+  const run = async (tx: Sql): Promise<IdentityConflictsResponse> => {
+    await tx.unsafe("set local statement_timeout = '15s'");
+    await tx.unsafe("set local lock_timeout = '5s'");
+    const device = (await tx`
+      select device_id, revoked_at, owner_actor, device_secret_hash
+      from eye_supremo.eye_identity_devices where device_id = ${deviceId}
+      limit 1`)[0];
+    if (!device) return { ...base, code: "device_not_registered", next_after_id: afterId };
+    if (device.revoked_at) return { ...base, code: "device_revoked", next_after_id: afterId };
+    if (device.owner_actor !== owner) {
+      return { ...base, code: "device_owner_mismatch", next_after_id: afterId };
+    }
+    if (!secretMatches(device.device_secret_hash, secretHash)) {
+      return { ...base, code: "device_secret_mismatch", next_after_id: afterId };
+    }
+    const rows = status === "all"
+      ? await tx`
+        select conflict_id, conflict_type, entity_type, entity_key,
+               incumbent, challenger, status, resolution_decision_uuid,
+               created_at, resolved_at, resolved_by
+        from eye_supremo.eye_identity_conflicts
+        where conflict_id > ${afterId}
+        order by conflict_id asc limit ${limit + 1}`
+      : await tx`
+        select conflict_id, conflict_type, entity_type, entity_key,
+               incumbent, challenger, status, resolution_decision_uuid,
+               created_at, resolved_at, resolved_by
+        from eye_supremo.eye_identity_conflicts
+        where conflict_id > ${afterId} and status = ${status}
+        order by conflict_id asc limit ${limit + 1}`;
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const conflicts = page.map((row: Record<string, unknown>) => ({
+      conflict_id: Number(row.conflict_id),
+      conflict_type: String(row.conflict_type),
+      entity_type: String(row.entity_type),
+      entity_key: String(row.entity_key),
+      incumbent: row.incumbent ?? null,
+      challenger: row.challenger ?? null,
+      status: String(row.status),
+      resolution_decision_uuid: row.resolution_decision_uuid
+        ? String(row.resolution_decision_uuid).toLowerCase() : null,
+      created_at: row.created_at ? new Date(row.created_at as string).toISOString() : null,
+      resolved_at: row.resolved_at ? new Date(row.resolved_at as string).toISOString() : null,
+      resolved_by: row.resolved_by ?? null,
+    }));
+    return {
+      ...base, ok: true, code: "conflicts_ok", conflicts,
+      next_after_id: conflicts.length ? conflicts[conflicts.length - 1].conflict_id : afterId,
+      has_more: hasMore,
     };
   };
   return await beginIdentityTransaction(sql, run);

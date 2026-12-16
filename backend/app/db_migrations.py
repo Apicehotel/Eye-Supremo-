@@ -36,6 +36,8 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-15-03", "CENTRAL_IDENTITY_SYNC_C2"),
     # C3: inbox pull + mappa UUID (additivo, nessuna applicazione se off).
     ("2026-12-16-01", "CENTRAL_IDENTITY_SYNC_C3"),
+    # C4: coda conflitti locale (additivo, nessuna risoluzione automatica).
+    ("2026-12-16-02", "CENTRAL_IDENTITY_SYNC_C4"),
 )
 
 _NORMALIZED_PRICE_COLUMNS = {
@@ -575,6 +577,42 @@ def _central_identity_sync_c3(connection: sqlite3.Connection) -> dict[str, int]:
     return {"identity_inbox": 1, "identity_uuid_map": 1}
 
 
+def _central_identity_sync_c4(connection: sqlite3.Connection) -> dict[str, int]:
+    """Tabella coda conflitti locale C4; ripetibile, solo additivo."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_conflicts_local (
+            id INTEGER PRIMARY KEY,
+            conflict_key VARCHAR(200) NOT NULL UNIQUE,
+            source VARCHAR(20) NOT NULL,
+            central_conflict_id INTEGER,
+            conflict_type VARCHAR(60) NOT NULL,
+            entity_type VARCHAR(30) NOT NULL,
+            entity_key VARCHAR(200) NOT NULL,
+            entity_uuid VARCHAR(36),
+            incumbent_json TEXT,
+            challenger_json TEXT,
+            status VARCHAR(24) NOT NULL DEFAULT 'open',
+            resolution VARCHAR(40),
+            resolution_decision_uuid VARCHAR(36),
+            proposal_json TEXT,
+            created_at DATETIME,
+            updated_at DATETIME,
+            resolved_at DATETIME,
+            resolved_by VARCHAR(120)
+        )
+        """
+    )
+    for name, table, columns, unique in (
+        ("ix_identity_conflicts_local_key", "identity_conflicts_local", ("conflict_key",), True),
+        ("ix_identity_conflicts_local_status", "identity_conflicts_local", ("status",), False),
+        ("ix_identity_conflicts_local_central", "identity_conflicts_local", ("central_conflict_id",), False),
+        ("ix_identity_conflicts_local_type", "identity_conflicts_local", ("conflict_type",), False),
+    ):
+        _create_index(connection, name, table, columns, unique)
+    return {"identity_conflicts_local": 1}
+
+
 def _central_identity_sync_c2(connection: sqlite3.Connection) -> dict[str, int]:
     """Tabelle outbox/stato C2 e flag sync default off; ripetibile."""
     connection.execute(
@@ -733,6 +771,9 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
             elif version == "2026-12-16-01":
                 counts = _central_identity_sync_c3(connection)
                 log.info("Migrazione %s: inbox/mappa sync identità C3 %s", version, counts)
+            elif version == "2026-12-16-02":
+                counts = _central_identity_sync_c4(connection)
+                log.info("Migrazione %s: coda conflitti sync identità C4 %s", version, counts)
             elif version in {"2026-12-15-01", "2026-12-15-02", "2026-12-15-03"}:
                 fk_before = set(connection.execute("PRAGMA foreign_key_check").fetchall())
                 counts = _central_identity_sync_c2(connection)

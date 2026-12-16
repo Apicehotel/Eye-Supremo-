@@ -86,16 +86,17 @@ def test_referente_ackato_incoerente_non_sblocca_e_diagnostica(db):
 def test_barriera_root_sospeso_assegnato_blocca_indipendenti(db):
     _seed(db)
     set_sync_mode(db, "on", confirm_primary=True, actor=ACTOR)
-    root = _events(db, "decision")[0]
+    root = _events(db, "alias")[0]
     independent = _events(db, "product")[1]
+    # C4: le decisioni undo non sono più sospese; la root sospesa che
+    # resta valida è un alias senza provenienza umana (fail-closed).
     payload = json.loads(root.payload_json)
-    payload["action"] = "undo"
-    payload["undo_of_uuid"] = str(uuid.uuid4())
+    payload["method"] = "matcher"
+    payload["decided_by"] = "system"
     root.payload_json = json.dumps(payload, sort_keys=True)
     root.payload_hash = identity_sync._payload_hash(payload)
-    root.change_type = "undo"
     root.status = "suspended"
-    root.last_error_code = "decision_suspended_until_c4"
+    root.last_error_code = "provenance_missing_local"
     root.shipping_counter = 10
     root.shipping_actor = ACTOR
     root.attempts = 0

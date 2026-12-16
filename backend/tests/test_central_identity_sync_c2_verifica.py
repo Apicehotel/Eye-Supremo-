@@ -134,7 +134,9 @@ def test_referente_ackato_soddisfa_prodotto_provisional(db):
                if a == "identity_push" for e in p["events"])
 
 
-def test_snapshot_undo_effetto_non_parte(db):
+def test_snapshot_undo_non_piu_sospeso_c4(db):
+    # C4: la decisione undo dello snapshot parte come le altre; gli
+    # effetti restano dietro barriera solo finché non è ackata.
     _seed(db)
     original = db.scalar(select(ProductMatchDecision))
     undo = ProductMatchDecision(
@@ -146,14 +148,14 @@ def test_snapshot_undo_effetto_non_parte(db):
     set_sync_mode(db, "on", confirm_primary=True, actor=ACTOR)
     transport, calls = _push_transport()
     asyncio.run(push_identity_sync(db, actor=ACTOR, transport=transport))
+    # L'undo dipende dalla decisione originale: parte al giro successivo,
+    # quando la dipendenza è ackata (ordine causale, mai in parallelo).
+    asyncio.run(push_identity_sync(db, actor=ACTOR, transport=transport))
     pushed_uuids = {e["entity_uuid"] for a, p in calls if a == "identity_push"
                     for e in p["events"]}
-    from app.models import Product
-    product = db.get(Product, original.product_id)
-    alias = db.get(ProductAlias, original.alias_id)
-    assert product.uuid not in pushed_uuids and alias.uuid not in pushed_uuids
+    assert undo.uuid in pushed_uuids
     assert db.scalar(select(IdentityOutbox).where(
-        IdentityOutbox.entity_uuid == undo.uuid)).status == "suspended"
+        IdentityOutbox.entity_uuid == undo.uuid)).status == "acked"
 
 
 def test_shadow_catena_union_find_cap_200():
