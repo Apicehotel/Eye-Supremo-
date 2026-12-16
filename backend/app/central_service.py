@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import json
+import re
 
 import httpx
 from rapidfuzz import fuzz
@@ -709,12 +711,65 @@ async def central_invoice_upsert(*, source_hash: str, source_filename: str, supp
     payload = {"action": "upsert_invoice", "username": _credentials()[0], "pin": _credentials()[1],
                "source_hash": source_hash, "source_filename": source_filename, "supplier": supplier, "invoice": invoice, "rows": rows}
     try:
-        async with httpx.AsyncClient(timeout=45) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0, read=20.0, write=10.0, pool=5.0)) as client:
             response = await client.post(url, json=payload, headers={"apikey": settings.supabase_publishable_key or "", "Content-Type": "application/json"})
             _check(response)
         return {"enabled": True, "synced": True, "remote": response.json() if response.content else {}}
     except Exception as exc:
         return {"enabled": True, "synced": False, "message": str(exc)}
+
+
+async def central_identity_gateway_action(action: str, payload: dict) -> dict:
+    """Azione identity-sync-v1 sul gateway esistente (C2).
+
+    Restituisce anche i corpi 422 con esiti per evento (shadow/push
+    parziali): è il chiamante a validare shape e decidere ack/retry.
+    Credenziali = sessione personale o legacy, come le altre azioni.
+    """
+    if not configured():
+        raise RuntimeError("gateway_unavailable")
+    url = settings.supabase_url.rstrip("/") + f"/functions/v1/{settings.central_function}"
+    body = {"action": action, "username": _credentials()[0], "pin": _credentials()[1], **payload}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0, read=20.0, write=10.0, pool=5.0)) as client:
+        response = await client.post(
+            url, json=body,
+            headers={"apikey": settings.supabase_publishable_key or "", "Content-Type": "application/json"},
+        )
+    try:
+        def no_duplicates(pairs):
+            out = {}
+            for key, value in pairs:
+                if key in out:
+                    raise ValueError("duplicate_json_key")
+                out[key] = value
+            return out
+        data = json.loads(response.text, object_pairs_hook=no_duplicates,
+                          parse_constant=lambda value: (_ for _ in ()).throw(
+                              ValueError("non_finite_json")))
+    except ValueError:
+        data = {}
+    # Solo codici macchina: un code libero del gateway non deve finire in
+    # eccezioni/risposte API (potrebbe contenere testo non dichiarato).
+    raw_code = str(data.get("code") or "") if isinstance(data, dict) else ""
+    code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) else ""
+    if isinstance(data, dict) and response.is_success:
+        return data
+    # Solo push/shadow 422 portano esiti per evento da processare; register/
+    # revoke/transfer 409/422 sono errori strutturati, mai successi mascherati.
+    if isinstance(data, dict) and response.status_code == 422 and action in {
+            "identity_push", "identity_shadow_check"} and isinstance(data.get("results"), list):
+        return data
+    if response.status_code in {409, 422} and code:
+        raise RuntimeError(code)
+    if response.status_code == 429 or code == "identity_rate_limited":
+        raise RuntimeError("identity_rate_limited")
+    if response.status_code == 403:
+        raise RuntimeError("identity_sync_disabled")
+    if response.status_code in {400, 413}:
+        raise RuntimeError("gateway_batch_invalid")
+    if response.status_code == 501:
+        raise RuntimeError("identity_sync_not_implemented")
+    raise RuntimeError(code or f"gateway_http_{response.status_code}")
 
 
 async def central_invoice_detail(source_hash: str) -> dict:

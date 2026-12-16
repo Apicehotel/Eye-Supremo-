@@ -8,12 +8,15 @@ fuori dall'interfaccia.
 from __future__ import annotations
 
 import csv
+import json
+import math
 import re
+import unicodedata
 import heapq
 import io
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
@@ -33,6 +36,7 @@ from .models import (
     Supplier,
 )
 from .normalization import normalize_row_price
+from .identity_sync import _is_known_error_code, sync_diagnostics
 from .product_identity import identity_diagnostics
 from .product_identity_integration import identity_coverage_diagnostics
 from .product_matching import matcher_diagnostics
@@ -904,6 +908,11 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
                 "candidati deterministici Fase 1 PR 2; in shadow sono proposte "
                 "spiegabili senza riempimento product_id né effetti economici"
             ),
+            "central_identity_sync": (
+                "Sincronizzazione centrale identità C2: modo off/shadow/on, "
+                "outbox pendenti/ack/conflitti/dead-letter. Off legacy, "
+                "shadow dry-run senza scritture, on solo push (pull C3)."
+            ),
             "product_identity_coverage": (
                 "Fase 1 PR 4: off=comportamento legacy; shadow=affidabilità ed esclusioni "
                 "dichiarate senza cambiare numeri economici; on=confronti solo confirmed/auto_high "
@@ -923,6 +932,7 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
         "product_identity": identity,
         "product_identity_foundation": identity_diagnostics(db),
         "product_identity_matcher": matcher_diagnostics(db),
+        **sync_diagnostics(db),
         "product_identity_coverage": _normalized_decisions(
             db, identity_coverage_diagnostics(db)
         ),
@@ -939,43 +949,131 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
     return report
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "%")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "|", "%", "＝", "＋", "－", "＠", "｜", "％")
 _CSV_NUMERIC_STRING = re.compile(r"^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)$")
 
 
 def _csv_value(value: Any) -> Any:
-    """Valore sicuro per Excel-IT: decimali con virgola e niente formule da testo.
+    """Valore sicuro per Excel-IT: decimali con virgola e niente formule.
 
-    I numeri veri (anche negativi) restano numeri. Solo le stringhe che,
-    dopo spazi/tab iniziali, iniziano con un prefisso da formula vengono
-    prefissate con apostrofo, che Excel/LibreOffice trattano come testo.
+    Rimuove NUL/controlli e caratteri format Cf (bidi, zero-width, BOM)
+    prima del controllo formula: non devono nascondere un prefisso a Excel.
+    I numeri veri restano numeri; missing resta vuoto, mai zero inventato.
     """
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
         return ""
     if isinstance(value, Decimal):
-        return format(value, "f").replace(".", ",")
+        return format(value, "f").replace(".", ",") if value.is_finite() else ""
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
         return format(Decimal(str(value)), "f").replace(".", ",")
+    if isinstance(value, (dict, list, tuple, set)):
+        value = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                           default=str)
     if isinstance(value, str):
-        # Prefissi invisibili (NBSP, BOM, zero-width, VT/FF, spazi
-        # Unicode) non devono nascondere una formula a Excel.
+        cleaned = "".join(
+            char for char in value
+            if unicodedata.category(char) not in {"Cf", "Cs"}
+            and (char == "\t" or not (ord(char) < 32 or 127 <= ord(char) <= 159)))
         invisible = (
-            " \t\r\n\x0b\x0c\xa0\u1680\u2000\u2001\u2002\u2003"
-            "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f"
-            "\u205f\u3000\ufeff\u200b\u200c\u200d\u2060\u00ad"
-        )
-        stripped = value.strip(invisible)
-        # Negativi/positivi stringa numerici restano numeri coerenti
-        # (decimali con virgola), non testo con apostrofo.
+            " \t\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+            "\u2007\u2008\u2009\u200a\u202f\u205f\u3000")
+        stripped = cleaned.strip(invisible)
         if _CSV_NUMERIC_STRING.match(stripped):
             return stripped.replace(".", ",").lstrip("+")
-        stripped = value.lstrip(invisible)
-        if stripped.startswith(_CSV_FORMULA_PREFIXES):
-            return "'" + value
+        if cleaned.lstrip(invisible).startswith(_CSV_FORMULA_PREFIXES):
+            return "'" + cleaned
+        return cleaned
     return value
 
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+def _csv_count(value: Any, *, positive: bool = False) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or value > 9007199254740991:
+        return None
+    return value if value > 0 or (not positive and value >= 0) else None
+
+
+def _csv_money(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, Decimal) and not value.is_finite():
+        return None
+    return value
+
+
+def _csv_bool(value: Any) -> bool | None:
+    """Bool dichiarato: 0/1/stringhe sono missing, mai false inventato."""
+    return value if isinstance(value, bool) else None
+
+
+def _csv_bounded_text(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        return None
+    if any(unicodedata.category(char) in {"Cf", "Cs"}
+           or (ord(char) < 32 and char != "\t") or 127 <= ord(char) <= 159
+           for char in value):
+        return None
+    return value
+
+
+_CSV_TIMESTAMP = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$")
+_CSV_UUID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_CSV_MACHINE_CODE = re.compile(r"^[a-z0-9_:-]{1,120}$")
+
+
+def _csv_timestamp(value: Any) -> str | None:
+    """Timestamp ISO con timezone, non corrotto e non futuro (mirror backend)."""
+    if not isinstance(value, str) or not _CSV_TIMESTAMP.match(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if not (2000 <= parsed.year <= 2100):
+        return None
+    if parsed.astimezone(timezone.utc) > datetime.now(timezone.utc) + timedelta(minutes=5):
+        return None
+    return value
+
+
+def _csv_uuid(value: Any) -> str | None:
+    if not isinstance(value, str) or not _CSV_UUID.match(value):
+        return None
+    return None if set(value.replace("-", "")) == {"0"} else value
+
+
+def _csv_machine_code(value: Any) -> str | None:
+    return value if isinstance(value, str) and _CSV_MACHINE_CODE.match(value) else None
+
+
+# Codici outcome/errori noti producer locale/gateway: vocabolario per
+# prefisso entità/superficie condiviso col backend. Un suffisso generico
+# non rende noto un codice inventato (banana_invalid, db_unique:banana,
+# gateway_http_599 non sono valori validati da esportare).
+def _csv_known_code(value: Any) -> str | None:
+    code = _csv_machine_code(value)
+    if code is None or not _is_known_error_code(code):
+        return None
+    # Stesso pattern backend/frontend: forbidden_field:<campo> è
+    # esportato nel bucket unico forbidden_field.
+    if code.startswith("forbidden_field:"):
+        return "forbidden_field"
+    return code
 
 def data_quality_csv(report: dict[str, Any]) -> str:
     """Appiattisce il report in righe CSV stabili e leggibili in Excel."""
@@ -993,56 +1091,524 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             _csv_value(note),
         ])
 
-    add("report", "generated_at", "", report.get("generated_at"))
-    add("report", "duration_ms", "", report.get("duration_ms"), "ms")
-    add("report", "read_only", "", report.get("read_only"))
-    add("report", "source", "", report.get("source"))
-    for key, value in report.get("definitions", {}).items():
+    report = _as_dict(report)
+    duration = report.get("duration_ms")
+    add("report", "generated_at", "", _csv_timestamp(report.get("generated_at")))
+    add("report", "duration_ms", "",
+        duration if isinstance(duration, (int, float))
+        and not isinstance(duration, bool) and math.isfinite(duration)
+        and duration >= 0 else None, "ms")
+    add("report", "read_only", "", _csv_bool(report.get("read_only")))
+    add("report", "source", "", _csv_bounded_text(report.get("source"), 200))
+    for key, value in _as_dict(report.get("definitions")).items():
+        key = str(key)
         unit = "EUR" if key.endswith("_eur") else ""
         add("definitions", key, "", value, unit)
-    for key, value in report["summary"].items():
-        add("summary", key, "", value, "EUR" if key.endswith("_eur") else "")
+    summary = _as_dict(report.get("summary"))
+    for key in ("invoices", "invoice_rows", "product_rows", "suppliers",
+                "canonical_products", "distinct_normalized_descriptions",
+                "invoices_to_verify"):
+        add("summary", key, "", _csv_count(summary.get(key)))
+    add("summary", "product_spend_eur", "",
+        _csv_money(summary.get("product_spend_eur")), "EUR")
 
-    identity = report["product_identity"]
+    identity = _as_dict(report.get("product_identity"))
     for key in ("with_product_id", "without_product_id"):
-        item = identity[key]
+        item = _as_dict(identity.get(key))
         for metric in ("rows", "percent_rows", "spend_eur", "absolute_spend_eur", "percent_spend"):
-            add("product_identity", metric, key, item[metric], "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
-    foundation = report.get("product_identity_foundation", {})
+            add("product_identity", metric, key, item.get(metric), "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
+    foundation = _as_dict(report.get("product_identity_foundation"))
     if foundation:
         add("product_identity_foundation", "mode", "", foundation.get("mode"))
-        add("product_identity_foundation", "products_total", "", foundation.get("products", {}).get("total"))
-        add("product_identity_foundation", "products_without_uuid", "", foundation.get("products", {}).get("without_uuid"))
-        add("product_identity_foundation", "aliases_total", "", foundation.get("aliases", {}).get("total"))
-        add("product_identity_foundation", "aliases_with_supplier_code", "", foundation.get("aliases", {}).get("with_supplier_code"))
+        add("product_identity_foundation", "products_total", "", _as_dict(foundation.get("products")).get("total"))
+        add("product_identity_foundation", "products_without_uuid", "", _as_dict(foundation.get("products")).get("without_uuid"))
+        add("product_identity_foundation", "aliases_total", "", _as_dict(foundation.get("aliases")).get("total"))
+        add("product_identity_foundation", "aliases_with_supplier_code", "", _as_dict(foundation.get("aliases")).get("with_supplier_code"))
         add("product_identity_foundation", "invoice_rows_with_supplier_code", "", foundation.get("invoice_rows_with_supplier_code"))
-        add("product_identity_foundation", "row_matches_total", "", foundation.get("row_matches", {}).get("total"))
+        add("product_identity_foundation", "row_matches_total", "", _as_dict(foundation.get("row_matches")).get("total"))
         add("product_identity_foundation", "decisions", "", foundation.get("decisions"))
         add("product_identity_foundation", "configs", "", foundation.get("configs"))
         add("product_identity_foundation", "tracking", "", foundation.get("tracking"))
-        for dimension, value in foundation.get("last_import", {}).get("unresolved_counts", {}).items():
+        last_import = _as_dict(foundation.get("last_import"))
+        for dimension, value in _as_dict(last_import.get("unresolved_counts")).items():
             add("product_identity_foundation", "unresolved", dimension, value)
-        for error in foundation.get("last_import", {}).get("errors", []):
+        for error in _as_list(last_import.get("errors")):
             add("product_identity_foundation", "import_error", "", error)
-    matcher = report.get("product_identity_matcher", {})
+    matcher = _as_dict(report.get("product_identity_matcher"))
     if matcher:
         add("product_identity_matcher", "mode", "", matcher.get("mode"))
         add("product_identity_matcher", "algorithm_version", "", matcher.get("algorithm_version"))
         add("product_identity_matcher", "matcher_aliases_suggested", "", matcher.get("matcher_aliases_suggested"))
-        review = matcher.get("review_items", {})
+        review = _as_dict(matcher.get("review_items"))
         add("product_identity_matcher", "review_items_total", "", review.get("total"))
         add("product_identity_matcher", "review_items_open_impact_rows", "", review.get("open_impact_rows"))
         add("product_identity_matcher", "review_items_open_impact_spend", "", review.get("open_impact_spend_eur"), "EUR")
-        for dimension, value in review.get("by_status", {}).items():
+        for dimension, value in _as_dict(review.get("by_status")).items():
             add("product_identity_matcher", "review_items_by_status", dimension, value)
-        for dimension, value in review.get("by_case_type", {}).items():
+        for dimension, value in _as_dict(review.get("by_case_type")).items():
             add("product_identity_matcher", "review_items_by_case_type", dimension, value)
-        for dimension, value in review.get("by_confidence_band", {}).items():
+        for dimension, value in _as_dict(review.get("by_confidence_band")).items():
             add("product_identity_matcher", "review_items_by_confidence_band", dimension, value)
-        for dimension, item in matcher.get("row_match_coverage", {}).items():
+        for dimension, raw_item in _as_dict(matcher.get("row_match_coverage")).items():
+            item = _as_dict(raw_item)
             add("product_identity_matcher", "row_match_coverage_rows", dimension, item.get("rows"))
             add("product_identity_matcher", "row_match_coverage_absolute_spend", dimension, item.get("absolute_spend_eur"), "EUR")
-    coverage_identity = report.get("product_identity_coverage", {})
+    sync_identity = _as_dict(report.get("central_identity_sync"))
+    outbox = _as_dict(sync_identity.get("outbox"))
+    # Validazione granulare mirror del contratto backend/frontend: si
+    # esporta solo ciò che è validato e coerente cross-field. Missing o
+    # incoerente = cella vuota con nota esplicita, mai 0/false inventati.
+    sync_mode = sync_identity.get("mode")
+    sync_mode = sync_mode if sync_mode in {"off", "shadow", "on"} else None
+    device_id = _csv_uuid(sync_identity.get("device_id"))
+    primary_device_id = _csv_uuid(sync_identity.get("primary_device_id"))
+    primary_raw = _csv_bool(sync_identity.get("primary_confirmed"))
+    primary_local_raw = _csv_bool(sync_identity.get("primary_locally_confirmed"))
+    primary_coherent = primary_raw is not None and primary_raw == primary_local_raw \
+        and (not primary_raw or (device_id is not None
+                                 and device_id == primary_device_id))
+    primary_confirmed = primary_raw if primary_coherent else None
+    verified_raw = _csv_bool(sync_identity.get("central_primary_verified"))
+    mismatch_raw = _csv_bool(sync_identity.get("central_primary_verified_mismatch"))
+    verified_at_raw = sync_identity.get("central_primary_verified_at")
+    verified_at = _csv_timestamp(verified_at_raw)
+    verified_coherent = verified_raw is not None and mismatch_raw is not None and (
+        (verified_raw and verified_at is not None and not mismatch_raw
+         and primary_confirmed is True)
+        or (not verified_raw and verified_at_raw is None))
+    sync_mode_invalid = _csv_bool(sync_identity.get("sync_mode_invalid"))
+    if sync_mode_invalid and sync_mode != "off":
+        sync_mode_invalid = None
+    counter_invalid = _csv_bool(sync_identity.get("counter_setting_invalid"))
+    activation_raw = _csv_bool(sync_identity.get("activation_blocked"))
+    activation_blocked = activation_raw if (
+        activation_raw is not None and sync_mode is not None
+        and primary_confirmed is not None
+        and activation_raw == (sync_mode == "on" and not primary_confirmed)) else None
+    economic_raw = sync_identity.get("economic_effect")
+    economic_effect = economic_raw if sync_mode is not None and economic_raw == (
+        "push_only_no_pull_c3" if sync_mode == "on" else "none") else None
+
+    outbox_metrics = ("pending", "pushing", "suspended", "acked",
+                      "acked_with_conflict", "acked_state_incoherent",
+                      "conflict", "dead_letter",
+                      "unknown_outcome_assigned", "assigned_unresolved",
+                      "min_assigned_shipping_counter",
+                      "invalid_shipping_counter_events",
+                      "duplicate_shipping_counter_events",
+                      "barrier_root_suspended", "recoverable_conflict",
+                      "recoverable_cap", "recoverable_backoff",
+                      "tombstone_payload_missing", "referente_blocked",
+                      "referente_blocked_distinct_products",
+                      "invalid_payload_events", "unknown_status",
+                      "pending_invalid_timestamp_events",
+                      "pushing_invalid_timestamp_events",
+                      "suspended_invalid_timestamp_events")
+    counts = {metric: _csv_count(outbox.get(metric)) for metric in outbox_metrics}
+    min_counter_raw = outbox.get("min_assigned_shipping_counter")
+    counts["min_assigned_shipping_counter"] = min_counter_raw if (
+        isinstance(min_counter_raw, int) and not isinstance(min_counter_raw, bool)
+        and min_counter_raw > 0) else None
+
+    def _sum_counts(*metrics: str) -> int | None:
+        values = [counts[metric] for metric in metrics]
+        return None if any(value is None for value in values) else sum(values)
+
+    incoherent_counts: set[str] = set()
+
+    def _bound(metric: str, limit: int | None) -> None:
+        # Sottoinsieme con totale mancante/incoerente: non verificabile.
+        if counts[metric] is not None and (limit is None or counts[metric] > limit):
+            incoherent_counts.add(metric)
+
+    _bound("acked_with_conflict", counts["acked"])
+    _bound("unknown_outcome_assigned", _sum_counts("pending", "pushing", "suspended"))
+    _bound("assigned_unresolved", _sum_counts("pending", "pushing", "suspended"))
+    if counts["assigned_unresolved"] is not None \
+            and counts["unknown_outcome_assigned"] is not None \
+            and counts["assigned_unresolved"] < counts["unknown_outcome_assigned"]:
+        incoherent_counts.add("assigned_unresolved")
+    assigned_coherent = counts["assigned_unresolved"] is not None \
+        and "assigned_unresolved" not in incoherent_counts and (
+            (counts["assigned_unresolved"] == 0 and min_counter_raw is None)
+            or (counts["assigned_unresolved"] > 0
+                and counts["min_assigned_shipping_counter"] is not None))
+    if not assigned_coherent:
+        incoherent_counts.update({"assigned_unresolved", "min_assigned_shipping_counter"})
+    _bound("barrier_root_suspended", counts["suspended"])
+    _bound("recoverable_conflict", counts["conflict"])
+    _bound("recoverable_cap", counts["recoverable_conflict"])
+    _bound("recoverable_backoff", counts["recoverable_conflict"])
+    _bound("tombstone_payload_missing", counts["suspended"])
+    _bound("invalid_payload_events", _sum_counts(
+        "pending", "pushing", "suspended", "acked", "conflict", "dead_letter",
+        "unknown_status"))
+    non_acked = _sum_counts("pending", "pushing", "suspended", "conflict",
+                            "dead_letter", "unknown_status")
+    _bound("invalid_shipping_counter_events", non_acked)
+    _bound("invalid_shipping_counter_events", counts["invalid_payload_events"])
+    if counts["duplicate_shipping_counter_events"] == 1:
+        incoherent_counts.add("duplicate_shipping_counter_events")
+    _bound("duplicate_shipping_counter_events",
+           _sum_counts("pending", "pushing", "suspended"))
+    for status in ("pending", "pushing", "suspended"):
+        _bound(f"{status}_invalid_timestamp_events", counts[status])
+
+    entity_keys = {"product", "alias", "relationship", "decision", "config",
+                   "tracking", "row_assertion", "unknown"}
+    by_entity_valid: dict[str, dict[str, int] | None] = {}
+    for status in ("pending", "pushing", "suspended", "conflict", "dead_letter"):
+        raw_map = outbox.get(f"{status}_by_entity")
+        valid_map = raw_map if isinstance(raw_map, dict) \
+            and set(raw_map) <= entity_keys \
+            and all(_csv_count(value, positive=True) is not None
+                    for value in raw_map.values()) \
+            and counts[status] is not None \
+            and sum(raw_map.values()) == counts[status] else None
+        by_entity_valid[status] = valid_map
+    referente_bound = None
+    if all(by_entity_valid[status] is not None
+           for status in ("pending", "pushing", "suspended")):
+        referente_bound = sum(
+            (by_entity_valid[status].get("product", 0)
+             + by_entity_valid[status].get("config", 0)
+             + by_entity_valid[status].get("tracking", 0)
+             + 2 * by_entity_valid[status].get("relationship", 0))
+            for status in ("pending", "pushing", "suspended"))
+    referente_coherent = counts["referente_blocked"] is not None \
+        and counts["referente_blocked"] == counts["referente_blocked_distinct_products"] \
+        and referente_bound is not None \
+        and counts["referente_blocked"] <= referente_bound
+    if not referente_coherent:
+        incoherent_counts.update(
+            {"referente_blocked", "referente_blocked_distinct_products"})
+
+    device_mismatch = _csv_count(sync_identity.get("device_mismatch_events"))
+    if device_mismatch is not None and (
+            (device_id is None and device_mismatch != 0)
+            or non_acked is None or device_mismatch > non_acked):
+        device_mismatch = None
+    row_assertions = _csv_count(sync_identity.get("row_assertions_suspended_until_c6"))
+    if row_assertions and sync_mode != "on":
+        row_assertions = None
+
+    def _basis_note(value: Any, fallback: str) -> str:
+        text = _csv_bounded_text(value, 400)
+        return text if text is not None else fallback
+
+    # Sezione sempre dichiarata: missing = vuoto, mai zero inventato.
+    add("central_identity_sync", "mode", "", sync_mode,
+        note="off legacy; shadow dry-run; on solo primario" if sync_mode
+        else "dato mancante/incoerente mode, non zero")
+    contract = sync_identity.get("contract_version")
+    add("central_identity_sync", "contract_version", "",
+        contract if contract == "identity-sync-v1" else None)
+    add("central_identity_sync", "device_id", "", device_id,
+        note="device che ha prodotto export")
+    device_name = _csv_bounded_text(sync_identity.get("device_name"), 120) \
+        if device_id is not None else None
+    add("central_identity_sync", "device_name", "", device_name)
+    add("central_identity_sync", "primary_device_id", "", primary_device_id)
+    add("central_identity_sync", "primary_confirmed", "", primary_confirmed,
+        note="conferma locale: device_id = primary_device_id e conferma by/at valida; by/at non esportati"
+        if primary_coherent else "dato incoerente/mancante primary_confirmed, non zero")
+    add("central_identity_sync", "primary_locally_confirmed", "",
+        primary_local_raw if primary_coherent else None,
+        note="stessa base di primary_confirmed" if primary_coherent
+        else "dato incoerente/mancante primary_confirmed, non zero")
+    verified_note = "verifica centrale registrata localmente" if verified_coherent \
+        else "dato incoerente/mancante verified, non zero"
+    add("central_identity_sync", "central_primary_verified", "",
+        verified_raw if verified_coherent else None, note=verified_note)
+    add("central_identity_sync", "central_primary_verified_at", "",
+        verified_at if verified_coherent else None, note=verified_note)
+    add("central_identity_sync", "central_primary_verified_mismatch", "",
+        mismatch_raw if verified_coherent else None,
+        note="evidenza verified incoerente; missing non zero" if verified_coherent
+        else "dato incoerente/mancante verified, non zero")
+    add("central_identity_sync", "sync_mode_invalid", "", sync_mode_invalid,
+        note="setting mode non valido letto off; missing non zero")
+    add("central_identity_sync", "counter_setting_invalid", "", counter_invalid,
+        note="setting counter non numerico; missing non zero")
+    add("central_identity_sync", "device_mismatch_events", "", device_mismatch,
+        note=_basis_note(sync_identity.get("device_mismatch_basis"),
+                         "eventi non ackati altro device"))
+    add("central_identity_sync", "device_secret_configured", "",
+        _csv_bool(sync_identity.get("device_secret_configured")),
+        note="valore mai esportato")
+    identity_model = sync_identity.get("device_identity_model")
+    add("central_identity_sync", "device_identity_model", "",
+        identity_model if identity_model == "owner_actor_plus_device_secret" else None)
+    add("central_identity_sync", "acked_decisions_missing_local", "",
+        _csv_count(sync_identity.get("acked_decisions_missing_local")))
+    legacy_basis = _as_dict(sync_identity.get("legacy_unresolved_basis"))
+    legacy_unresolved = sync_identity.get("legacy_unresolved")
+    if not isinstance(legacy_unresolved, dict):
+        add("central_identity_sync", "legacy_unresolved", "", None,
+            note="dato mancante/non valido, non zero")
+    else:
+        for key in ("product_configs", "product_tracking", "product_groups"):
+            add("central_identity_sync", "legacy_unresolved", key,
+                _csv_count(legacy_unresolved.get(key)),
+                note=_basis_note(legacy_basis.get(key),
+                                 "dato mancante/non valido, non zero"))
+    legacy_invalid = sync_identity.get("legacy_invalid")
+    for key in ("product_configs", "product_tracking", "product_groups"):
+        add("central_identity_sync", "legacy_invalid", key,
+            _csv_count(legacy_invalid.get(key))
+            if isinstance(legacy_invalid, dict) else None,
+            note="JSON legacy corrotto/non valido dichiarato, non zero")
+    add("central_identity_sync", "activation_blocked", "", activation_blocked,
+        note="true solo se mode on e primario non confermato"
+        if activation_blocked is not None
+        else "dato incoerente/mancante activation_blocked, non zero")
+    add("central_identity_sync", "row_assertions_suspended_until_c6", "",
+        row_assertions,
+        note=_basis_note(sync_identity.get("row_assertions_basis"), ""))
+    add("central_identity_sync", "economic_effect", "", economic_effect)
+    preparatory = sync_identity.get("preparatory_until")
+    add("central_identity_sync", "preparatory_until", "",
+        preparatory if preparatory == "G1_C3_C4" else None)
+    pull_applied = sync_identity.get("pull_applied")
+    add("central_identity_sync", "pull_applied", "",
+        False if pull_applied is False else None,
+        note="C2: pull C3 non applicato" if pull_applied is False
+        else "dato incoerente/mancante pull_applied, non zero")
+    add("central_identity_sync", "note", "",
+        _csv_bounded_text(sync_identity.get("note"), 500))
+    for metric in outbox_metrics:
+        note = ("sottoinsieme di acked" if metric == "acked_with_conflict" else
+                _basis_note(outbox.get("acked_state_incoherent_basis"),
+                            "righe state grezze ack-like incoerenti; non sottoinsieme outbox")
+                if metric == "acked_state_incoherent" else
+                "sottoinsieme pending+pushing+suspended con counter assegnato esito ignoto"
+                if metric == "unknown_outcome_assigned"
+                else "sottoinsieme pending+pushing+suspended con shipping assegnato; minimo fa barriera"
+                if metric in {"assigned_unresolved", "min_assigned_shipping_counter"}
+                else "sottoinsieme conflict recuperabile controparte mancante"
+                if metric == "recoverable_conflict"
+                else "sottoinsieme suspended tombstone senza payload"
+                if metric == "tombstone_payload_missing"
+                else _basis_note(outbox.get("referente_blocked_basis"),
+                                 "prodotti distinti senza referente")
+                if metric in {"referente_blocked",
+                              "referente_blocked_distinct_products"}
+                else _basis_note(outbox.get("invalid_payload_events_basis"),
+                                 "eventi con payload/UUID locale invalido")
+                if metric == "invalid_payload_events"
+                else "stati outbox non noti" if metric == "unknown_status"
+                else "conteggio outbox per stato")
+        metric_value = counts[metric]
+        if metric in incoherent_counts:
+            metric_value = None
+            note = f"dato incoerente {metric}, non zero"
+        elif metric == "min_assigned_shipping_counter" \
+                and counts["assigned_unresolved"] == 0:
+            metric_value = None  # null dichiarato: nessun counter assegnato
+        add("central_identity_sync", f"outbox_{metric}", "", metric_value, note=note)
+    for status in ("pending", "pushing", "suspended", "conflict", "dead_letter"):
+        valid_map = by_entity_valid[status]
+        if valid_map is None:
+            add("central_identity_sync", f"outbox_{status}_by_entity", "", None,
+                note=f"dato mancante/incoerente, non zero; sottoinsieme di outbox_{status}")
+        elif not valid_map:
+            add("central_identity_sync", f"outbox_{status}_by_entity", "", 0,
+                note=f"sottoinsieme di outbox_{status}; mappa vuota con totale zero dichiarato")
+        else:
+            for entity in sorted(valid_map):
+                add("central_identity_sync", f"outbox_{status}_by_entity", entity,
+                    valid_map[entity], note=f"sottoinsieme di outbox_{status}")
+    error_codes_raw = outbox.get("error_codes")
+    error_total = _sum_counts("conflict", "dead_letter", "suspended")
+    error_codes = None
+    if isinstance(error_codes_raw, dict) and error_total is not None \
+            and all(_csv_known_code(code) is not None
+                    and _csv_count(value, positive=True) is not None
+                    for code, value in error_codes_raw.items()) \
+            and sum(error_codes_raw.values()) == error_total:
+        error_codes = {}
+        for code, value in error_codes_raw.items():
+            bucket = _csv_known_code(code)
+            error_codes[bucket] = error_codes.get(bucket, 0) + value
+    if error_codes is None:
+        add("central_identity_sync", "outbox_error_codes", "", None,
+            note="dato mancante/incoerente, non zero; base conflict+dead_letter+suspended")
+    elif not error_codes:
+        add("central_identity_sync", "outbox_error_codes", "", 0,
+            note="base conflict+dead_letter+suspended; mappa vuota con totale zero dichiarato")
+    else:
+        for code in sorted(error_codes):
+            add("central_identity_sync", "outbox_error_codes", code,
+                error_codes[code], note="base conflict+dead_letter+suspended")
+    for status in ("pending", "pushing", "suspended"):
+        total = counts[status]
+        invalid_ts = counts[f"{status}_invalid_timestamp_events"]
+        oldest_value = _csv_timestamp(outbox.get(f"oldest_{status}_at"))
+        oldest_raw = outbox.get(f"oldest_{status}_at")
+        coherent = total is not None and invalid_ts is not None \
+            and f"{status}_invalid_timestamp_events" not in incoherent_counts and (
+                (total == 0 and oldest_raw is None and invalid_ts == 0)
+                or (total > 0 and invalid_ts == total and oldest_raw is None)
+                or (total > 0 and invalid_ts < total and oldest_value is not None))
+        add("central_identity_sync", f"oldest_{status}_at", "",
+            oldest_value if coherent else None,
+            note=("oldest valido; null con invalid=total significa nessun "
+                  "timestamp valido dichiarato" if coherent
+                  else "dato incoerente oldest/invalid timestamp, non zero"))
+    last_push = sync_identity.get("last_push")
+    if not isinstance(last_push, dict):
+        add("central_identity_sync", "last_push_at", "", None,
+            note="ultimo push mancante/non valido, non zero")
+    else:
+        push_count_keys = ("accepted", "duplicate", "conflict", "rejected",
+                           "conflict_opened")
+        push_counts = {key: _csv_count(last_push.get(key)) for key in push_count_keys}
+        push_keys_ok = set(last_push) <= {"at", "ok", "code", *push_count_keys}
+        if "code" in last_push:
+            push_coherent = push_keys_ok \
+                and _csv_timestamp(last_push.get("at")) is not None \
+                and last_push.get("ok") is False \
+                and _csv_known_code(last_push.get("code")) is not None \
+                and not any(key in last_push for key in push_count_keys)
+        else:
+            push_coherent = push_keys_ok \
+                and _csv_timestamp(last_push.get("at")) is not None \
+                and isinstance(last_push.get("ok"), bool) \
+                and all(value is not None for value in push_counts.values()) \
+                and push_counts["conflict_opened"] <= push_counts["accepted"] \
+                + push_counts["duplicate"] + push_counts["conflict"] \
+                and last_push.get("ok") == (
+                    push_counts["conflict"] == 0 and push_counts["rejected"] == 0
+                    and push_counts["conflict_opened"] == 0)
+        for key in ("at", "ok", "code", *push_count_keys):
+            value = last_push.get(key) if push_coherent else None
+            if key in push_count_keys:
+                value = _csv_count(value)
+            elif key == "at":
+                value = _csv_timestamp(value)
+            elif key == "code":
+                value = _csv_known_code(value)
+            elif key == "ok" and not isinstance(value, bool):
+                value = None
+            add("central_identity_sync", f"last_push_{key}", "", value,
+                note=("ultimo push registrato localmente; missing non zero"
+                      if push_coherent else "dato incoerente last_push, non zero"))
+    last_shadow = sync_identity.get("last_shadow")
+    if not isinstance(last_shadow, dict):
+        add("central_identity_sync", "last_shadow_at", "", None,
+            note="ultimo shadow mancante/non valido, non zero")
+        add("central_identity_sync", "last_shadow_codes", "", None,
+            note="ultimo shadow mancante/non valido, non zero")
+    else:
+        shadow_count_keys = ("accepted", "duplicate", "conflict", "rejected",
+                             "events", "events_checked", "batches",
+                             "batches_completed", "skipped_suspended",
+                             "skipped_actor_mismatch", "skipped_dependency",
+                             "skipped_acked_identical", "skipped_limit",
+                             "conflict_opened")
+        shadow_counts = {key: _csv_count(last_shadow.get(key))
+                         for key in shadow_count_keys}
+        shadow_codes_raw_input = last_shadow.get("codes")
+        shadow_codes_raw = None
+        if isinstance(shadow_codes_raw_input, dict) and all(
+                _csv_known_code(code) is not None
+                and _csv_count(value, positive=True) is not None
+                for code, value in shadow_codes_raw_input.items()):
+            shadow_codes_raw = {}
+            for code, value in shadow_codes_raw_input.items():
+                bucket = _csv_known_code(code)
+                shadow_codes_raw[bucket] = shadow_codes_raw.get(bucket, 0) + value
+        shadow_error = last_shadow.get("error_code")
+        outcomes = sum(shadow_counts[key] or 0 for key in
+                       ("accepted", "duplicate", "conflict", "rejected"))
+        codes_ok = isinstance(shadow_codes_raw, dict) and all(
+            _csv_known_code(code) is not None
+            and _csv_count(value, positive=True) is not None
+            for code, value in shadow_codes_raw.items()) \
+            and sum(shadow_codes_raw.values()) == outcomes
+        if codes_ok:
+            accepted_codes = sum(shadow_codes_raw.get(code, 0) for code in (
+                "accepted", "valid_dry_run", "accepted_existing_content",
+                "accepted_duplicate_candidate"))
+            duplicate_codes = sum(shadow_codes_raw.get(code, 0) for code in (
+                "duplicate", "duplicate_event", "duplicate_content",
+                "duplicate_decision", "duplicate_row_assertion",
+                "duplicate_idempotency_key"))
+            conflict_codes = sum(
+                value for code, value in shadow_codes_raw.items()
+                if code.endswith(("_divergent", "_missing", "_incoherent",
+                                  "_semantic"))
+                or code in {"duplicate_product_candidate", "supplier_key_weak",
+                            "identity_state_downgrade"})
+            codes_ok = accepted_codes == shadow_counts["accepted"] \
+                and duplicate_codes == shadow_counts["duplicate"] \
+                and conflict_codes <= (shadow_counts["conflict"] or 0) \
+                + (shadow_counts["rejected"] or 0)
+        shadow_coherent = codes_ok \
+            and set(last_shadow) == {"at", "ok", "blocked", "incomplete", "mode",
+                                     "dry_run", "persisted", "error_code",
+                                     "codes", *shadow_count_keys} \
+            and _csv_timestamp(last_shadow.get("at")) is not None \
+            and all(isinstance(last_shadow.get(key), bool)
+                    for key in ("ok", "blocked", "incomplete")) \
+            and last_shadow.get("mode") == "shadow" \
+            and last_shadow.get("dry_run") is True \
+            and last_shadow.get("persisted") is False \
+            and all(value is not None for value in shadow_counts.values()) \
+            and (shadow_error is None
+                 or _csv_known_code(shadow_error) is not None) \
+            and (not last_shadow["blocked"] or shadow_error is not None) \
+            and (shadow_error is None or last_shadow["blocked"]) \
+            and outcomes == shadow_counts["events_checked"] \
+            and shadow_counts["events_checked"] <= shadow_counts["events"] \
+            and shadow_counts["skipped_limit"] <= shadow_counts["events"] \
+            - shadow_counts["events_checked"] \
+            and shadow_counts["batches_completed"] <= shadow_counts["batches"] \
+            and shadow_counts["batches"] <= 100 \
+            and (shadow_counts["events"] > 0) == (shadow_counts["batches"] > 0) \
+            and ((shadow_counts["events_checked"] > 0)
+                 == (shadow_counts["batches_completed"] > 0)) \
+            and shadow_counts["conflict_opened"] <= shadow_counts["accepted"] \
+            + shadow_counts["duplicate"] + shadow_counts["conflict"] \
+            and last_shadow["incomplete"] == bool(
+                last_shadow["blocked"] or shadow_counts["skipped_limit"]
+                or shadow_counts["events_checked"] < shadow_counts["events"]
+                or shadow_counts["batches_completed"] < shadow_counts["batches"]) \
+            and last_shadow["ok"] == (
+                not last_shadow["blocked"] and not last_shadow["incomplete"]
+                and not shadow_counts["conflict"]
+                and not shadow_counts["rejected"]
+                and not shadow_counts["conflict_opened"])
+        for key in ("at", "ok", "blocked", "incomplete", "mode", "dry_run",
+                    "persisted", "error_code", "accepted", "duplicate",
+                    "conflict", "rejected", "events", "events_checked", "batches",
+                    "batches_completed", "skipped_suspended", "skipped_actor_mismatch",
+                    "skipped_dependency", "skipped_acked_identical", "skipped_limit",
+                    "conflict_opened"):
+            value = last_shadow.get(key) if shadow_coherent else None
+            if key in shadow_count_keys:
+                value = _csv_count(value)
+            elif key == "at":
+                value = _csv_timestamp(value)
+            elif key == "error_code":
+                value = _csv_known_code(value)
+            elif key in {"ok", "blocked", "incomplete", "dry_run", "persisted"} \
+                    and not isinstance(value, bool):
+                value = None
+            add("central_identity_sync", f"last_shadow_{key}", "", value,
+                note=("ultimo shadow dry-run registrato localmente; missing non zero"
+                      if shadow_coherent else "dato incoerente last_shadow, non zero"))
+        if not shadow_coherent:
+            add("central_identity_sync", "last_shadow_codes", "", None,
+                note="dato incoerente last_shadow, non zero")
+        elif not shadow_codes_raw:
+            add("central_identity_sync", "last_shadow_codes", "", 0,
+                note="codici outcome ultimo shadow; mappa vuota con outcome zero dichiarato")
+        else:
+            for code in sorted(shadow_codes_raw):
+                add("central_identity_sync", "last_shadow_codes", code,
+                    shadow_codes_raw[code], note="codici outcome ultimo shadow")
+    coverage_identity = _as_dict(report.get("product_identity_coverage"))
     if coverage_identity:
         coverage_mode = coverage_identity.get("mode")
         coverage_note = (
@@ -1068,14 +1634,16 @@ def data_quality_csv(report: dict[str, Any]) -> str:
                 "%" if "percent" in metric else "EUR" if metric.endswith("_eur") else "",
                 coverage_note if metric.startswith(("included", "excluded", "confirmed", "auto_high", "reliable")) else "",
             )
-        for item in coverage_identity.get("by_state", []):
+        for raw_item in _as_list(coverage_identity.get("by_state")):
+            item = _as_dict(raw_item)
             dimension = item.get("state")
             for metric in ("rows", "percent_rows", "spend_eur", "absolute_spend_eur", "percent_spend"):
                 add("product_identity_coverage", f"by_state_{metric}", dimension, item.get(metric), "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
-        for item in coverage_identity.get("excluded", []):
+        for raw_item in _as_list(coverage_identity.get("excluded")):
+            item = _as_dict(raw_item)
             add("product_identity_coverage", "excluded_rows", item.get("reason"), item.get("rows"))
             add("product_identity_coverage", "excluded_absolute_spend", item.get("reason"), item.get("absolute_spend_eur"), "EUR")
-        aliases_identity = coverage_identity.get("aliases", {})
+        aliases_identity = _as_dict(coverage_identity.get("aliases"))
         for metric in (
             "total", "with_supplier_code", "conflicts", "supplier_code_conflicts",
             "rejected_conflicts", "supplier_code_rejected_conflicts",
@@ -1085,15 +1653,15 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             "future_and_expired_all_statuses", "rejected_superseded",
         ):
             add("product_identity_coverage", f"aliases_{metric}", "", aliases_identity.get(metric))
-        for dimension, value in aliases_identity.get("by_status", {}).items():
+        for dimension, value in _as_dict(aliases_identity.get("by_status")).items():
             add("product_identity_coverage", "aliases_by_status", dimension, value)
-        for dimension, value in aliases_identity.get("by_scope", {}).items():
+        for dimension, value in _as_dict(aliases_identity.get("by_scope")).items():
             add("product_identity_coverage", "aliases_by_scope", dimension, value)
-        for dimension, value in aliases_identity.get("by_validity_state", {}).items():
+        for dimension, value in _as_dict(aliases_identity.get("by_validity_state")).items():
             add("product_identity_coverage", "aliases_by_validity_state", dimension, value)
-        for dimension, value in aliases_identity.get("by_status_and_validity", {}).items():
+        for dimension, value in _as_dict(aliases_identity.get("by_status_and_validity")).items():
             add("product_identity_coverage", "aliases_by_status_and_validity", dimension, value)
-        decisions_identity = coverage_identity.get("decisions", {})
+        decisions_identity = _as_dict(coverage_identity.get("decisions"))
         for metric in (
             "total", "human", "automatic", "unknown_actor", "undo",
             "undo_automatic", "undo_human_or_unknown", "undo_is_subset",
@@ -1103,113 +1671,131 @@ def data_quality_csv(report: dict[str, Any]) -> str:
                 decisions_identity.get(metric), "",
                 "undo è sottoinsieme di umane/automatiche, non da sommare" if metric.startswith("undo") else "",
             )
-        for dimension, value in decisions_identity.get("by_actor", {}).items():
+        for dimension, value in _as_dict(decisions_identity.get("by_actor")).items():
             add("product_identity_coverage", "decisions_by_actor", dimension, value)
-        for dimension, value in coverage_identity.get("products", {}).get("by_status", {}).items():
+        for dimension, value in _as_dict(_as_dict(coverage_identity.get("products")).get("by_status")).items():
             add("product_identity_coverage", "products_by_status", dimension, value)
-        for dimension, value in coverage_identity.get("products", {}).get("by_identity_state", {}).items():
+        for dimension, value in _as_dict(_as_dict(coverage_identity.get("products")).get("by_identity_state")).items():
             add("product_identity_coverage", "products_by_identity_state", dimension, value)
-        review_identity = coverage_identity.get("review_items", {})
+        review_identity = _as_dict(coverage_identity.get("review_items"))
         for metric in ("total", "open_rows", "open_spend_eur"):
             add("product_identity_coverage", f"review_{metric}", "", review_identity.get(metric), "EUR" if metric.endswith("_eur") else "")
-        for dimension, value in review_identity.get("by_status", {}).items():
+        for dimension, value in _as_dict(review_identity.get("by_status")).items():
             add("product_identity_coverage", "review_by_status", dimension, value)
-        code_coverage = coverage_identity.get("supplier_code_coverage", {})
+        code_coverage = _as_dict(coverage_identity.get("supplier_code_coverage"))
         for metric in ("rows_with_code", "total_rows", "percent_rows"):
             add("product_identity_coverage", f"supplier_code_{metric}", "", code_coverage.get(metric), "%" if metric.startswith("percent") else "")
-    for key, value in report["descriptions"].items():
+    for key, value in _as_dict(report.get("descriptions")).items():
         add("descriptions", key, "", value)
-    for key, value in report["aliases"].items():
+    for key, value in _as_dict(report.get("aliases")).items():
+        key = str(key)
         add("aliases", key, "", value, "%" if key.endswith("_percent") else "")
 
-    normalized = report["normalized_prices"]
+    normalized = _as_dict(report.get("normalized_prices"))
     for key in ("stored_present", "stored_missing_or_zero", "stored_negative"):
-        for metric, value in normalized[key].items():
+        for metric, value in _as_dict(normalized.get(key)).items():
+            metric = str(metric)
             add("normalized_prices", metric, key, value, "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
-    for item in normalized["by_stored_unit"]:
-        add("normalized_prices", "rows_by_stored_unit", item["unit"], item["rows"])
-    for item in normalized["recalculated_basis"]:
-        add("normalized_prices", "rows_by_recalculated_basis", item["basis"], item["rows"])
-    for item in normalized["classification"]:
-        dimension = item["classification"]
-        add("normalized_prices", "classification_rows", dimension, item["rows"])
-        add("normalized_prices", "classification_percent_rows", dimension, item["percent_rows"], "%")
-        add("normalized_prices", "classification_absolute_spend", dimension, item["absolute_spend_eur"], "EUR")
-        add("normalized_prices", "classification_percent_spend", dimension, item["percent_spend"], "%")
+    for raw_item in _as_list(normalized.get("by_stored_unit")):
+        item = _as_dict(raw_item)
+        add("normalized_prices", "rows_by_stored_unit", item.get("unit"), item.get("rows"))
+    for raw_item in _as_list(normalized.get("recalculated_basis")):
+        item = _as_dict(raw_item)
+        add("normalized_prices", "rows_by_recalculated_basis", item.get("basis"), item.get("rows"))
+    for raw_item in _as_list(normalized.get("classification")):
+        item = _as_dict(raw_item)
+        dimension = item.get("classification")
+        add("normalized_prices", "classification_rows", dimension, item.get("rows"))
+        add("normalized_prices", "classification_percent_rows", dimension, item.get("percent_rows"), "%")
+        add("normalized_prices", "classification_absolute_spend", dimension, item.get("absolute_spend_eur"), "EUR")
+        add("normalized_prices", "classification_percent_spend", dimension, item.get("percent_spend"), "%")
 
-    for item in normalized.get("row_confidence", []):
-        add("normalized_prices", "row_confidence_rows", item["band"], item["rows"])
-        add("normalized_prices", "row_confidence_percent_rows", item["band"], item["percent_rows"], "%")
-    add("normalized_prices", "note", "", normalized.get("note", ""))
+    for raw_item in _as_list(normalized.get("row_confidence")):
+        item = _as_dict(raw_item)
+        add("normalized_prices", "row_confidence_rows", item.get("band"), item.get("rows"))
+        add("normalized_prices", "row_confidence_percent_rows", item.get("band"), item.get("percent_rows"), "%")
+    add("normalized_prices", "note", "", normalized.get("note"))
 
-    for item in report["row_policies"]["statuses"]:
-        dimension = item["status"]
+    row_policies = _as_dict(report.get("row_policies"))
+    for raw_item in _as_list(row_policies.get("statuses")):
+        item = _as_dict(raw_item)
+        dimension = item.get("status")
         for metric in ("rows", "percent_rows", "spend_eur", "absolute_spend_eur", "percent_spend", "manually_reviewed_rows"):
-            add("row_policies", metric, dimension, item[metric], "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
-    for item in report["row_policies"]["reasons"]:
-        dimension = f"{item['status']} | {item['reason']}"
-        add("row_policies", "reason_rows", dimension, item["rows"])
-        add("row_policies", "reason_absolute_spend", dimension, item["absolute_spend_eur"], "EUR")
+            add("row_policies", metric, dimension, item.get(metric), "%" if metric.startswith("percent") else "EUR" if metric.endswith("_eur") else "")
+    for raw_item in _as_list(row_policies.get("reasons")):
+        item = _as_dict(raw_item)
+        dimension = f"{item.get('status')} | {item.get('reason')}"
+        add("row_policies", "reason_rows", dimension, item.get("rows"))
+        add("row_policies", "reason_absolute_spend", dimension, item.get("absolute_spend_eur"), "EUR")
 
-    invoices = report["invoices"]
-    add("invoices", "total_invoices", "", invoices["total_invoices"])
-    add("invoices", "without_rows", "", invoices["without_rows"])
-    add("invoices", "with_rows", "", invoices["with_rows"])
-    attention = invoices.get("attention", {})
+    invoices = _as_dict(report.get("invoices"))
+    add("invoices", "total_invoices", "", invoices.get("total_invoices"))
+    add("invoices", "without_rows", "", invoices.get("without_rows"))
+    add("invoices", "with_rows", "", invoices.get("with_rows"))
+    attention = _as_dict(invoices.get("attention"))
     for metric in (
         "distinct_invoices_to_verify",
         "invoice_quality_invoices",
         "suspected_duplicate_invoices",
     ):
         if metric in attention:
-            add("invoices_attention", metric, "", attention[metric], "", attention.get("definition", ""))
+            add("invoices_attention", metric, "", attention.get(metric), "",
+                attention.get("definition") if isinstance(attention.get("definition"), str) else "")
     add(
         "invoice_reconciliation",
         "examples_truncated",
         "",
-        invoices["reconciliation"].get("examples_truncated", False),
+        _as_dict(invoices.get("reconciliation")).get("examples_truncated"),
     )
-    for check, item in invoices["reconciliation"].items():
+    reconciliation = _as_dict(invoices.get("reconciliation"))
+    for check, item in reconciliation.items():
         if not isinstance(item, dict):
             continue
         for metric, value in item.items():
+            metric = str(metric)
             add("invoice_reconciliation", metric, check, value, "EUR" if metric.endswith("_eur") else "")
-    for item in invoices["reconciliation"]["examples_outside_tolerance"]:
-        dimension = f"{item['supplier']} | {item['invoice_number']} | {item['invoice_date']}"
-        add("invoice_reconciliation_examples", item["check"], dimension, item["difference_eur"], "EUR", f"invoice_id={item['invoice_id']}; rows={item['rows']}")
+    for raw_item in _as_list(reconciliation.get("examples_outside_tolerance")):
+        item = _as_dict(raw_item)
+        dimension = f"{item.get('supplier')} | {item.get('invoice_number')} | {item.get('invoice_date')}"
+        add("invoice_reconciliation_examples", item.get("check"), dimension, item.get("difference_eur"), "EUR", f"invoice_id={item.get('invoice_id')}; rows={item.get('rows')}")
 
-    coverage = report["coverage"]
+    coverage = _as_dict(report.get("coverage"))
     for section, items, dimension_key in (
-        ("coverage_by_year", coverage["by_year"], "year"),
-        ("coverage_by_period", coverage["by_period"], "period"),
-        ("coverage_by_supplier", coverage["by_supplier"], "supplier"),
-        ("coverage_by_hotel_destination", coverage["by_hotel_destination"], "hotel"),
+        ("coverage_by_year", _as_list(coverage.get("by_year")), "year"),
+        ("coverage_by_period", _as_list(coverage.get("by_period")), "period"),
+        ("coverage_by_supplier", _as_list(coverage.get("by_supplier")), "supplier"),
+        ("coverage_by_hotel_destination", _as_list(coverage.get("by_hotel_destination")), "hotel"),
     ):
-        for item in items:
-            dimension = item[dimension_key]
+        for raw_item in items:
+            item = _as_dict(raw_item)
+            dimension = item.get(dimension_key)
             for metric, value in item.items():
+                metric = str(metric)
                 if metric == dimension_key:
                     continue
                 add(section, metric, dimension, value, "EUR" if metric.endswith("_eur") else "")
-    add("coverage", "suppliers_total", "", coverage["suppliers_total"])
-    add("coverage", "suppliers_truncated", "", coverage["suppliers_truncated"])
+    add("coverage", "suppliers_total", "", coverage.get("suppliers_total"))
+    add("coverage", "suppliers_truncated", "", coverage.get("suppliers_truncated"))
 
-    alerts = report["alerts"]
+    alerts = _as_dict(report.get("alerts"))
     for key in ("total", "unread", "unresolved"):
-        add("alerts", key, "", alerts[key])
-    for item in alerts["groups"]:
-        dimension = f"{item['kind']} | {item['severity']} | read={item['is_read']} | resolved={item['resolved']}"
-        add("alerts", "group_count", dimension, item["count"])
+        add("alerts", key, "", alerts.get(key))
+    for raw_item in _as_list(alerts.get("groups")):
+        item = _as_dict(raw_item)
+        dimension = f"{item.get('kind')} | {item.get('severity')} | read={item.get('is_read')} | resolved={item.get('resolved')}"
+        add("alerts", "group_count", dimension, item.get("count"))
 
-    duplicates = report["suspected_duplicates"]
+    duplicates = _as_dict(report.get("suspected_duplicates"))
+    duplicate_note = duplicates.get("note") if isinstance(duplicates.get("note"), str) else ""
     for key in ("same_file_hash", "same_supplier_number_date_total"):
-        item = duplicates[key]
-        add("suspected_duplicates", "groups", key, item["groups"], "", duplicates["note"])
-        add("suspected_duplicates", "invoices_involved", key, item["invoices_involved"], "", duplicates["note"])
-        add("suspected_duplicates", "examples_truncated", key, item.get("examples_truncated", False), "", duplicates["note"])
-        for example in item["examples"]:
-            dimension = f"{example['supplier']} | {example['invoice_number']} | {example['invoice_date']}"
-            add("suspected_duplicate_examples", key, dimension, example["total_eur"], "EUR", f"invoice_id={example['invoice_id']}")
+        item = _as_dict(duplicates.get(key))
+        add("suspected_duplicates", "groups", key, item.get("groups"), "", duplicate_note)
+        add("suspected_duplicates", "invoices_involved", key, item.get("invoices_involved"), "", duplicate_note)
+        add("suspected_duplicates", "examples_truncated", key, item.get("examples_truncated"), "", duplicate_note)
+        for raw_example in _as_list(item.get("examples")):
+            example = _as_dict(raw_example)
+            dimension = f"{example.get('supplier')} | {example.get('invoice_number')} | {example.get('invoice_date')}"
+            add("suspected_duplicate_examples", key, dimension, example.get("total_eur"), "EUR", f"invoice_id={example.get('invoice_id')}")
 
     # BOM UTF-8: Excel-IT riconosce accenti e delimitatore ; senza import guidato.
     return "\ufeff" + output.getvalue()

@@ -2,7 +2,8 @@ import uuid
 from datetime import date as date_type, datetime
 from decimal import Decimal
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import event
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 from .database import Base
 
 
@@ -253,6 +254,75 @@ class ProductTracking(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
     version: Mapped[int] = mapped_column(Integer, default=1)
 
+
+class IdentityOutbox(Base):
+    """Evento identity-sync-v1 in attesa di ack centrale (C2).
+
+    Scritto nella stessa transazione della mutazione locale quando la sync
+    è ``on``; in ``off``/``shadow`` non accumula (snapshot all'attivazione,
+    dry-run in shadow). Payload = stato completo, senza id locali.
+    """
+    __tablename__ = "identity_outbox"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
+    device_counter: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    # Counter effettivamente spedito: assegnato al primo claim nell'ordine
+    # di spedizione, stabile ai retry con esito ignoto. device_counter è
+    # solo sequenza causale locale di enqueue.
+    shipping_counter: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)
+    shipping_actor: Mapped[str | None] = mapped_column(String(120))
+    entity_type: Mapped[str] = mapped_column(String(30), index=True)
+    entity_uuid: Mapped[str] = mapped_column(String(36), index=True)
+    change_type: Mapped[str] = mapped_column(String(30))
+    base_revision: Mapped[int] = mapped_column(Integer, default=0)
+    actor: Mapped[str | None] = mapped_column(String(120))
+    payload_json: Mapped[str] = mapped_column(Text)
+    payload_hash: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(120))
+    central_seq: Mapped[int | None] = mapped_column(Integer)
+    central_revision: Mapped[int | None] = mapped_column(Integer)
+    conflict_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    acked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    claim_token: Mapped[str | None] = mapped_column(String(36))
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    device_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    # Watermark evidenza recoverable già consumata per bypass cap/backoff:
+    # la stessa evidenza ackata sblocca una sola volta.
+    recoverable_evidence_at: Mapped[datetime | None] = mapped_column(DateTime)
+    recoverable_evidence_key: Mapped[str | None] = mapped_column(String(64))
+    __table_args__ = (
+        Index("ix_identity_outbox_status_counter", "status", "device_counter"),
+        Index("ix_identity_outbox_entity", "entity_type", "entity_uuid", "device_counter"),
+        Index("ix_identity_outbox_claim", "status", "claimed_at"),
+    )
+
+
+class IdentitySyncEntityState(Base):
+    """Ultima revisione centrale nota per entità (base_revision/ack C2)."""
+    __tablename__ = "identity_sync_entity_state"
+    entity_type: Mapped[str] = mapped_column(String(30), primary_key=True)
+    entity_uuid: Mapped[str] = mapped_column(String(36), primary_key=True)
+    central_revision: Mapped[int] = mapped_column(Integer, default=0)
+    last_seq: Mapped[int | None] = mapped_column(Integer)
+    payload_hash: Mapped[str | None] = mapped_column(String(64))
+    payload_json: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="unknown", index=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(120))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+@event.listens_for(Session, "before_flush")
+def _identity_sync_capture(session, _flush_context, _instances):
+    # Import pigro: identity_sync importa i modelli; a flush avvenuto il
+    # modulo è completamente caricato. La cattura è no-op in off/shadow.
+    from .identity_sync import capture_before_flush
+
+    capture_before_flush(session)
 
 class ImportJob(Base):
     __tablename__ = "import_jobs"

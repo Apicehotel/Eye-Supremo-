@@ -375,3 +375,7 @@ body{padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-ri
 .product-review-history h2{display:flex;align-items:center;gap:8px}
 @media(max-width:1100px){.product-review-filters{grid-template-columns:repeat(3,1fr)}.product-review-layout{grid-template-columns:1fr}.product-review-list-panel{position:static}.product-review-case-list{max-height:420px}}
 @media(max-width:760px){.product-review-mode-panel{display:grid}.product-review-filters{grid-template-columns:1fr 1fr}.product-review-compare,.product-review-preview-grid{grid-template-columns:1fr}.product-review-header-actions{width:100%}.product-review-search-row>*{flex:1}.product-review-case-top{display:grid}}
+
+.button-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.health-list dt{color:var(--muted);font-size:12px}.health-list dd{font:700 16px Manrope;color:var(--ink);margin:0;overflow-wrap:anywhere;text-align:right}.status{font-size:11px}
+.status{background:#dcf2e6;color:#0b6334}.status.warn{background:#ffedc2;color:#7a3e00}.status.danger{background:#ffdcdc;color:#9f1717}.health-list dt{overflow-wrap:anywhere;padding-right:12px}.health-list dd{max-width:62%}
+.identity-sync-action{display:inline-flex;flex-direction:column;align-items:flex-start;gap:4px;max-width:230px}.identity-sync-action small{color:#7a3e00;font-size:11px;line-height:1.35}.identity-sync-action button:focus-visible,#identity-sync-message:focus-visible{outline:2px solid var(--teal);outline-offset:2px}

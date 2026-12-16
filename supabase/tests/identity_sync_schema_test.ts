@@ -31,8 +31,8 @@ Deno.test({ name: "identity-sync C1: schema additivo ripetibile, RLS e vincoli",
       end $$;
       create schema if not exists eye_supremo;
       create table if not exists eye_supremo.eye_central_invoice_rows (
-        id uuid primary key default gen_random_uuid(),
-        invoice_id uuid not null,
+        id bigint generated always as identity primary key,
+        invoice_id bigint not null,
         original_description text not null default 'Riga inventata',
         normalized_description text,
         quantity numeric, original_unit text, normalized_unit text,
@@ -43,8 +43,19 @@ Deno.test({ name: "identity-sync C1: schema additivo ripetibile, RLS e vincoli",
     const migration = await Deno.readTextFile(
       new URL("../migrations/20261215170000_central_identity_sync_c1.sql", import.meta.url),
     );
-    await sql.unsafe(migration);
-    await sql.unsafe(migration); // Ripetibile sullo schema già aggiornato.
+    // Runner reale applica ogni migrazione una volta in ordine: su DB già
+    // C2 non si riapplica C1 (ricreerebbe gli unique pre-temporali).
+    const c2Applied = await sql`
+      select to_regclass('eye_supremo.eye_identity_counter_ledger') as reg`;
+    if (!c2Applied[0].reg) {
+      await sql.unsafe(migration);
+      await sql.unsafe(migration); // Ripetibile sullo schema già aggiornato.
+    }
+    const migrationC2 = await Deno.readTextFile(
+      new URL("../migrations/20261215220000_central_identity_sync_c2.sql", import.meta.url),
+    );
+    await sql.unsafe(migrationC2);
+    await sql.unsafe(migrationC2);
     const sourceKeyCheck = await sql`
       select pg_get_constraintdef(oid) as definition from pg_constraint
       where conname = 'eye_identity_decisions_source_key_check'
@@ -118,9 +129,57 @@ Deno.test({ name: "identity-sync C1: schema additivo ripetibile, RLS e vincoli",
       try { await runQuery(); } catch { failed = true; }
       assert(failed, label);
     };
-    await mustFail("Alias confermato divergente deve violare l'indice univoco, non sovrascrivere", () =>
-      sql`insert into eye_supremo.eye_identity_aliases(alias_uuid, product_uuid, scope, description, normalized, status)
-        values (${crypto.randomUUID()}, ${productB}, 'global', ${"Alias inventato " + run}, ${"alias inventato " + run}, 'confirmed')`);
+    // C2: unicità temporale imposta dal gateway serializzato, non più da
+    // unique DB (alias sequenziali non sovrapposti devono coesistere).
+    await sql`insert into eye_supremo.eye_identity_aliases(alias_uuid, product_uuid, scope, description, normalized, status, valid_from, valid_to)
+      values (${crypto.randomUUID()}, ${productB}, 'global', ${"Alias inventato " + run}, ${"alias inventato " + run}, 'confirmed', '2027-01-01', '2027-01-31')`;
+    for (const table of ["eye_identity_device_audit", "eye_identity_counter_ledger",
+                         "eye_identity_event_outcomes"]) {
+      const rows = await sql`
+        select relrowsecurity from pg_class c join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'eye_supremo' and relname = ${table}`;
+      assert(rows.length === 1 && rows[0].relrowsecurity, `RLS ${table}`);
+      for (const role of ["public", "anon", "authenticated"]) {
+        const priv = await sql`
+          select has_table_privilege(${role}, ${"eye_supremo." + table}, 'SELECT') as s,
+                 has_table_privilege(${role}, ${"eye_supremo." + table}, 'INSERT') as i,
+                 has_table_privilege(${role}, ${"eye_supremo." + table}, 'UPDATE') as u,
+                 has_table_privilege(${role}, ${"eye_supremo." + table}, 'DELETE') as d,
+                 has_table_privilege(${role}, ${"eye_supremo." + table}, 'TRUNCATE') as t`;
+        assert(!priv[0].s && !priv[0].i && !priv[0].u && !priv[0].d && !priv[0].t,
+               `${role} non deve avere privilegi su ${table}`);
+      }
+      const svc = await sql`
+        select has_table_privilege('service_role', ${"eye_supremo." + table}, 'SELECT') as s,
+               has_table_privilege('service_role', ${"eye_supremo." + table}, 'INSERT') as i,
+               has_table_privilege('service_role', ${"eye_supremo." + table}, 'UPDATE') as u,
+               has_table_privilege('service_role', ${"eye_supremo." + table}, 'DELETE') as d,
+               has_table_privilege('service_role', ${"eye_supremo." + table}, 'TRUNCATE') as t`;
+      assert(svc[0].s && svc[0].i && !svc[0].u && !svc[0].d && !svc[0].t,
+             `service_role append-only ${table}`);
+    }
+    // Sequenza audit e guard append-only: solo service_role usage/select.
+    for (const role of ["public", "anon", "authenticated"]) {
+      const seq = await sql`
+        select has_sequence_privilege(${role},
+                 'eye_supremo.eye_identity_device_audit_audit_id_seq', 'USAGE') as u,
+               has_sequence_privilege(${role},
+                 'eye_supremo.eye_identity_device_audit_audit_id_seq', 'SELECT') as s,
+               has_sequence_privilege(${role},
+                 'eye_supremo.eye_identity_device_audit_audit_id_seq', 'UPDATE') as up,
+               has_function_privilege(${role},
+                 'eye_supremo.eye_identity_append_only_guard()', 'EXECUTE') as f`;
+      assert(!seq[0].u && !seq[0].s && !seq[0].up && !seq[0].f,
+             `${role} non deve usare sequenza/guard audit`);
+    }
+    const svcSeq = await sql`
+      select has_sequence_privilege('service_role',
+               'eye_supremo.eye_identity_device_audit_audit_id_seq', 'USAGE') as u,
+             has_sequence_privilege('service_role',
+               'eye_supremo.eye_identity_device_audit_audit_id_seq', 'SELECT') as s,
+             has_sequence_privilege('service_role',
+               'eye_supremo.eye_identity_device_audit_audit_id_seq', 'UPDATE') as up`;
+    assert(svcSeq[0].u && svcSeq[0].s && !svcSeq[0].up, "service_role sequenza audit");
     await mustFail("Alias globale con codice fornitore deve essere rifiutato", () =>
       sql`insert into eye_supremo.eye_identity_aliases(alias_uuid, product_uuid, scope, description, normalized, supplier_code, supplier_code_normalized, status)
         values (${crypto.randomUUID()}, ${productA}, 'global', ${"Altro alias " + run}, ${"altro alias " + run}, 'ABC123', 'ABC123', 'confirmed')`);
@@ -162,6 +221,126 @@ Deno.test({ name: "identity-sync C1: schema additivo ripetibile, RLS e vincoli",
       sql`update eye_supremo.eye_identity_changes set actor = 'altro' where event_uuid = ${change}`);
     await mustFail("Delete change log deve essere bloccato dal guard append-only", () =>
       sql`delete from eye_supremo.eye_identity_changes where event_uuid = ${change}`);
+
+    // C2 append-only completo: audit, ledger counter, esiti evento.
+    // Solo hash del segreto dispositivo: plaintext/short rifiutati dal check.
+    await mustFail("device_secret_hash non-hash deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_devices(device_id, display_name, device_secret_hash)
+        values (${crypto.randomUUID()}, 'PC inventato', 'test-only-plaintext-secret')`);
+    const boundDevice = crypto.randomUUID();
+    await sql`insert into eye_supremo.eye_identity_devices(
+        device_id, display_name, owner_actor, device_secret_hash)
+      values (${boundDevice}, 'PC inventato bound', 'utente-inventato', ${"b".repeat(64)})`;
+    const audit = await sql`insert into eye_supremo.eye_identity_device_audit(
+        device_id, action, actor) values (${boundDevice}, 'register', 'utente-inventato')
+      returning audit_id`;
+    await mustFail("Update audit deve essere bloccato dal guard append-only", () =>
+      sql`update eye_supremo.eye_identity_device_audit set actor = 'altro'
+          where audit_id = ${audit[0].audit_id}`);
+    await mustFail("Delete audit deve essere bloccato dal guard append-only", () =>
+      sql`delete from eye_supremo.eye_identity_device_audit
+          where audit_id = ${audit[0].audit_id}`);
+    const ledgerEvent = crypto.randomUUID();
+    await sql`insert into eye_supremo.eye_identity_counter_ledger(
+        device_id, device_counter, event_uuid, event_hash, actor)
+      values (${boundDevice}, 1, ${ledgerEvent}, ${"c".repeat(64)}, 'utente-inventato')`;
+    await mustFail("Update ledger deve essere bloccato dal guard append-only", () =>
+      sql`update eye_supremo.eye_identity_counter_ledger set actor = 'altro'
+          where device_id = ${boundDevice} and device_counter = 1`);
+    await mustFail("Delete ledger deve essere bloccato dal guard append-only", () =>
+      sql`delete from eye_supremo.eye_identity_counter_ledger
+          where device_id = ${boundDevice} and device_counter = 1`);
+    await mustFail("Ledger counter duplicato deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_counter_ledger(
+            device_id, device_counter, event_uuid, event_hash, actor)
+          values (${boundDevice}, 1, ${crypto.randomUUID()}, ${"d".repeat(64)}, 'utente-inventato')`);
+    await sql`insert into eye_supremo.eye_identity_counter_ledger(
+        device_id, device_counter, event_uuid, event_hash, actor)
+      values (${boundDevice}, 2, ${ledgerEvent}, ${"c".repeat(64)}, 'utente-inventato')`;
+    await sql`insert into eye_supremo.eye_identity_event_outcomes(
+        event_uuid, device_id, device_counter, event_hash, content_hash,
+        status, code, seq, revision, actor)
+      values (${ledgerEvent}, ${boundDevice}, 1, ${"c".repeat(64)}, ${"e".repeat(64)},
+              'accepted', 'accepted', 1, 1, 'utente-inventato')`;
+    await mustFail("Update outcome deve essere bloccato dal guard append-only", () =>
+      sql`update eye_supremo.eye_identity_event_outcomes set code = 'altro'
+          where event_uuid = ${ledgerEvent}`);
+    await mustFail("Delete outcome deve essere bloccato dal guard append-only", () =>
+      sql`delete from eye_supremo.eye_identity_event_outcomes
+          where event_uuid = ${ledgerEvent}`);
+    await mustFail("Outcome counter duplicato deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_event_outcomes(
+            event_uuid, device_id, device_counter, event_hash, content_hash,
+            status, code, actor)
+          values (${crypto.randomUUID()}, ${boundDevice}, 1, ${"c".repeat(64)},
+                  ${"e".repeat(64)}, 'rejected', 'x', 'utente-inventato')`);
+    await mustFail("Outcome status ignoto deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_event_outcomes(
+            event_uuid, device_id, device_counter, event_hash, content_hash,
+            status, code, actor)
+          values (${crypto.randomUUID()}, ${boundDevice}, 2, ${"c".repeat(64)},
+                  ${"e".repeat(64)}, 'inventato', 'x', 'utente-inventato')`);
+
+    // Indici ridondanti C2 assenti (PK/unique/normalized+code coprono).
+    const redundant = await sql`
+      select indexname from pg_indexes
+      where schemaname = 'eye_supremo' and indexname in (
+        'eye_identity_aliases_supplier_status_idx',
+        'eye_identity_aliases_confirmed_scope_idx',
+        'eye_identity_changes_device_actor_idx',
+        'eye_identity_counter_ledger_device_counter_idx',
+        'eye_identity_event_outcomes_device_counter_idx',
+        'eye_identity_decisions_source_idx')`;
+    assert(redundant.length === 0,
+           `Indici ridondanti presenti: ${JSON.stringify(redundant)}`);
+    // Outcome seq/revision solo positivi o null (check NOT VALID imposto
+    // sui nuovi insert).
+    await mustFail("Outcome seq zero deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_event_outcomes(
+            event_uuid, device_id, device_counter, event_hash, content_hash,
+            status, code, seq, revision, actor)
+          values (${crypto.randomUUID()}, ${boundDevice}, 3, ${"c".repeat(64)},
+                  ${"e".repeat(64)}, 'accepted', 'accepted', 0, 1, 'utente-inventato')`);
+    await mustFail("Outcome revision zero deve essere rifiutata", () =>
+      sql`insert into eye_supremo.eye_identity_event_outcomes(
+            event_uuid, device_id, device_counter, event_hash, content_hash,
+            status, code, seq, revision, actor)
+          values (${crypto.randomUUID()}, ${boundDevice}, 4, ${"c".repeat(64)},
+                  ${"e".repeat(64)}, 'accepted', 'accepted', 1, 0, 'utente-inventato')`);
+    await sql`insert into eye_supremo.eye_identity_event_outcomes(
+        event_uuid, device_id, device_counter, event_hash, content_hash,
+        status, code, seq, revision, actor)
+      values (${crypto.randomUUID()}, ${boundDevice}, 5, ${"c".repeat(64)},
+              ${"e".repeat(64)}, 'rejected', 'x', null, null, 'utente-inventato')`;
+
+    // Verifica C2: outcome coherence/revoked-primary NOT VALID imposti sui
+    // nuovi insert, indici evidence/recoverable presenti.
+    await mustFail("Outcome accepted senza seq deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_event_outcomes(
+            event_uuid, device_id, device_counter, event_hash, content_hash,
+            status, code, actor)
+          values (${crypto.randomUUID()}, ${boundDevice}, 6, ${"c".repeat(64)},
+                  ${"e".repeat(64)}, 'accepted', 'accepted', 'utente-inventato')`);
+    await mustFail("Outcome conflict con seq deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_event_outcomes(
+            event_uuid, device_id, device_counter, event_hash, content_hash,
+            status, code, seq, actor)
+          values (${crypto.randomUUID()}, ${boundDevice}, 7, ${"c".repeat(64)},
+                  ${"e".repeat(64)}, 'conflict', 'alias_target_divergent', 1,
+                  'utente-inventato')`);
+    await mustFail("Device revoked primary deve essere rifiutato", () =>
+      sql`insert into eye_supremo.eye_identity_devices(
+            device_id, display_name, is_primary, revoked_at)
+          values (${crypto.randomUUID()}, 'PC revocato inventato', true, now())`);
+    const evidenceIndexes = await sql`
+      select indexname from pg_indexes
+      where schemaname = 'eye_supremo' and indexname in (
+        'eye_identity_aliases_referente_evidence_idx',
+        'eye_identity_decisions_alias_idx',
+        'eye_identity_event_outcomes_recoverable_idx',
+        'eye_identity_conflicts_entity_status_idx')`;
+    assert(evidenceIndexes.length === 4,
+           `Indici evidence mancanti: ${JSON.stringify(evidenceIndexes)}`);
 
     const columns = await sql`
       select column_name from information_schema.columns

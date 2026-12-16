@@ -432,3 +432,256 @@ def test_data_quality_endpoints_and_exports(client, db):
 
     invalid = client.get("/api/eye/data-quality/export", params={"format": "xlsx"})
     assert invalid.status_code == 422
+
+
+def _sync_csv_rows(report):
+    import csv as _csv
+    import io as _io
+
+    text = data_quality_csv(report)
+    rows = {}
+    for row in _csv.reader(_io.StringIO(text.lstrip("\ufeff")), delimiter=";"):
+        if len(row) == 6:
+            rows[(row[0], row[1], row[2])] = (row[3], row[5])
+    return text, rows
+
+
+def _coherent_sync_report():
+    """Shape reale central_identity_sync con dati inventati coerenti."""
+    device = "11111111-1111-4111-8111-111111111111"
+    return {
+        "generated_at": "2026-12-15T10:00:00+00:00",
+        "duration_ms": 12.5,
+        "read_only": True,
+        "source": "SQLite locale Eye Supremo",
+        "central_identity_sync": {
+            "mode": "on", "sync_mode_invalid": False,
+            "counter_setting_invalid": False,
+            "contract_version": "identity-sync-v1",
+            "device_id": device, "device_name": "PC primario inventato",
+            "primary_confirmed": True, "primary_locally_confirmed": True,
+            "central_primary_verified": True,
+            "central_primary_verified_at": "2026-12-15T10:00:00Z",
+            "central_primary_verified_mismatch": False,
+            "primary_device_id": device, "device_mismatch_events": 0,
+            "device_secret_configured": True,
+            "device_identity_model": "owner_actor_plus_device_secret",
+            "acked_decisions_missing_local": 0,
+            "legacy_unresolved": {"product_configs": 0, "product_tracking": 0,
+                                  "product_groups": 0},
+            "legacy_invalid": {"product_configs": 0, "product_tracking": 0,
+                               "product_groups": 0},
+            "legacy_unresolved_basis": {
+                "product_configs": "base inventata",
+                "product_tracking": "base inventata",
+                "product_groups": "base inventata"},
+            "row_assertions_basis": "base inventata",
+            "device_mismatch_basis": "base inventata",
+            "activation_blocked": False, "preparatory_until": "G1_C3_C4",
+            "row_assertions_suspended_until_c6": 0,
+            "economic_effect": "push_only_no_pull_c3",
+            "outbox": {
+                "pending": 1, "pushing": 0, "suspended": 1, "acked": 2,
+                "acked_with_conflict": 1, "conflict": 1, "dead_letter": 0,
+                "pending_by_entity": {"relationship": 1},
+                "pushing_by_entity": {},
+                "suspended_by_entity": {"decision": 1},
+                "conflict_by_entity": {"product": 1},
+                "dead_letter_by_entity": {},
+                "unknown_outcome_assigned": 1, "assigned_unresolved": 1,
+                "min_assigned_shipping_counter": 7,
+                "invalid_shipping_counter_events": 0,
+                "duplicate_shipping_counter_events": 0,
+                "barrier_root_suspended": 1, "recoverable_conflict": 1,
+                "recoverable_cap": 0, "recoverable_backoff": 1,
+                "tombstone_payload_missing": 0,
+                # Bound relationship: 1 evento, 2 prodotti distinti.
+                "referente_blocked": 2, "referente_blocked_distinct_products": 2,
+                "referente_blocked_basis": "base referente inventata",
+                "invalid_payload_events": 0,
+                "invalid_payload_events_basis": "base invalid inventata",
+                "unknown_status": 0,
+                "oldest_pending_at": "2026-12-15T10:00:00Z",
+                "oldest_pushing_at": None,
+                "oldest_suspended_at": "2026-12-15T10:00:00Z",
+                "pending_invalid_timestamp_events": 0,
+                "pushing_invalid_timestamp_events": 0,
+                "suspended_invalid_timestamp_events": 0,
+                "error_codes": {"base_revision_divergent": 1,
+                                "decision_suspended_until_c4": 1},
+            },
+            "last_push": {"at": "2026-12-15T10:00:00Z", "ok": False,
+                          "accepted": 1, "duplicate": 0, "conflict": 1,
+                          "rejected": 0, "conflict_opened": 1},
+            "last_shadow": {
+                "at": "2026-12-15T10:00:00Z", "ok": False, "blocked": False,
+                "incomplete": False, "mode": "shadow", "dry_run": True,
+                "persisted": False, "error_code": None, "events": 5,
+                "events_checked": 5, "batches": 2, "batches_completed": 2,
+                "accepted": 3, "duplicate": 1, "conflict": 1,
+                "conflict_opened": 1, "rejected": 0, "skipped_limit": 0,
+                "skipped_suspended": 1, "skipped_dependency": 0,
+                "skipped_actor_mismatch": 0, "skipped_acked_identical": 0,
+                "codes": {"valid_dry_run": 3, "duplicate_event": 1,
+                          "base_revision_divergent": 1}},
+            "pull_applied": False, "note": "nota inventata",
+        },
+    }
+
+
+def test_csv_sync_shape_reale_coerente_esportata():
+    _text, rows = _sync_csv_rows(_coherent_sync_report())
+    sync = "central_identity_sync"
+    assert rows[("report", "generated_at", "")][0] == "2026-12-15T10:00:00+00:00"
+    assert rows[(sync, "mode", "")][0] == "on"
+    assert rows[(sync, "primary_confirmed", "")][0] == "true"
+    assert rows[(sync, "central_primary_verified_at", "")][0] == "2026-12-15T10:00:00Z"
+    assert rows[(sync, "pull_applied", "")][0] == "false"
+    assert rows[(sync, "outbox_referente_blocked", "")][0] == "2"
+    assert rows[(sync, "outbox_assigned_unresolved", "")][0] == "1"
+    assert rows[(sync, "outbox_min_assigned_shipping_counter", "")][0] == "7"
+    assert rows[(sync, "outbox_error_codes", "base_revision_divergent")][0] == "1"
+    assert rows[(sync, "oldest_pending_at", "")][0] == "2026-12-15T10:00:00Z"
+    assert rows[(sync, "last_push_conflict_opened", "")][0] == "1"
+    assert rows[(sync, "last_shadow_events_checked", "")][0] == "5"
+    assert rows[(sync, "last_shadow_codes", "valid_dry_run")][0] == "3"
+
+
+def test_csv_sync_missing_incoerenti_timestamp_codici_non_esportati():
+    import copy
+
+    sync = "central_identity_sync"
+
+    def mutated(mutator):
+        report = copy.deepcopy(_coherent_sync_report())
+        mutator(report, report["central_identity_sync"],
+                report["central_identity_sync"]["outbox"])
+        return _sync_csv_rows(report)
+
+    # Missing != 0/false: campi rimossi o tipo sbagliato restano vuoti.
+    _text, rows = mutated(lambda r, s, o: (
+        s.pop("pull_applied"), s.pop("primary_confirmed"),
+        s.update(read_only=0), o.pop("pending"),
+        o.update(error_codes={}), r.update(generated_at="ieri",
+                                           duration_ms="x", read_only=0)))
+    assert rows[(sync, "pull_applied", "")][0] == ""
+    assert rows[(sync, "primary_confirmed", "")][0] == ""
+    assert rows[(sync, "outbox_pending", "")][0] == ""
+    assert rows[(sync, "outbox_error_codes", "")][0] == ""  # mai 0 inventato
+    assert rows[("report", "generated_at", "")][0] == ""
+    assert rows[("report", "duration_ms", "")][0] == ""
+    assert rows[("report", "read_only", "")][0] == ""
+
+    # Timestamp corrotti/futuri e cross-field incoerenti: vuoti con nota.
+    cases = [
+        (lambda r, s, o: s.update(central_primary_verified_at="ieri"),
+         "central_primary_verified_at"),
+        (lambda r, s, o: s.update(central_primary_verified_mismatch=True),
+         "central_primary_verified"),
+        (lambda r, s, o: s.update(
+            primary_device_id="22222222-2222-4222-8222-222222222222"),
+         "primary_confirmed"),
+        (lambda r, s, o: s.update(activation_blocked=True), "activation_blocked"),
+        (lambda r, s, o: s.update(economic_effect="none"), "economic_effect"),
+        (lambda r, s, o: s.update(mode="bogus"), "mode"),
+        (lambda r, s, o: o.update(acked_with_conflict=99),
+         "outbox_acked_with_conflict"),
+        (lambda r, s, o: o.update(referente_blocked=3,
+                                  referente_blocked_distinct_products=3),
+         "outbox_referente_blocked"),
+        (lambda r, s, o: o.update(assigned_unresolved=0,
+                                  unknown_outcome_assigned=0),
+         "outbox_min_assigned_shipping_counter"),
+        (lambda r, s, o: o.update(min_assigned_shipping_counter=None),
+         "outbox_assigned_unresolved"),
+        (lambda r, s, o: o.update(duplicate_shipping_counter_events=1),
+         "outbox_duplicate_shipping_counter_events"),
+        (lambda r, s, o: o.update(recoverable_cap=2), "outbox_recoverable_cap"),
+        (lambda r, s, o: o.update(invalid_payload_events=99),
+         "outbox_invalid_payload_events"),
+        (lambda r, s, o: o.update(oldest_pending_at="ieri"), "oldest_pending_at"),
+        (lambda r, s, o: o.update(pending_by_entity={"product": 9}),
+         "outbox_pending_by_entity"),
+        (lambda r, s, o: o.update(error_codes={"CODICE INVENTATO!": 2}),
+         "outbox_error_codes"),
+        (lambda r, s, o: o.update(error_codes={"codice_inventato": 2}),
+         "outbox_error_codes"),
+        (lambda r, s, o: s["last_push"].update(at="ieri"), "last_push_at"),
+        (lambda r, s, o: s.update(last_push={
+            "at": "2026-12-15T10:00:00Z", "ok": False, "code": "CODICE!"}),
+         "last_push_code"),
+    ]
+    for mutator, metric in cases:
+        text, rows = mutated(mutator)
+        value, note = rows[(sync, metric, "")]
+        assert value == "", (metric, value)
+        assert "non zero" in note or metric in {
+            "economic_effect", "oldest_pending_at"}, (metric, note)
+        assert "ieri" not in text and "CODICE" not in text
+
+    # last_shadow incoerente: intero blocco vuoto, codici inventati assenti.
+    for shadow_over in (
+            {"at": "ieri"}, {"mode": "on"}, {"dry_run": False},
+            {"persisted": True}, {"ok": True}, {"events_checked": 4},
+            {"error_code": "CODICE INVENTATO!"},
+            {"blocked": True, "incomplete": True,
+             "error_code": "codice_inventato"},
+            {"codes": {"codice_inventato": 5}},
+            {"codes": {"valid_dry_run": 3, "duplicate_event": 1,
+                       "codice_inventato": 1}}):
+        text, rows = mutated(
+            lambda r, s, o, over=shadow_over: s["last_shadow"].update(over))
+        for metric in ("last_shadow_at", "last_shadow_ok", "last_shadow_mode",
+                       "last_shadow_events", "last_shadow_codes"):
+            assert rows[(sync, metric, "")][0] == "", (shadow_over, metric)
+        assert "codice_inventato" not in text and "ieri" not in text
+
+    # Escaping formula mantenuto sui testi validati.
+    text, _rows = mutated(lambda r, s, o: s.update(note="=2+2 inventato"))
+    assert "'=2+2 inventato" in text
+
+
+def test_csv_codici_inventati_suffisso_e_last_push_futuro_non_esportati():
+    import copy
+    from datetime import datetime, timedelta, timezone
+
+    sync = "central_identity_sync"
+    invented = ["banana_invalid", "db_unique:banana", "db_constraint:banana",
+                "db_constraint:99999", "gateway_http_599"]
+    for code in invented:
+        report = copy.deepcopy(_coherent_sync_report())
+        report[sync]["outbox"]["error_codes"] = {code: 1}
+        text, rows = _sync_csv_rows(report)
+        assert rows[(sync, "outbox_error_codes", "")][0] == "", code
+        assert code not in text, code
+
+        report = copy.deepcopy(_coherent_sync_report())
+        report[sync]["last_push"] = {
+            "at": "2026-12-15T10:00:00Z", "ok": False, "code": code}
+        text, rows = _sync_csv_rows(report)
+        assert rows[(sync, "last_push_code", "")][0] == "", code
+        assert code not in text, code
+
+        report = copy.deepcopy(_coherent_sync_report())
+        report[sync]["last_shadow"]["codes"] = {code: 5}
+        text, rows = _sync_csv_rows(report)
+        assert rows[(sync, "last_shadow_codes", "")][0] == "", code
+        assert code not in text, code
+
+    # Codici producer reali restano esportati.
+    for code in ["product_name_invalid", "decision_source_key_not_hashed",
+                 "base_revision_divergent", "db_unique_conflict",
+                 "db_constraint:23514", "db_constraint:22001",
+                 "gateway_http_503", "gateway_http_404", "gateway_http_409"]:
+        report = copy.deepcopy(_coherent_sync_report())
+        report[sync]["outbox"]["error_codes"] = {code: 2}
+        _text, rows = _sync_csv_rows(report)
+        assert rows[(sync, "outbox_error_codes", code)][0] == "2", code
+
+    # last_push +12h: intero blocco vuoto, mai zero inventato.
+    report = copy.deepcopy(_coherent_sync_report())
+    future = datetime.now(timezone.utc) + timedelta(hours=12)
+    report[sync]["last_push"]["at"] = future.isoformat().replace("+00:00", "Z")
+    _text, rows = _sync_csv_rows(report)
+    assert rows[(sync, "last_push_at", "")][0] == ""
+    assert rows[(sync, "last_push_ok", "")][0] == ""

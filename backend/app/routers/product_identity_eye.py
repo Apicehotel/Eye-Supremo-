@@ -45,6 +45,8 @@ from ..product_review import (
     set_identity_mode,
     undo_decision,
 )
+from ..central_service import central_identity_gateway_action
+from ..identity_sync import deactivate_primary_local, get_device_id, get_device_secret, get_sync_mode, push_identity_sync, retry_dead_letters, set_sync_mode, sync_diagnostics
 from ..security import current_role
 
 router = APIRouter(prefix="/api/eye/product-identity", tags=["Eye Supremo"])
@@ -600,3 +602,142 @@ def product_identity_rebuild_candidates(
         "scheduled": schedule_rebuild_product_candidates_if_stale(),
         "actor": actor,
     }
+
+
+@router.get("/sync")
+def product_identity_sync_status(role: str = Depends(current_role), db: Session = Depends(get_db)):
+    """Stato sync centrale C2 (sola lettura, nessun contatto col centrale)."""
+    _require_role(role)
+    return sync_diagnostics(db)["central_identity_sync"]
+
+
+@router.post("/sync/mode")
+def product_identity_sync_set_mode(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Flag sync off/shadow/on; ``on`` accoda lo snapshot, non invia nulla."""
+    _require_payload_fields(payload, {"mode", "device_name", "confirm_primary"})
+    try:
+        return set_sync_mode(db, payload.get("mode"), actor=actor,
+                             device_name=payload.get("device_name"),
+                             confirm_primary=payload.get("confirm_primary") is True)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": "invalid_sync_mode", "message": str(error)}) from error
+
+
+@router.post("/sync/push")
+async def product_identity_sync_push(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Shadow = dry-run senza scritture; on = push batch con ack per evento."""
+    try:
+        return await push_identity_sync(
+            db, actor=actor, transport=central_identity_gateway_action)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error), "message": "Push identità non valido."}) from error
+    except RuntimeError as error:
+        db.rollback()
+        raw_code = str(error)
+        code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) \
+            else "gateway_unavailable"
+        raise HTTPException(503, {"code": code,
+                                  "message": "Centrale identità non disponibile: eventi conservati in outbox."}) from error
+
+
+@router.post("/sync/retry-dead-letter")
+def product_identity_sync_retry_dead_letter(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Rimette esplicitamente in coda le dead-letter (conflitti esclusi)."""
+    return retry_dead_letters(db)
+
+
+def _local_device_secret(db: Session, device_id: Any) -> str:
+    """Segreto solo per il device locale: mai accoppiato a un altro device_id.
+
+    Il gateway richiede il segreto del device su cui si agisce; questo PC
+    conosce solo il proprio. Senza segreto locale l'operazione è bloccata
+    qui, senza contattare il centrale con un segreto nullo o altrui.
+    """
+    if not isinstance(device_id, str) or device_id != get_device_id(db):
+        raise HTTPException(409, {"code": "device_mismatch_local",
+            "message": "Operazione possibile solo sul dispositivo locale."})
+    secret = get_device_secret(db)
+    if not secret:
+        raise HTTPException(409, {"code": "device_secret_missing_local",
+            "message": "Segreto dispositivo locale assente: riattiva shadow/on."})
+    return secret
+
+
+async def _device_gateway(action: str, payload: dict[str, Any]) -> dict:
+    try:
+        result = await central_identity_gateway_action(action, payload)
+    except RuntimeError as error:
+        raw_code = str(error)
+        code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) \
+            else "device_operation_failed"
+        conflict = {"device_revoked", "device_owner_mismatch", "primary_device_mismatch",
+                    "primary_device_required", "primary_revoke_requires_transfer_or_confirm",
+                    "device_secret_mismatch", "device_identity_unbound_requires_manual_claim"}
+        status = 409 if code in conflict else 503 if code in {
+            "gateway_unavailable", "identity_sync_disabled", "identity_rate_limited",
+            "identity_sync_not_implemented"} or code.startswith("gateway_http_") else 422
+        raise HTTPException(status, {"code": code,
+            "message": "Operazione dispositivo identità non riuscita."}) from error
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raw_code = str((result or {}).get("code") or "")
+        code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) \
+            else "device_operation_failed"
+        raise HTTPException(409, {"code": code,
+            "message": "Operazione dispositivo identità non riuscita."})
+    return result
+
+
+@router.post("/sync/device/revoke")
+async def product_identity_sync_revoke_device(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Revoca auditata gateway; richiede conferma esplicita."""
+    _require_payload_fields(payload, {"device_id", "confirm_revoke", "confirm_revoke_primary", "reason"})
+    device_id = payload.get("device_id") or get_device_id(db)
+    if isinstance(device_id, str):
+        device_id = device_id.strip().lower()
+    if payload.get("confirm_revoke") is not True or not device_id:
+        raise HTTPException(422, {"code": "confirm_revoke_required"})
+    result = await _device_gateway("identity_revoke_device", {
+        "contract_version": "identity-sync-v1", "device_id": device_id,
+        "device_secret": _local_device_secret(db, device_id),
+        "confirm_revoke": True,
+        "confirm_revoke_primary": payload.get("confirm_revoke_primary") is True,
+        "reason": payload.get("reason"),
+    })
+    return {**result, **deactivate_primary_local(db)}
+
+
+@router.post("/sync/device/transfer-primary")
+async def product_identity_sync_transfer_primary(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Trasferimento primario auditato gateway; conferma esplicita."""
+    _require_payload_fields(payload, {"target_device_id", "confirm_primary_transfer"})
+    device_id = get_device_id(db)
+    if payload.get("confirm_primary_transfer") is not True or not device_id \
+            or not payload.get("target_device_id"):
+        raise HTTPException(422, {"code": "confirm_primary_transfer_required"})
+    result = await _device_gateway("identity_transfer_primary", {
+        "contract_version": "identity-sync-v1", "device_id": device_id,
+        "device_secret": _local_device_secret(db, device_id),
+        "target_device_id": str(payload["target_device_id"]).strip().lower(),
+        "confirm_primary_transfer": True,
+    })
+    return {**result, **deactivate_primary_local(db)}

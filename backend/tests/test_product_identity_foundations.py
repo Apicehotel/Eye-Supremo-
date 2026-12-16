@@ -751,7 +751,7 @@ def test_migration_02_rebuilds_pr1_alias_table_and_repairs_duplicate_uuids(tmp_p
 
     engine = create_engine(f"sqlite:///{database}")
     result = db_migrations.run_safe_migrations(engine)
-    assert result["applied"] == ["2026-12-13-02"]
+    assert result["applied"] == ["2026-12-13-02", "2026-12-15-01", "2026-12-15-02", "2026-12-15-03"]
     with sqlite3.connect(database) as connection:
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         uuids = [row[0] for row in connection.execute("SELECT uuid FROM products ORDER BY id")]

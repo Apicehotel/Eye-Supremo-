@@ -5,6 +5,7 @@ import { useLatestRequest } from "../hooks/useLatestRequest";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
 import { aliasValidityLabel, excludedSummaryText, identityExcludedHeading, identityModeLabel, identityStateCountLabel, identityStateLabel, identitySummaryText, identityTone, isIdentityPreview, isIdentityVisible, italianCodeLabel, safeCount, isQualifiedWouldIncludeIdentity } from "../lib/productIdentity";
 import { supabaseOnline } from "../lib/supabaseDataService";
+import { identitySyncActionAlert, identitySyncActionMessage, identitySyncActionValid, identitySyncDateLabel, identitySyncExportReason, identitySyncInvalidPayloadEvents, identitySyncLastShadowLabel, identitySyncModeLabel, identitySyncPrimaryLabel, identitySyncReferenteBasis, identitySyncReferenteDistinct, identitySyncSummaryText, identitySyncTone, identitySyncValid, type IdentitySyncStatus } from "../lib/identitySync";
 
 type Health = {
   generated_at: string;
@@ -44,6 +45,7 @@ type DataQuality = {
     with_product_id: CountShare;
     without_product_id: CountShare;
   };
+  central_identity_sync?: IdentitySyncStatus;
   product_identity_coverage?: {
     mode: string;
     economic_effect?: string;
@@ -290,14 +292,28 @@ const validityCountsText = (counts: Record<string, number> | undefined) =>
 const statusValidityCountsText = (counts: Record<string, number> | undefined) =>
   Object.entries(counts || {})
     .map(([key, count]) => {
-      const [status, validity] = key.split(/[|:]/);
+      const separator = Math.max(key.lastIndexOf("|"), key.lastIndexOf(":"));
+      const status = separator >= 0 ? key.slice(0, separator) : key;
+      const validity = separator >= 0 ? key.slice(separator + 1) : "";
       return `${identityStateLabel(status)} · ${aliasValidityLabel({ validity_state: validity })} ${number(count)}`;
     })
     .join(" · ") || "—";
 
 function when(value: string | null | undefined) {
-  return value ? new Date(value).toLocaleString("it-IT") : "Mai rilevato";
+  if (!value) return "Mai rilevato";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Data non valida" : date.toLocaleString("it-IT");
 }
+
+const syncEntityLabel = (entity: string) => ({
+  product: "Prodotto", alias: "Alias", relationship: "Relazione",
+  decision: "Decisione", config: "Configurazione", tracking: "Monitoraggio",
+  row_assertion: "Asserzione riga", unknown: "Entità sconosciuta",
+}[entity] || entity);
+const syncEntityCounts = (counts: Record<string, number> | undefined) =>
+  Object.entries(counts || {}).map(([k, v]) => `${syncEntityLabel(k)}: ${number(v)}`).join(", ") || "—";
+const syncCodeCounts = (counts: Record<string, number> | undefined) =>
+  Object.entries(counts || {}).map(([k, v]) => `${k}: ${number(v)}`).join(", ") || "—";
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -315,9 +331,13 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
   const [qualityError, setQualityError] = useState("");
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState<"json" | "csv" | "">("");
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMessage, setSyncMessage] = useState("");
+  const [syncMessageAlert, setSyncMessageAlert] = useState(false);
+  const [syncStale, setSyncStale] = useState(false);
   const requests = useLatestRequest();
 
-  async function load() {
+  async function load(clearSyncStale = false) {
     if (supabaseOnline) return;
     const request = requests.start();
     setBusy(true);
@@ -338,6 +358,11 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
       if (qualityResult.status === "fulfilled") {
         setQuality(qualityResult.value);
         setQualityError("");
+        // Stale si azzera solo con shape sync valida: una risposta incoerente
+        // non deve riabilitare le azioni.
+        if (clearSyncStale && identitySyncValid(qualityResult.value.central_identity_sync)) {
+          setSyncStale(false);
+        }
       } else {
         // Non cancellare l'ultimo report valido se il refresh fallisce.
         setQualityError(
@@ -353,10 +378,13 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
 
   async function exportQuality(format: "json" | "csv") {
     if (supabaseOnline) { setQualityError("Export qualità dati non disponibile nella versione online: usa l’app locale."); return; }
+    const exportReason = identitySyncExportReason(quality?.central_identity_sync, syncStale);
+    if (exportReason) { setQualityError(exportReason); return; }
     setExporting(format);
     setQualityError("");
     try {
-      const blob = await eyeBlob(`/data-quality/export?format=${format}`);
+      const blob = await eyeBlob(`/data-quality/export?format=${format}`,
+        { signal: AbortSignal.timeout(60_000) });
       downloadBlob(blob, `eye-supremo-qualita-dati.${format}`);
     } catch (e) {
       setQualityError(e instanceof Error ? e.message : "Export non riuscito");
@@ -365,12 +393,73 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
     }
   }
 
+  async function identitySyncAction(kind: "shadow" | "on" | "off" | "push" | "retry") {
+    if (syncBusy || busy) return;
+    if ((kind === "shadow" || kind === "off") && quality?.central_identity_sync?.mode === "on" &&
+        !window.confirm(kind === "shadow"
+          ? "Passare da on a shadow? La cattura/push si ferma; outbox resta in pausa."
+          : "Spegnere la sync identità? Outbox resta in pausa, comportamento legacy.")) return;
+    if (kind === "on" && !window.confirm(
+      "Confermi che questo è il PC primario Eye Supremo? C2 è preparatorio: " +
+      "snapshot in outbox, nessun invio finché non premi Push. Pull C3, " +
+      "resolve/merge/undo C4 e asserzioni riga C6 restano non attivi.")) return;
+    const invokingId = document.activeElement instanceof HTMLElement
+      ? document.activeElement.id : "";
+    setSyncBusy(true); setSyncMessage(""); setSyncMessageAlert(false);
+    try {
+      let result: any;
+      if (kind === "push") {
+        result = await eyeApi("/product-identity/sync/push",
+          { method: "POST", signal: AbortSignal.timeout(180_000) });
+      } else if (kind === "retry") {
+        result = await eyeApi("/product-identity/sync/retry-dead-letter",
+          { method: "POST", signal: AbortSignal.timeout(60_000) });
+      } else {
+        result = await eyeApi("/product-identity/sync/mode", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: kind, confirm_primary: kind === "on" }),
+          signal: AbortSignal.timeout(60_000),
+        });
+      }
+      const valid = identitySyncActionValid(kind, result);
+      setSyncMessage(identitySyncActionMessage(kind, result));
+      setSyncMessageAlert(identitySyncActionAlert(kind, result));
+      if (valid) {
+        await load(true);
+      } else {
+        // Risposta incoerente: non azzerare stale, azioni restano bloccate
+        // (tranne spegnimento) finché un refresh valido non lo conferma.
+        setSyncStale(true);
+        await load();
+      }
+    } catch (e) {
+      setSyncMessage(e instanceof Error && e.name === "TimeoutError"
+        ? "Operazione sync identità oltre il tempo massimo: verifica lo stato prima di riprovare."
+        : e instanceof Error ? e.message : "Operazione sync identità non riuscita");
+      setSyncMessageAlert(true);
+      setSyncStale(true);
+      await load();
+    } finally {
+      setSyncBusy(false);
+      // Ripristina il focus sul pulsante invocante (disabilitato durante
+      // l'azione); se ora è disabilitato, sul messaggio esito.
+      window.setTimeout(() => {
+        const invoking = invokingId ? document.getElementById(invokingId) : null;
+        if (invoking instanceof HTMLButtonElement && !invoking.disabled) {
+          invoking.focus();
+        } else {
+          document.getElementById("identity-sync-message")?.focus();
+        }
+      }, 0);
+    }
+  }
+
   useEffect(() => { load(); }, []);
   if (supabaseOnline) {
     return <><PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione" /><section className="panel" role="status"><Empty title="Salute dati non disponibile online" text="Diagnostica ed export leggono l’archivio locale: apri Eye Supremo sul PC locale." /></section></>;
   }
   if (error && !data) {
-    return <section className="panel" role="alert"><p>{error}</p><button className="primary-btn" onClick={load}>Riprova</button></section>;
+    return <section className="panel" role="alert"><p>{error}</p><button className="primary-btn" onClick={() => load(true)}>Riprova</button></section>;
   }
   if (!data) return <Loading />;
 
@@ -398,9 +487,33 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
     ? `Ambito conteggi identità: intero archivio locale (stesso ambito export), non pagina/filtri. ${coverageOff ? "Modalità off: anteprima diagnostica dichiarata, numeri economici legacy invariati." : coveragePreview ? coverageQualified ? "Shadow: would-include qualificato confirmed/auto_high, non applicato." : "Shadow: would-include dichiarato ma non qualificato/coerente, da verificare e non applicato." : "Modalità attiva: solo confirmed/auto_high applicati sono inclusi."}`
     : "";
 
+  const syncStatus = quality?.central_identity_sync;
+  const syncValid = identitySyncValid(syncStatus);
+  const syncExportReason = quality
+    ? identitySyncExportReason(syncStatus, syncStale) : "";
+  const syncOutbox = syncStatus?.outbox;
+  const syncCommonReason = syncBusy || busy
+    ? "Operazione o aggiornamento in corso: attendi la fine."
+    : syncStale ? "Stato potenzialmente stale: aggiorna prima di altre azioni." : "";
+  const syncPushReason = syncCommonReason ||
+    (syncStatus?.mode === "off" ? "Sync spenta: attiva shadow o on prima del push."
+      : syncStatus?.device_secret_configured === false
+        ? "Segreto dispositivo assente: riattiva shadow/on per generarlo."
+        : syncStatus?.mode === "on" && !syncStatus?.primary_confirmed
+          ? "Push disponibile solo sul PC primario confermato."
+          : !syncStatus?.device_id ? "Dispositivo locale non registrato: riattiva shadow/on." : "");
+  const syncRetryReason = syncCommonReason ||
+    (syncStatus?.mode !== "on" ? "Retry disponibile solo in modalità on."
+      : !syncStatus?.primary_confirmed
+        ? "Retry disponibile solo sul PC primario confermato."
+        : !(syncOutbox?.dead_letter) ? "Nessuna dead-letter da riprovare." : "");
+  const syncOffReason = syncBusy
+    ? "Operazione sync in corso: attendi la fine."
+    : syncStatus?.mode === "off" ? "Sync già spenta." : "";
+
   return <>
     <PageHeader title="Salute dati" subtitle="Controllo trasparente dell’archivio locale, degli import e della sincronizzazione">
-      <button className="secondary-btn" onClick={load} disabled={busy}><RefreshCw size={15} />{busy ? "Aggiornamento…" : "Aggiorna"}</button>
+      <button className="secondary-btn" onClick={() => load(true)} disabled={busy || syncBusy}><RefreshCw size={15} />{busy ? "Aggiornamento…" : "Aggiorna"}</button>
     </PageHeader>
     {error && <p className="data-quality-error" role="alert">Aggiornamento Salute dati non riuscito: mostro gli ultimi dati validi. {error}</p>}
 
@@ -418,14 +531,15 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
           <p className="health-note">
             Fotografia in sola lettura dell’archivio locale. Non corregge, non sincronizza e non invia dati all’esterno.
             {quality && <> Generata il {when(quality.generated_at)} in {number(Math.round(quality.duration_ms))} ms.</>}
-            {" "}Ambito export JSON/CSV backend: intero archivio locale, senza filtri frontend; conteggi identità aggregati sullo stesso intero ambito. Limiti dichiarati: fornitori fino a 100 ed esempi limitati/troncati segnalati, conteggi completi.
+            {" "}Export rigenera una nuova fotografia backend (può differire dal pannello se i dati cambiano nel frattempo). Ambito export JSON/CSV backend: intero archivio locale, senza filtri frontend; conteggi identità aggregati sullo stesso intero ambito. Limiti dichiarati: fornitori fino a 100 ed esempi limitati/troncati segnalati, conteggi completi.
+            {syncExportReason && <>{" "}<span id="identity-sync-export-reason">{syncExportReason}</span></>}
           </p>
         </div>
         <div className="button-row">
-          <button className="secondary-btn" disabled={!quality || Boolean(exporting)} onClick={() => exportQuality("json")}>
+          <button className="secondary-btn" disabled={!quality || Boolean(exporting) || syncBusy || Boolean(syncExportReason)} aria-describedby={syncExportReason ? "identity-sync-export-reason" : undefined} onClick={() => exportQuality("json")}>
             <Download size={15} />{exporting === "json" ? "Preparazione…" : "Export JSON"}
           </button>
-          <button className="secondary-btn" disabled={!quality || Boolean(exporting)} onClick={() => exportQuality("csv")}>
+          <button className="secondary-btn" disabled={!quality || Boolean(exporting) || syncBusy || Boolean(syncExportReason)} aria-describedby={syncExportReason ? "identity-sync-export-reason" : undefined} onClick={() => exportQuality("csv")}>
             <Download size={15} />{exporting === "csv" ? "Preparazione…" : "Export CSV"}
           </button>
         </div>
@@ -481,9 +595,138 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
             </div>
           </article>
 
+
+          <article className="panel">
+            <div className="panel-title"><h2>Sincronizzazione identità</h2>
+              <Status tone={identitySyncTone(syncStatus)}>
+                {identitySyncModeLabel(syncStatus?.mode)}{identitySyncTone(syncStatus) === "warn" ? " — da verificare" : ""}
+              </Status>
+            </div>
+            <p className="health-note">
+              {identitySyncSummaryText(syncStatus)}
+              {syncValid && syncStatus?.device_name ? ` Dispositivo: ${syncStatus.device_name}.` : ""}
+              {syncValid && syncStatus?.last_push?.at && identitySyncDateLabel(syncStatus.last_push.at)
+                ? ` Ultimo push: ${identitySyncDateLabel(syncStatus.last_push.at)}.` : ""}
+              {" "}Diagnostica generata: {when(quality.generated_at)}.
+              {syncStale ? " Stato potenzialmente stale dopo errore o risposta incoerente: aggiorna prima di altre azioni." : ""}
+            </p>
+            {syncValid ? <>
+            <dl className="health-list">
+              <div><dt>PC primario</dt><dd>{identitySyncPrimaryLabel(syncStatus)}</dd></div>
+              <div><dt>Modalità configurata</dt><dd>{syncStatus?.sync_mode_invalid ? `Invalida (modalità effettiva dichiarata: ${syncStatus.mode})` : "Valida"}</dd></div>
+              <div><dt>Verificato sul centrale il</dt><dd>{identitySyncDateLabel(syncStatus?.central_primary_verified_at) || "—"}</dd></div>
+              <div><dt>Evidenza verified centrale incoerente</dt><dd>{syncStatus?.central_primary_verified_mismatch ? "Sì — verifica primario centrale non valida" : "No"}</dd></div>
+              <div><dt>Dispositivo</dt><dd>{syncStatus?.device_name || "Non dichiarato"}</dd></div>
+              <div><dt>Segreto dispositivo locale</dt><dd>{syncStatus?.device_secret_configured ? "Configurato (valore mai mostrato)" : "Non configurato"}</dd></div>
+              <div><dt>Outbox in attesa</dt><dd>{number(syncOutbox?.pending || 0)}</dd></div>
+              <div><dt>Outbox in invio</dt><dd>{number(syncOutbox?.pushing || 0)}</dd></div>
+              <div><dt>Outbox sospesi</dt><dd>{number(syncOutbox?.suspended || 0)}</dd></div>
+              <div><dt>Outbox confermati</dt><dd>{number(syncOutbox?.acked || 0)}</dd></div>
+              <div><dt>Confermati con conflitto aperto</dt><dd>{number(syncOutbox?.acked_with_conflict || 0)}</dd></div>
+              <div><dt>Righe state ackate incoerenti</dt><dd>{number(syncOutbox?.acked_state_incoherent || 0)}</dd></div>
+              <div><dt>Base state incoerenti</dt><dd>{syncOutbox?.acked_state_incoherent_basis || "—"}</dd></div>
+              <div><dt>Conflitti</dt><dd>{number(syncOutbox?.conflict || 0)}</dd></div>
+              <div><dt>Dead-letter</dt><dd>{number(syncOutbox?.dead_letter || 0)}</dd></div>
+              <div><dt>Stato outbox sconosciuto</dt><dd>{number(syncOutbox?.unknown_status || 0)}</dd></div>
+              <div><dt>In attesa per entità</dt><dd>{syncEntityCounts(syncOutbox?.pending_by_entity)}</dd></div>
+              <div><dt>In invio per entità</dt><dd>{syncEntityCounts(syncOutbox?.pushing_by_entity)}</dd></div>
+              <div><dt>Sospesi per entità</dt><dd>{syncEntityCounts(syncOutbox?.suspended_by_entity)}</dd></div>
+              <div><dt>Conflitti per entità</dt><dd>{syncEntityCounts(syncOutbox?.conflict_by_entity)}</dd></div>
+              <div><dt>Dead-letter per entità</dt><dd>{syncEntityCounts(syncOutbox?.dead_letter_by_entity)}</dd></div>
+              <div><dt>Codici errore outbox</dt><dd>{syncCodeCounts(syncOutbox?.error_codes)}</dd></div>
+              <div><dt>Assegnati non risolti</dt><dd>{number(syncOutbox?.assigned_unresolved || 0)}</dd></div>
+              <div><dt>Counter minimo assegnato</dt><dd>{syncOutbox?.min_assigned_shipping_counter == null ? "—" : number(syncOutbox.min_assigned_shipping_counter)}</dd></div>
+              <div><dt>Esito ignoto assegnato</dt><dd>{number(syncOutbox?.unknown_outcome_assigned || 0)}</dd></div>
+              <div><dt>Conflitti recuperabili</dt><dd>{number(syncOutbox?.recoverable_conflict || 0)}</dd></div>
+              <div><dt>Recuperabili al cap tentativi</dt><dd>{number(syncOutbox?.recoverable_cap || 0)}</dd></div>
+              <div><dt>Recuperabili in backoff</dt><dd>{number(syncOutbox?.recoverable_backoff || 0)}</dd></div>
+              <div><dt>Radici barriera sospese</dt><dd>{number(syncOutbox?.barrier_root_suspended || 0)}</dd></div>
+              <div><dt>Tombstone senza payload</dt><dd>{number(syncOutbox?.tombstone_payload_missing || 0)}</dd></div>
+              <div><dt>Prodotti distinti senza referente</dt><dd>{number(identitySyncReferenteDistinct(syncStatus) || 0)}</dd></div>
+              <div><dt>Base conteggio referente</dt><dd>{identitySyncReferenteBasis(syncStatus) || "—"}</dd></div>
+              <div><dt>Eventi con payload/UUID invalido</dt><dd>{number(identitySyncInvalidPayloadEvents(syncStatus) || 0)}</dd></div>
+              <div><dt>Base payload invalidi</dt><dd>{syncOutbox?.invalid_payload_events_basis || "—"}</dd></div>
+              <div><dt>Base asserzioni riga</dt><dd>{syncStatus?.row_assertions_basis || "—"}</dd></div>
+              <div><dt>Base eventi altro dispositivo</dt><dd>{syncStatus?.device_mismatch_basis || "—"}</dd></div>
+              <div><dt>Basi legacy non risolto</dt><dd>{syncStatus ? `configurazioni: ${syncStatus.legacy_unresolved_basis.product_configs}; monitoraggio: ${syncStatus.legacy_unresolved_basis.product_tracking}; gruppi: ${syncStatus.legacy_unresolved_basis.product_groups}` : "—"}</dd></div>
+              <div><dt>In attesa più vecchio</dt><dd>{identitySyncDateLabel(syncOutbox?.oldest_pending_at) || "—"}</dd></div>
+              {syncOutbox?.oldest_pushing_at !== undefined &&
+                <div><dt>In invio più vecchio</dt><dd>{identitySyncDateLabel(syncOutbox.oldest_pushing_at) || "—"}</dd></div>}
+              <div><dt>Sospeso più vecchio</dt><dd>{identitySyncDateLabel(syncOutbox?.oldest_suspended_at) || "—"}</dd></div>
+              <div><dt>Eventi di altro dispositivo</dt><dd>{number(syncStatus?.device_mismatch_events || 0)}</dd></div>
+              <div><dt>Legacy configurazioni non risolte</dt><dd>{number(syncStatus?.legacy_unresolved?.product_configs || 0)}</dd></div>
+              <div><dt>Legacy monitoraggio non risolto</dt><dd>{number(syncStatus?.legacy_unresolved?.product_tracking || 0)}</dd></div>
+              <div><dt>Legacy gruppi totali dichiarati</dt><dd>{number(syncStatus?.legacy_unresolved?.product_groups || 0)}</dd></div>
+              <div><dt>Legacy configurazioni invalide</dt><dd>{number(syncStatus?.legacy_invalid?.product_configs || 0)}</dd></div>
+              <div><dt>Legacy monitoraggio invalido</dt><dd>{number(syncStatus?.legacy_invalid?.product_tracking || 0)}</dd></div>
+              <div><dt>Legacy gruppi invalidi</dt><dd>{number(syncStatus?.legacy_invalid?.product_groups || 0)}</dd></div>
+              <div><dt>Counter spedizione invalidi</dt><dd>{number(syncOutbox?.invalid_shipping_counter_events || 0)}</dd></div>
+              <div><dt>Counter spedizione duplicati</dt><dd>{number(syncOutbox?.duplicate_shipping_counter_events || 0)}</dd></div>
+              <div><dt>Decisioni confermate mancanti in locale</dt><dd>{number(syncStatus?.acked_decisions_missing_local || 0)}</dd></div>
+              <div><dt>Asserzioni riga sospese fino a C6</dt><dd>{number(syncStatus?.row_assertions_suspended_until_c6 || 0)}</dd></div>
+              <div><dt>Ultimo push</dt><dd>{syncStatus?.last_push
+                ? `${identitySyncDateLabel(syncStatus.last_push.at) || "data non dichiarata"} · ${syncStatus.last_push.ok ? "riuscito" : "non riuscito"}${syncStatus.last_push.code ? ` (${syncStatus.last_push.code})` : ""}`
+                : "Mai rilevato"}</dd></div>
+              <div><dt>Ultimo controllo shadow</dt><dd>{syncStatus?.last_shadow
+                ? `${identitySyncDateLabel(syncStatus.last_shadow.at) || "data non dichiarata"} · ${identitySyncLastShadowLabel(syncStatus.last_shadow)} · controllati ${syncStatus.last_shadow.events_checked}/${syncStatus.last_shadow.events} eventi · batch ${syncStatus.last_shadow.batches_completed}/${syncStatus.last_shadow.batches} · accettabili ${syncStatus.last_shadow.accepted}, duplicati ${syncStatus.last_shadow.duplicate}, conflitti ${syncStatus.last_shadow.conflict}, conflitti aperti (sottoinsieme) ${syncStatus.last_shadow.conflict_opened}, rifiutati ${syncStatus.last_shadow.rejected} · saltati limite ${syncStatus.last_shadow.skipped_limit}, sospesi ${syncStatus.last_shadow.skipped_suspended}, dipendenze ${syncStatus.last_shadow.skipped_dependency}, actor diversi ${syncStatus.last_shadow.skipped_actor_mismatch}, già ackati identici ${syncStatus.last_shadow.skipped_acked_identical} · dry-run, nessuna scrittura centrale`
+                : "Mai rilevato"}</dd></div>
+              {syncStatus?.last_shadow &&
+                <div><dt>Codici ultimo controllo shadow</dt><dd>{syncCodeCounts(syncStatus.last_shadow.codes)}</dd></div>}
+              <div><dt>Pull dal centrale applicato</dt><dd>No (C3)</dd></div>
+            </dl>
+            <p className="health-note" id="identity-sync-action-reasons">Push richiede shadow oppure on sul PC primario confermato e segreto dispositivo. Retry richiede on, primario e dead-letter. Passare a shadow/off ferma cattura e push.</p>
+            <div className="button-row" aria-busy={syncBusy} aria-describedby="identity-sync-action-reasons">
+              <span className="identity-sync-action">
+                <button id="identity-sync-shadow" className="secondary-btn" disabled={Boolean(syncCommonReason)}
+                  aria-describedby={syncCommonReason ? "identity-sync-shadow-reason" : undefined}
+                  onClick={() => identitySyncAction("shadow")}>{syncStatus?.mode === "on" ? "Passa a shadow" : "Attiva shadow"}</button>
+                {syncCommonReason && <small id="identity-sync-shadow-reason">{syncCommonReason}</small>}
+              </span>
+              <span className="identity-sync-action">
+                <button id="identity-sync-on" className="secondary-btn" disabled={Boolean(syncCommonReason)}
+                  aria-describedby={syncCommonReason ? "identity-sync-on-reason" : undefined}
+                  onClick={() => identitySyncAction("on")}>Conferma primario e attiva outbox</button>
+                {syncCommonReason && <small id="identity-sync-on-reason">{syncCommonReason}</small>}
+              </span>
+              <span className="identity-sync-action">
+                <button id="identity-sync-push" className="secondary-btn" disabled={Boolean(syncPushReason)}
+                  aria-describedby={syncPushReason ? "identity-sync-push-reason" : undefined}
+                  onClick={() => identitySyncAction("push")}>{syncStatus?.mode === "shadow" ? "Controlla shadow" : "Push identità"}</button>
+                {syncPushReason && <small id="identity-sync-push-reason">{syncPushReason}</small>}
+              </span>
+              <span className="identity-sync-action">
+                <button id="identity-sync-retry" className="secondary-btn" disabled={Boolean(syncRetryReason)}
+                  aria-describedby={syncRetryReason ? "identity-sync-retry-reason" : undefined}
+                  onClick={() => identitySyncAction("retry")}>Riprova dead-letter</button>
+                {syncRetryReason && <small id="identity-sync-retry-reason">{syncRetryReason}</small>}
+              </span>
+              <span className="identity-sync-action">
+                <button id="identity-sync-off" className="secondary-btn" disabled={Boolean(syncOffReason)}
+                  aria-describedby={syncOffReason ? "identity-sync-off-reason" : undefined}
+                  onClick={() => identitySyncAction("off")}>Spegni sync</button>
+                {syncOffReason && <small id="identity-sync-off-reason">{syncOffReason}</small>}
+              </span>
+            </div>
+            </> : <><p className="health-note" role="alert">Stato sync non dichiarato o conteggi incoerenti: azioni disabilitate finché il backend non restituisce la shape completa. Puoi comunque spegnere la sync.</p>
+            <div className="button-row"><span className="identity-sync-action">
+              <button id="identity-sync-off" className="secondary-btn" disabled={syncBusy || busy || syncStatus?.mode === "off"}
+                aria-describedby={syncBusy || busy || syncStatus?.mode === "off" ? "identity-sync-off-reason" : undefined}
+                onClick={() => identitySyncAction("off")}>Spegni sync</button>
+              {(syncBusy || busy || syncStatus?.mode === "off") && <small id="identity-sync-off-reason">{syncStatus?.mode === "off" ? "Sync già spenta." : "Operazione o aggiornamento in corso: attendi la fine."}</small>}
+            </span></div></>}
+            <p className="health-note" id="identity-sync-message" tabIndex={-1}
+              role="status" aria-live="polite">
+              {syncBusy ? "Operazione sync identità in corso…" :
+                syncMessageAlert ? "" : syncMessage}
+            </p>
+            <p className="health-note" role="alert" aria-live="assertive">
+              {!syncBusy && syncMessageAlert ? syncMessage : ""}
+            </p>
+          </article>
+
           <article className="panel">
             <div className="panel-title"><h2>Prezzi normalizzati</h2><Status tone={quality.normalized_prices.stored_missing_or_zero.rows ? "warn" : "ok"}>{percent(quality.normalized_prices.stored_present.percent_rows)} presente</Status></div>
-            <div className="table-wrap data-quality-table-wrap">
+            <div className="table-wrap data-quality-table-wrap" tabIndex={0} role="region" aria-label="Tabella Salute dati scorrevole">
               <table className="data-quality-table">
                 <thead><tr><th scope="col">Classificazione ricalcolata</th><th scope="col">Righe</th><th scope="col">Quota</th><th scope="col">Spesa assoluta</th></tr></thead>
                 <tbody>
@@ -513,7 +756,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
         <section className="dashboard-grid data-health-columns">
           <article className="panel">
             <div className="panel-title"><h2>Policy delle righe</h2><span>{number(quality.row_policies.total_rows)} righe</span></div>
-            <div className="table-wrap data-quality-table-wrap">
+            <div className="table-wrap data-quality-table-wrap" tabIndex={0} role="region" aria-label="Tabella Salute dati scorrevole">
               <table className="data-quality-table">
                 <thead><tr><th scope="col">Stato</th><th scope="col">Righe</th><th scope="col">Quota</th><th scope="col">Spesa</th><th scope="col">Revisionate</th></tr></thead>
                 <tbody>
@@ -550,7 +793,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
               {" "}{quality.suspected_duplicates.note}
             </p>
             {quality.invoices.reconciliation.examples_outside_tolerance.length > 0 && (
-              <div className="table-wrap data-quality-table-wrap">
+              <div className="table-wrap data-quality-table-wrap" tabIndex={0} role="region" aria-label="Tabella Salute dati scorrevole">
                 <table className="data-quality-table">
                   <thead><tr><th scope="col">Esempio fuori tolleranza</th><th scope="col">Data</th><th scope="col">Differenza</th></tr></thead>
                   <tbody>
@@ -571,7 +814,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
         <section className="dashboard-grid data-health-columns">
           <article className="panel">
             <div className="panel-title"><h2>Copertura per periodo</h2><span>{number(quality.coverage.by_period.length)} mesi</span></div>
-            <div className="table-wrap data-quality-table-wrap data-quality-scroll">
+            <div className="table-wrap data-quality-table-wrap data-quality-scroll" tabIndex={0} role="region" aria-label="Tabella Salute dati scorrevole">
               <table className="data-quality-table">
                 <thead><tr><th scope="col">Periodo</th><th scope="col">Fatture</th><th scope="col">Righe prodotto</th><th scope="col">Totale fatture</th><th scope="col">Spesa prodotto</th></tr></thead>
                 <tbody>
@@ -592,7 +835,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
 
           <article className="panel">
             <div className="panel-title"><h2>Destinazione hotel</h2><span>Archivio unico Apice</span></div>
-            <div className="table-wrap data-quality-table-wrap">
+            <div className="table-wrap data-quality-table-wrap" tabIndex={0} role="region" aria-label="Tabella Salute dati scorrevole">
               <table className="data-quality-table">
                 <thead><tr><th scope="col">Destinazione</th><th scope="col">Fatture</th><th scope="col">Righe prodotto</th><th scope="col">Spesa prodotto</th></tr></thead>
                 <tbody>
@@ -616,7 +859,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
             <h2>Copertura fornitori</h2>
             <span>{number(Math.min(20, quality.coverage.by_supplier.length))} di {number(quality.coverage.suppliers_total)} in pagina</span>
           </div>
-          <div className="table-wrap data-quality-table-wrap data-quality-scroll">
+          <div className="table-wrap data-quality-table-wrap data-quality-scroll" tabIndex={0} role="region" aria-label="Tabella Salute dati scorrevole">
             <table className="data-quality-table">
               <thead><tr><th scope="col">Fornitore</th><th scope="col">Fatture</th><th scope="col">Righe prodotto</th><th scope="col">Prima fattura</th><th scope="col">Ultima fattura</th><th scope="col">Spesa prodotto</th></tr></thead>
               <tbody>
