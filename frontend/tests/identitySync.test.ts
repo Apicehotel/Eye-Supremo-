@@ -35,11 +35,12 @@ const status = (over: Partial<IdentitySyncStatus> = {}): IdentitySyncStatus => (
     product_groups: "gruppi legacy totali dichiarati, base diversa" },
   row_assertions_basis: "non conteggiate: sync o identità prodotti non on",
   device_mismatch_basis: "eventi non ackati di altro device; ackati esclusi",
-  preparatory_until: "G1_C3_C4",
+  preparatory_until: "G1_C4",
   note: "Off: legacy, nessuna cattura/invio. Shadow: dry-run senza " +
-    "scritture centrali/outbox (solo last_shadow diagnostico locale). " +
-    "On C2 preparatorio: solo PC primario confermato, outbox+push; " +
-    "pull C3, risoluzione/merge/undo C4, asserzioni riga C6.",
+    "scritture centrali/outbox (solo riepiloghi diagnostici locali). " +
+    "On: PC primario confermato per push; pull C3 applica i " +
+    "change centrali con cursore e inbox, conflitti fail-closed; " +
+    "risoluzione/merge/undo C4, asserzioni riga C6.",
   activation_blocked: false,
   row_assertions_suspended_until_c6: 0,
   economic_effect: "none",
@@ -76,12 +77,14 @@ const status = (over: Partial<IdentitySyncStatus> = {}): IdentitySyncStatus => (
   },
   last_push: null,
   last_shadow: null,
-  pull_applied: false,
+  pull_applied: true,
+  pull: { cursor: 0, inbox: { applied: 0, duplicate: 0, skipped_own: 0, conflict: 0 },
+    uuid_map_entries: 0, last_pull: null },
   ...over,
 });
 const onConfirmed = (over: Partial<IdentitySyncStatus> = {}) => status({
   mode: "on", primary_confirmed: true, primary_locally_confirmed: true,
-  primary_device_id: "11111111-1111-4111-8111-111111111111", economic_effect: "push_only_no_pull_c3", ...over,
+  primary_device_id: "11111111-1111-4111-8111-111111111111", economic_effect: "push_and_pull_c3", ...over,
 });
 
 test("sync identità: off legacy e shadow dry-run senza primario", () => {
@@ -108,12 +111,12 @@ test("sync identità: on primario confermato solo locale vs verificato centrale"
   const local = onConfirmed();
   const text = identitySyncSummaryText(local);
   assert.match(text, /Primario confermato solo localmente, non ancora verificato sul centrale/);
-  assert.match(text, /Pull C3, resolve\/merge\/undo C4 e asserzioni riga C6 non attivi/);
+  assert.match(text, /Pull C3 attivo: cursore 0, inbox 0 applicati, 0 conflitti fail-closed/);
   assert.equal(identitySyncPrimaryLabel(local),
     "Confermato solo localmente, non ancora verificato sul centrale");
   assert.equal(identitySyncTone(local), "ok");
   assert.equal(identitySyncModeLabel("on"),
-    "Sync identità C2 preparatoria (solo PC primario, pull in C3)");
+    "Sync identità attiva (push primario + pull C3)");
 
   const central = onConfirmed({ central_primary_verified: true, central_primary_verified_at: recentIso(RECENT_1H) });
   assert.match(identitySyncSummaryText(central), /Primario verificato sul centrale/);
@@ -124,7 +127,7 @@ test("sync identità: on primario confermato solo locale vs verificato centrale"
 });
 
 test("sync identità: on senza primary_confirmed dichiara non confermato, non Pull C3", () => {
-  const unconfirmed = status({ mode: "on", activation_blocked: true, economic_effect: "push_only_no_pull_c3" });
+  const unconfirmed = status({ mode: "on", activation_blocked: true, economic_effect: "push_and_pull_c3" });
   const text = identitySyncSummaryText(unconfirmed);
   assert.match(text, /Attivazione bloccata: conferma PC primario richiesta/);
   assert.doesNotMatch(text, /Pull C3/);
@@ -135,7 +138,7 @@ test("sync identità: on senza primary_confirmed dichiara non confermato, non Pu
 
 test("sync identità: activation_blocked dichiarato in summary, label e tone", () => {
   // Shape reale: activation_blocked = mode on && primario non confermato.
-  const blocked = status({ mode: "on", activation_blocked: true, economic_effect: "push_only_no_pull_c3" });
+  const blocked = status({ mode: "on", activation_blocked: true, economic_effect: "push_and_pull_c3" });
   assert.match(identitySyncSummaryText(blocked),
     /Attivazione bloccata: conferma PC primario richiesta/);
   assert.doesNotMatch(identitySyncSummaryText(blocked), /Pull C3/);
@@ -189,7 +192,7 @@ test("sync identità: acked mancanti in locale dichiarati in ogni modalità", ()
   for (const s of [status({ acked_decisions_missing_local: 2 }),
                    status({ mode: "shadow", acked_decisions_missing_local: 2 }),
                    onConfirmed({ acked_decisions_missing_local: 2 }),
-                   status({ mode: "on", activation_blocked: true, economic_effect: "push_only_no_pull_c3",
+                   status({ mode: "on", activation_blocked: true, economic_effect: "push_and_pull_c3",
                             acked_decisions_missing_local: 2 })]) {
     assert.match(identitySyncSummaryText(s),
       /2 decisioni confermate sul centrale mancano in locale/);
@@ -257,6 +260,73 @@ test("action message: push reale, incompleto, bloccato e off", () => {
   }), /non confermata.*incoerente/);
 });
 
+test("action message: pull C3 on/shadow/bloccato/off e incoerenze", () => {
+  const on = identitySyncActionMessage("pull", {
+    mode: "on", dry_run: false, persisted: true, pulled: 5, pages: 1,
+    applied: 3, duplicate: 1, skipped_own: 1, conflict: 0, would_apply: 0,
+    cursor: 42, incomplete: false,
+  });
+  assert.match(on, /Pull identità: 3 applicati, 1 duplicati, 1 propri saltati, 0 conflitti/);
+  assert.match(on, /cursore a 42/);
+  assert.equal(identitySyncActionValid("pull", {
+    mode: "on", dry_run: false, persisted: true, pulled: 5, pages: 1,
+    applied: 3, duplicate: 1, skipped_own: 1, conflict: 0, would_apply: 0,
+    cursor: 42, incomplete: false,
+  }), true);
+  const shadow = identitySyncActionMessage("pull", {
+    mode: "shadow", dry_run: true, persisted: false, pulled: 4, pages: 1,
+    applied: 0, duplicate: 1, skipped_own: 0, conflict: 1, would_apply: 2,
+    incomplete: true,
+  });
+  assert.match(shadow, /Confronto pull \(shadow\): 4 change dal centrale, 2 sarebbero applicati, 1 conflitti/);
+  assert.match(shadow, /confronto parziale/);
+  assert.match(shadow, /Nessuna modifica locale/);
+  assert.equal(identitySyncActionMessage("pull", {
+    mode: "on", pulled: 0, applied: 0, blocked: true, persisted: false,
+    error_code: "device_secret_missing_local",
+  }), "Pull bloccato: device_secret_missing_local. Cursore invariato; nessun change applicato in questa pagina.");
+  assert.match(identitySyncActionMessage("pull", {
+    mode: "off", pulled: 0, applied: 0, dry_run: false, persisted: false,
+    message: "Sincronizzazione identità spenta: nessun pull.",
+  }), /spenta: nessun pull/);
+  // Esiti che non sommano a pulled: shape incoerente.
+  assert.equal(identitySyncActionValid("pull", {
+    mode: "on", dry_run: false, persisted: true, pulled: 5, pages: 1,
+    applied: 1, duplicate: 0, skipped_own: 0, conflict: 0, would_apply: 0,
+    cursor: 42, incomplete: false,
+  }), false);
+  assert.equal(identitySyncActionAlert("pull", {
+    mode: "on", dry_run: false, persisted: true, pulled: 1, pages: 1,
+    applied: 0, duplicate: 0, skipped_own: 0, conflict: 1, would_apply: 0,
+    cursor: 1, incomplete: false,
+  }), true);
+});
+
+test("status: last_pull tipizzato e coerente", () => {
+  const now = new Date().toISOString();
+  const withPull = (lastPull: unknown) => status({
+    pull: { cursor: 3, inbox: { applied: 1, duplicate: 0, skipped_own: 0, conflict: 0 },
+            uuid_map_entries: 0, last_pull: lastPull },
+  });
+  const valid = {
+    at: now, mode: "on", dry_run: false, blocked: false, error_code: null,
+    cursor: 3, applied: 2, duplicate: 1, skipped_own: 0, conflict: 0,
+    would_apply: 0, pulled: 3, pages: 1, incomplete: false,
+  };
+  assert.equal(identitySyncValid(withPull(valid)), true);
+  // pulled incoerente con gli esiti: stato invalido.
+  assert.equal(identitySyncValid(withPull({ ...valid, pulled: 99 })), false);
+  // Timestamp non reale e mode ignota: invalidi.
+  assert.equal(identitySyncValid(withPull({ ...valid, at: "2026-02-31T10:00:00Z" })), false);
+  assert.equal(identitySyncValid(withPull({ ...valid, mode: "boh" })), false);
+  // Chiave mancante o tipo sbagliato: invalidi.
+  const { pages: _pages, ...missing } = valid;
+  assert.equal(identitySyncValid(withPull(missing)), false);
+  assert.equal(identitySyncValid(withPull({ ...valid, applied: "2" })), false);
+  // Bloccato senza codice noto: invalido.
+  assert.equal(identitySyncValid(withPull({ ...valid, blocked: true, error_code: null })), false);
+});
+
 test("action message: retry rimesso in coda e bloccato", () => {
   assert.equal(identitySyncActionMessage("retry", { mode: "on", requeued: 3 }),
     "Dead-letter rimesse in coda: 3. Premi Push per inviarle.");
@@ -298,7 +368,7 @@ test("action message: cambio modalità on/shadow/off e incoerenze", () => {
 
 test("validator cross-field shape reale e tone problemi dichiarati", () => {
   assert.equal(identitySyncValid({ mode: "on", outbox: { pending: 0 } } as any), false);
-  assert.equal(identitySyncValid(onConfirmed({ pull_applied: true })), false);
+  assert.equal(identitySyncValid(onConfirmed({ pull_applied: false })), false);
   assert.equal(identitySyncValid(onConfirmed({ activation_blocked: true })), false);
   assert.equal(identitySyncValid(onConfirmed({
     outbox: { ...onConfirmed().outbox!, pending_by_entity: { product: 999 } } })), false);
@@ -807,7 +877,7 @@ test("C2 verifica c9b38b7: relationship/primario/oldest/assigned/mode_changed/de
     referente_blocked: 3, referente_blocked_distinct_products: 3 } })), false);
   const unconfirmedSame = status({ mode: "on", activation_blocked: true,
     primary_device_id: "11111111-1111-4111-8111-111111111111",
-    economic_effect: "push_only_no_pull_c3" });
+    economic_effect: "push_and_pull_c3" });
   assert.equal(identitySyncValid(unconfirmedSame), true);
   assert.equal(identitySyncTone(unconfirmedSame), "warn");
   const invalidTs = status({ outbox: { ...status().outbox,
@@ -895,7 +965,7 @@ test("C2 residui: diagnostica reale referente/assigned/min/last_shadow accettata
   // Primario stesso device ma non confermato: shape reale, warn dichiarato.
   const unconfirmed = status({ mode: "on", activation_blocked: true,
     primary_device_id: "11111111-1111-4111-8111-111111111111",
-    economic_effect: "push_only_no_pull_c3" });
+    economic_effect: "push_and_pull_c3" });
   assert.equal(identitySyncValid(unconfirmed), true);
   assert.equal(identitySyncTone(unconfirmed), "warn");
 });
@@ -1023,7 +1093,7 @@ test("sync identità: ghost mode/row/code/timestamp respinti", () => {
   assert.equal(identitySyncValid(status({ sync_mode_invalid: true, mode: "on",
     primary_confirmed: true, primary_locally_confirmed: true,
     primary_device_id: "11111111-1111-4111-8111-111111111111",
-    economic_effect: "push_only_no_pull_c3" })), false);
+    economic_effect: "push_and_pull_c3" })), false);
   assert.equal(identitySyncValid(status({
     row_assertions_suspended_until_c6: 5 })), false);
   assert.equal(identitySyncValid(status({ last_push: {

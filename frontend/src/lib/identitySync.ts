@@ -92,6 +92,12 @@ export type IdentitySyncStatus = {
     conflict_opened?: number } | null;
   last_shadow: IdentitySyncLastShadow;
   pull_applied: boolean;
+  pull: {
+    cursor: number;
+    inbox: { applied: number; duplicate: number; skipped_own: number; conflict: number };
+    uuid_map_entries: number;
+    last_pull: Record<string, unknown> | null;
+  };
   note: string;
 };
 
@@ -538,7 +544,7 @@ const STATUS_KEYS = new Set([
   "legacy_invalid", "legacy_unresolved_basis", "row_assertions_basis",
   "device_mismatch_basis", "activation_blocked", "preparatory_until",
   "row_assertions_suspended_until_c6", "economic_effect", "outbox", "last_push",
-  "last_shadow", "pull_applied", "note",
+  "last_shadow", "pull_applied", "pull", "note",
 ]);
 const OUTBOX_KEYS = new Set([
   "pending", "pushing", "suspended", "acked", "acked_with_conflict",
@@ -677,7 +683,7 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
   // Shape reale backend C2: campi obbligatori, fail-closed.
   if (status.contract_version !== "identity-sync-v1" ||
       status.device_identity_model !== "owner_actor_plus_device_secret" ||
-      status.preparatory_until !== "G1_C3_C4" || status.pull_applied !== false ||
+      status.preparatory_until !== "G1_C4" || status.pull_applied !== true ||
       !boundedText(status.note, 500) ||
       !validUuidOrNull(status.device_id) || !validUuidOrNull(status.primary_device_id) ||
       !(status.device_name === null ||
@@ -702,7 +708,7 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
   if (status.central_primary_verified && !status.primary_confirmed) return false;
   if (status.sync_mode_invalid && status.mode !== "off") return false;
   if (status.mode !== "on" && status.row_assertions_suspended_until_c6 !== 0) return false;
-  if (status.economic_effect !== (status.mode === "on" ? "push_only_no_pull_c3" : "none")) return false;
+  if (status.economic_effect !== (status.mode === "on" ? "push_and_pull_c3" : "none")) return false;
   // Basi dichiarate: tipi e cap, mai oggetti/numeri spacciati per testo.
   if (!boundedText(status.row_assertions_basis, 300) ||
       !boundedText(status.device_mismatch_basis, 300) ||
@@ -713,6 +719,30 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
         boundedText(status.legacy_unresolved_basis?.[k], 300))) return false;
   const o = status.outbox;
   if (!plain(o) || !exactKeys(o, OUTBOX_KEYS)) return false;
+  const pl = status.pull;
+  if (!plain(pl) || !exactKeys(pl, new Set(["cursor", "inbox", "uuid_map_entries", "last_pull"]))) return false;
+  if (count(pl.cursor) === null || count(pl.uuid_map_entries) === null) return false;
+  if (!plain(pl.inbox) || !exactKeys(pl.inbox, new Set(["applied", "duplicate", "skipped_own", "conflict"])) ||
+      !Object.values(pl.inbox).every((v) => count(v) !== null)) return false;
+  if (!(pl.last_pull === null || (plain(pl.last_pull) && (() => {
+      // last_pull validato per tipi e coerenza, non solo per chiavi:
+      // timestamp reale, mode nota, booleani/count/cursore tipizzati,
+      // codice noto se presente, esiti che sommano a pulled.
+      const lp = pl.last_pull as Record<string, unknown>;
+      if (!exactKeys(lp, new Set(["at", "mode", "dry_run", "blocked", "error_code", "cursor", "applied", "duplicate", "skipped_own", "conflict", "would_apply", "pulled", "pages", "incomplete"]))) return false;
+      if (dateMs(lp.at) === null || !["off", "shadow", "on"].includes(lp.mode as string)) return false;
+      if (!["dry_run", "blocked", "incomplete"].every((k) => lp[k] === null || typeof lp[k] === "boolean")) return false;
+      if (!(lp.error_code === null || knownCode(lp.error_code))) return false;
+      if (lp.blocked === true && !knownCode(lp.error_code)) return false;
+      const counts = ["cursor", "applied", "duplicate", "skipped_own", "conflict", "would_apply", "pulled", "pages"];
+      if (!counts.every((k) => lp[k] === null || count(lp[k]) !== null)) return false;
+      const outcomes = ["applied", "duplicate", "skipped_own", "conflict", "would_apply"];
+      if (lp.pulled !== null && outcomes.every((k) => lp[k] !== null) &&
+          outcomes.reduce((sum, k) => sum + (lp[k] as number), 0) !== lp.pulled) return false;
+      if (lp.pulled !== null && lp.pages !== null &&
+          ((lp.pulled as number) > 0 && lp.pages === 0)) return false;
+      return true;
+    })()))) return false;
   if (count(o.unknown_status) === null) return false;
   const values = [o.pending, o.pushing, o.suspended, o.acked, o.acked_with_conflict,
     o.conflict, o.dead_letter].map(count);
@@ -807,7 +837,7 @@ export function identitySyncModeLabel(mode?: string | null): string {
   return ({
     off: "Sync identità spenta (legacy)",
     shadow: "Sync identità shadow (dry-run, nessuna scrittura)",
-    on: "Sync identità C2 preparatoria (solo PC primario, pull in C3)",
+    on: "Sync identità attiva (push primario + pull C3)",
   } as Record<string, string>)[mode || ""] || "Sync identità: modalità non dichiarata";
 }
 
@@ -864,6 +894,9 @@ export function identitySyncWarningReasons(status?: IdentitySyncStatus | null): 
     reasons.push("segreto dispositivo assente: push e controllo shadow bloccati");
   }
   if ((o.conflict ?? 0) > 0) reasons.push(`${o.conflict} conflitti outbox`);
+  if ((status!.pull?.inbox?.conflict ?? 0) > 0) {
+    reasons.push(`${status!.pull.inbox.conflict} conflitti pull fail-closed (risoluzione C4)`);
+  }
   if ((o.dead_letter ?? 0) > 0) reasons.push(`${o.dead_letter} dead-letter`);
   if ((o.acked_with_conflict ?? 0) > 0) {
     reasons.push(`${o.acked_with_conflict} accettati con conflitto aperto`);
@@ -1020,7 +1053,7 @@ export function identitySyncSummaryText(status?: IdentitySyncStatus | null): str
   const primaryNote = status.central_primary_verified
     ? "Primario verificato sul centrale."
     : "Primario confermato solo localmente, non ancora verificato sul centrale.";
-  return `${base} ${primaryNote} Pull C3, resolve/merge/undo C4 e asserzioni riga C6 non attivi.${extraNote}${reasonsNote}`;
+  return `${base} ${primaryNote} Pull C3 attivo: cursore ${status.pull.cursor}, inbox ${status.pull.inbox.applied} applicati, ${status.pull.inbox.conflict} conflitti fail-closed. Resolve/merge/undo C4 e asserzioni riga C6 non attivi.${extraNote}${reasonsNote}`;
 }
 
 export function identitySyncTone(status?: IdentitySyncStatus | null): "ok" | "warn" | "neutral" {
@@ -1030,7 +1063,7 @@ export function identitySyncTone(status?: IdentitySyncStatus | null): "ok" | "wa
 }
 
 // --- Risposte azione: validator fail-closed per kind -----------------------
-const ACTION_KINDS = new Set(["push", "retry", "on", "shadow", "off"]);
+const ACTION_KINDS = new Set(["push", "retry", "pull", "on", "shadow", "off"]);
 const ACTION_COUNTS = [
   "pushed", "events", "events_checked", "batches", "batches_completed",
   "accepted", "duplicate", "conflict", "conflict_opened", "rejected",
@@ -1039,6 +1072,9 @@ const ACTION_COUNTS = [
   "dependency_repaired", "unknown_outcome_blocked", "remaining_pending",
   "requeued", "snapshot_events_enqueued_or_present", "snapshot_stale_cancelled",
   "barrier_escape_root_only",
+  // Esiti pull C3.
+  "applied", "pulled", "pages", "cursor", "central_seq", "would_apply",
+  "skipped_own",
 ];
 const ACTION_BOOLEANS = ["dry_run", "persisted", "blocked", "has_more",
   "incomplete", "primary_confirmed", "activation_blocked"];
@@ -1191,7 +1227,7 @@ export function identitySyncActionValid(kind: string, result: unknown): boolean 
     if (numeric.some((k) => o[k] !== undefined && count(o[k]) === null)) return false;
   }
 
-  if (kind === "push" || kind === "retry") {
+  if (kind === "push" || kind === "retry" || kind === "pull") {
     if (r.previous_mode !== undefined) return false;
   } else if (r.previous_mode === undefined || r.error_code !== undefined) {
     return false;
@@ -1255,6 +1291,43 @@ export function identitySyncActionValid(kind: string, result: unknown): boolean 
       r.primary_confirmed !== false;
   }
 
+  if (kind === "pull") {
+    // Backend pull C3: off = nessun contatto; bloccato pre-lettura =
+    // solo conteggi zero e codice noto; summary shadow/on = esiti che
+    // sommano esattamente a pulled, pagine coerenti col totale.
+    if (r.mode === undefined || r.codes !== undefined ||
+        r.reason !== undefined) return false;
+    if (r.mode === "off") {
+      return r.blocked !== true && r.error_code === undefined &&
+        (r.pulled === undefined || r.pulled === 0) &&
+        (r.applied === undefined || r.applied === 0);
+    }
+    if (r.blocked === true) {
+      if (!knownCode(r.error_code)) return false;
+      if (r.pages === undefined) {
+        // Bloccato prima della lettura (dispositivo/segreto locale).
+        return r.pulled === 0 && r.applied === 0 && r.persisted === false;
+      }
+      return r.incomplete === true;
+    }
+    if (r.error_code !== undefined) return false;
+    const outcomes = ["applied", "duplicate", "skipped_own", "conflict",
+      "would_apply"].reduce((sum, k) => sum + (count(r[k]) ?? -1), 0);
+    if (count(r.pulled) === null || count(r.pages) === null ||
+        outcomes !== r.pulled) return false;
+    if ((r.pulled as number) > 0 && (r.pages as number) === 0) return false;
+    if (r.mode === "shadow") {
+      return r.dry_run === true && r.persisted === false &&
+        (r.applied === undefined || r.applied === 0);
+    }
+    if (r.mode === "on") {
+      return r.dry_run === false && r.persisted === true &&
+        (r.would_apply === undefined || r.would_apply === 0) &&
+        count(r.cursor) !== null;
+    }
+    return false;
+  }
+
   // Cambio modalità: mode deve coincidere con la richiesta.
   if (r.codes !== undefined ||
       ACTION_COUNTS.some((k) => !["snapshot_events_enqueued_or_present",
@@ -1276,6 +1349,7 @@ export function identitySyncActionAlert(kind: string, result: unknown): boolean 
   if (!identitySyncActionValid(kind, result)) return true;
   const r = result as Record<string, unknown>;
   return r.blocked === true || r.incomplete === true ||
+    (kind === "pull" && (count(r.conflict) ?? 0) > 0) ||
     (kind === "push" && (r.mode === "shadow" || r.dry_run === true) &&
      ((count(r.skipped_limit) ?? 0) > 0 || (count(r.conflict) ?? 0) > 0 ||
       (count(r.conflict_opened) ?? 0) > 0 || (count(r.rejected) ?? 0) > 0)) ||
@@ -1368,6 +1442,26 @@ export function identitySyncActionMessage(kind: string, result: any): string {
       `${n(r.skipped_limit) ? `; closure oltre limite batch deferite: ${n(r.skipped_limit)}` : ""}` +
       `${n(r.barrier_escape_root_only) ? `; radici barriera escape: ${n(r.barrier_escape_root_only)}` : ""}.` +
       partialNote + diagnosticsNote;
+  }
+  if (kind === "pull") {
+    if (r.mode === "off") {
+      return "Sync identità spenta: nessun pull, nessun contatto col centrale." + diagnosticsNote;
+    }
+    if (r.blocked === true) {
+      return `Pull bloccato: ${safeCode(r.error_code, "centrale non disponibile")}. ` +
+        `Cursore invariato; nessun change applicato in questa pagina.${diagnosticsNote}`;
+    }
+    if (r.mode === "shadow") {
+      return `Confronto pull (shadow): ${n(r.pulled)} change dal centrale, ` +
+        `${n(r.would_apply)} sarebbero applicati, ${n(r.conflict)} conflitti, ` +
+        `${n(r.duplicate)} duplicati, ${n(r.skipped_own)} propri` +
+        `${r.incomplete === true ? "; confronto parziale (altre pagine disponibili)" : ""}. ` +
+        `Nessuna modifica locale, cursore invariato.${diagnosticsNote}`;
+    }
+    return `Pull identità: ${n(r.applied)} applicati, ${n(r.duplicate)} duplicati, ` +
+      `${n(r.skipped_own)} propri saltati, ${n(r.conflict)} conflitti fail-closed (risoluzione C4); ` +
+      `cursore a ${n(r.cursor)}${r.incomplete === true ? "; pull incompleto, altre pagine restano da leggere" : ""}.` +
+      diagnosticsNote;
   }
   if (kind === "retry") {
     return (r.blocked === true

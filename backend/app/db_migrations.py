@@ -34,6 +34,8 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-15-02", "CENTRAL_IDENTITY_SYNC_C2"),
     # Riverifica C2: ultimo payload ackato per tombstone/downgrade snapshot.
     ("2026-12-15-03", "CENTRAL_IDENTITY_SYNC_C2"),
+    # C3: inbox pull + mappa UUID (additivo, nessuna applicazione se off).
+    ("2026-12-16-01", "CENTRAL_IDENTITY_SYNC_C3"),
 )
 
 _NORMALIZED_PRICE_COLUMNS = {
@@ -525,6 +527,54 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
     return counts
 
 
+def _central_identity_sync_c3(connection: sqlite3.Connection) -> dict[str, int]:
+    """Tabelle inbox pull e mappa UUID C3; ripetibile, solo additivo."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_inbox (
+            id INTEGER PRIMARY KEY,
+            event_uuid VARCHAR(36) NOT NULL UNIQUE,
+            central_seq INTEGER NOT NULL UNIQUE,
+            entity_type VARCHAR(30) NOT NULL,
+            entity_uuid VARCHAR(36) NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0,
+            change_type VARCHAR(30) NOT NULL,
+            payload_json TEXT NOT NULL,
+            actor VARCHAR(120),
+            device_id VARCHAR(36),
+            status VARCHAR(24) NOT NULL DEFAULT 'applied',
+            error_code VARCHAR(120),
+            received_at DATETIME,
+            applied_at DATETIME
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_uuid_map (
+            id INTEGER PRIMARY KEY,
+            local_uuid VARCHAR(36) NOT NULL,
+            central_uuid VARCHAR(36) NOT NULL,
+            device_id VARCHAR(36),
+            reason VARCHAR(40) NOT NULL DEFAULT 'human_merge',
+            decided_by VARCHAR(120),
+            created_at DATETIME,
+            CONSTRAINT uq_identity_uuid_map_local_device UNIQUE (local_uuid, device_id)
+        )
+        """
+    )
+    for name, table, columns, unique in (
+        ("ix_identity_inbox_event_uuid", "identity_inbox", ("event_uuid",), True),
+        ("ix_identity_inbox_central_seq", "identity_inbox", ("central_seq",), True),
+        ("ix_identity_inbox_status", "identity_inbox", ("status",), False),
+        ("ix_identity_inbox_entity", "identity_inbox", ("entity_type", "entity_uuid"), False),
+        ("ix_identity_uuid_map_local", "identity_uuid_map", ("local_uuid",), False),
+        ("ix_identity_uuid_map_central", "identity_uuid_map", ("central_uuid",), False),
+    ):
+        _create_index(connection, name, table, columns, unique)
+    return {"identity_inbox": 1, "identity_uuid_map": 1}
+
+
 def _central_identity_sync_c2(connection: sqlite3.Connection) -> dict[str, int]:
     """Tabelle outbox/stato C2 e flag sync default off; ripetibile."""
     connection.execute(
@@ -680,6 +730,9 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
                     connection.execute(sql)
             elif version == "2026-11-09-01":
                 log.info("Migrazione %s: ricalcolate %s righe", version, _recompute_normalized_prices(connection))
+            elif version == "2026-12-16-01":
+                counts = _central_identity_sync_c3(connection)
+                log.info("Migrazione %s: inbox/mappa sync identità C3 %s", version, counts)
             elif version in {"2026-12-15-01", "2026-12-15-02", "2026-12-15-03"}:
                 fk_before = set(connection.execute("PRAGMA foreign_key_check").fetchall())
                 counts = _central_identity_sync_c2(connection)

@@ -320,7 +320,7 @@ def test_supplier_key_weak_name_and_data_quality_block(db):
     report = build_data_quality_report(db)
     block = report["central_identity_sync"]
     assert block["mode"] == "on" and block["outbox"]["pending"] == 7
-    assert block["pull_applied"] is False
+    assert block["pull_applied"] is True
     csv_text = data_quality_csv(report)
     assert "central_identity_sync" in csv_text and "outbox_pending" in csv_text
 

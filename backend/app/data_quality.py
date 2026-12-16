@@ -1187,7 +1187,7 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         and activation_raw == (sync_mode == "on" and not primary_confirmed)) else None
     economic_raw = sync_identity.get("economic_effect")
     economic_effect = economic_raw if sync_mode is not None and economic_raw == (
-        "push_only_no_pull_c3" if sync_mode == "on" else "none") else None
+        "push_and_pull_c3" if sync_mode == "on" else "none") else None
 
     outbox_metrics = ("pending", "pushing", "suspended", "acked",
                       "acked_with_conflict", "acked_state_incoherent",
@@ -1368,12 +1368,23 @@ def data_quality_csv(report: dict[str, Any]) -> str:
     add("central_identity_sync", "economic_effect", "", economic_effect)
     preparatory = sync_identity.get("preparatory_until")
     add("central_identity_sync", "preparatory_until", "",
-        preparatory if preparatory == "G1_C3_C4" else None)
+        preparatory if preparatory == "G1_C4" else None)
     pull_applied = sync_identity.get("pull_applied")
     add("central_identity_sync", "pull_applied", "",
-        False if pull_applied is False else None,
-        note="C2: pull C3 non applicato" if pull_applied is False
+        True if pull_applied is True else None,
+        note="C3: pull applicato con cursore e inbox" if pull_applied is True
         else "dato incoerente/mancante pull_applied, non zero")
+    pull_block = sync_identity.get("pull")
+    pull_inbox = pull_block.get("inbox") if isinstance(pull_block, dict) else None
+    add("central_identity_sync", "pull_cursor", "",
+        _csv_count(pull_block.get("cursor")) if isinstance(pull_block, dict) else None)
+    for metric in ("applied", "duplicate", "skipped_own", "conflict"):
+        add("central_identity_sync", "pull_inbox", metric,
+            _csv_count(pull_inbox.get(metric)) if isinstance(pull_inbox, dict) else None,
+            note="change centrali registrati in inbox C3; conflict = fail-closed, risoluzione C4"
+            if metric == "conflict" else None)
+    add("central_identity_sync", "uuid_map_entries", "",
+        _csv_count(pull_block.get("uuid_map_entries")) if isinstance(pull_block, dict) else None)
     add("central_identity_sync", "note", "",
         _csv_bounded_text(sync_identity.get("note"), 500))
     for metric in outbox_metrics:

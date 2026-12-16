@@ -4635,3 +4635,111 @@ export async function applyIdentityPush(
       ? { duplicate_candidates_truncated: true } : {}),
   };
 }
+
+// ---------------------------------------------------------------------------
+// C3: pull incrementale e snapshot dal change log centrale.
+//
+// Lettura autenticata come le altre azioni identità: sessione valida
+// (controllata in index.ts) + dispositivo registrato, non revocato, con
+// segreto corrispondente e owner = actor della sessione. Nessuna
+// scrittura oltre a last_pull_at del dispositivo. Paginazione dichiarata:
+// max 500 change per risposta, next_since/has_more sempre presenti;
+// snapshot dichiara snapshot_seq (max seq al momento della lettura) e le
+// pagine successive restano ancorate a quel tetto.
+
+export type IdentityPullResponse = {
+  ok: boolean; code: string; contract_version: string;
+  server_contract_versions: string[]; persisted: false;
+  changes: Record<string, unknown>[]; next_since: number; has_more: boolean;
+  snapshot_seq?: number;
+};
+
+const PULL_MAX_LIMIT = 500;
+
+export async function pullIdentityChanges(
+  sql: Sql, body: unknown, actor: string, snapshot = false,
+): Promise<IdentityPullResponse> {
+  const base: IdentityPullResponse = {
+    ok: false, code: "pull_invalid", contract_version: IDENTITY_SYNC_CONTRACT,
+    server_contract_versions: [IDENTITY_SYNC_CONTRACT], persisted: false,
+    changes: [], next_since: 0, has_more: false,
+  };
+  const owner = canonicalActor(actor) ?? "";
+  if (!isRecord(body) || !boundedStructure(body, 6, 512) ||
+      Object.keys(body).some((key) => !["contract_version", "device_id",
+        "device_secret", "since_seq", "limit", "snapshot_seq",
+        "action", "username", "pin"].includes(key)) ||
+      body.contract_version !== IDENTITY_SYNC_CONTRACT ||
+      !isUuid(body.device_id) || !owner ||
+      !isInt(body.since_seq, 0, 9007199254740991) ||
+      (body.limit !== undefined && !isInt(body.limit, 1, PULL_MAX_LIMIT)) ||
+      (body.snapshot_seq !== undefined &&
+        !isInt(body.snapshot_seq, 0, 9007199254740991)) ||
+      // Tetto snapshot incoerente col punto di partenza: mai pagine
+      // ancorate a un snapshot_seq minore del since richiesto.
+      (!snapshot && body.snapshot_seq !== undefined) ||
+      (snapshot && body.snapshot_seq !== undefined &&
+        isInt(body.since_seq, 0, 9007199254740991) &&
+        Number(body.snapshot_seq) < Number(body.since_seq))) {
+    return { ...base, code: "pull_request_invalid" };
+  }
+  const deviceId = String(body.device_id).toLowerCase();
+  const since = Number(body.since_seq);
+  const rawLimit: unknown = body.limit;
+  const limit = rawLimit === undefined ? PULL_MAX_LIMIT : Number(rawLimit);
+  const secretHash = await deviceSecretHash(body);
+  if (!secretHash) return { ...base, code: "device_secret_required", next_since: since };
+  const run = async (tx: Sql): Promise<IdentityPullResponse> => {
+    await tx.unsafe("set local statement_timeout = '15s'");
+    await tx.unsafe("set local lock_timeout = '5s'");
+    const device = (await tx`
+      select device_id, revoked_at, owner_actor, device_secret_hash
+      from eye_supremo.eye_identity_devices where device_id = ${deviceId}
+      limit 1`)[0];
+    if (!device) return { ...base, code: "device_not_registered", next_since: since };
+    if (device.revoked_at) return { ...base, code: "device_revoked", next_since: since };
+    if (device.owner_actor !== owner) {
+      return { ...base, code: "device_owner_mismatch", next_since: since };
+    }
+    if (!secretMatches(device.device_secret_hash, secretHash)) {
+      return { ...base, code: "device_secret_mismatch", next_since: since };
+    }
+    let ceiling: number;
+    if (snapshot && body.snapshot_seq === undefined) {
+      ceiling = Number((await tx`
+        select coalesce(max(seq), 0)::bigint as max_seq
+        from eye_supremo.eye_identity_changes`)[0]?.max_seq ?? 0);
+    } else if (snapshot) {
+      ceiling = Number(body.snapshot_seq);
+    } else {
+      ceiling = Number.MAX_SAFE_INTEGER;
+    }
+    const rows = await tx`
+      select seq, event_uuid, entity_type, entity_uuid, revision,
+             change_type, payload, actor, device_id, base_revision
+      from eye_supremo.eye_identity_changes
+      where seq > ${since} and seq <= ${ceiling}
+      order by seq asc limit ${limit + 1}`;
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const changes = page.map((row: Record<string, unknown>) => ({
+      seq: Number(row.seq), event_uuid: String(row.event_uuid).toLowerCase(),
+      entity_type: String(row.entity_type),
+      entity_uuid: String(row.entity_uuid).toLowerCase(),
+      revision: Number(row.revision), change_type: String(row.change_type),
+      payload: row.payload, actor: row.actor ?? null,
+      device_id: row.device_id ? String(row.device_id).toLowerCase() : null,
+      base_revision: row.base_revision == null ? null : Number(row.base_revision),
+    }));
+    const nextSince = changes.length ? changes[changes.length - 1].seq : since;
+    await tx`
+      update eye_supremo.eye_identity_devices
+      set last_pull_at = now() where device_id = ${deviceId}`;
+    return {
+      ...base, ok: true, code: snapshot ? "snapshot_ok" : "pull_ok",
+      changes, next_since: nextSince, has_more: hasMore,
+      ...(snapshot ? { snapshot_seq: ceiling } : {}),
+    };
+  };
+  return await beginIdentityTransaction(sql, run);
+}

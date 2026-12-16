@@ -393,22 +393,28 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
     }
   }
 
-  async function identitySyncAction(kind: "shadow" | "on" | "off" | "push" | "retry") {
+  async function identitySyncAction(kind: "shadow" | "on" | "off" | "push" | "retry" | "pull") {
     if (syncBusy || busy) return;
     if ((kind === "shadow" || kind === "off") && quality?.central_identity_sync?.mode === "on" &&
         !window.confirm(kind === "shadow"
           ? "Passare da on a shadow? La cattura/push si ferma; outbox resta in pausa."
           : "Spegnere la sync identità? Outbox resta in pausa, comportamento legacy.")) return;
     if (kind === "on" && !window.confirm(
-      "Confermi che questo è il PC primario Eye Supremo? C2 è preparatorio: " +
-      "snapshot in outbox, nessun invio finché non premi Push. Pull C3, " +
-      "resolve/merge/undo C4 e asserzioni riga C6 restano non attivi.")) return;
+      "Confermi che questo è il PC primario Eye Supremo? Snapshot in outbox, " +
+      "nessun invio finché non premi Push; il Pull C3 applica i change " +
+      "centrali solo quando lo premi. Resolve/merge/undo C4 e asserzioni " +
+      "riga C6 restano non attivi.")) return;
     const invokingId = document.activeElement instanceof HTMLElement
       ? document.activeElement.id : "";
     setSyncBusy(true); setSyncMessage(""); setSyncMessageAlert(false);
     try {
       let result: any;
-      if (kind === "push") {
+      if (kind === "pull") {
+        result = await eyeApi("/product-identity/sync/pull", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+          signal: AbortSignal.timeout(180_000) });
+      } else if (kind === "push") {
         result = await eyeApi("/product-identity/sync/push",
           { method: "POST", signal: AbortSignal.timeout(180_000) });
       } else if (kind === "retry") {
@@ -507,6 +513,11 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
       : !syncStatus?.primary_confirmed
         ? "Retry disponibile solo sul PC primario confermato."
         : !(syncOutbox?.dead_letter) ? "Nessuna dead-letter da riprovare." : "");
+  const syncPullReason = syncCommonReason ||
+    (syncStatus?.mode === "off" ? "Sync spenta: attiva shadow o on prima del pull."
+      : syncStatus?.device_secret_configured === false
+        ? "Segreto dispositivo assente: riattiva shadow/on per generarlo."
+        : !syncStatus?.device_id ? "Dispositivo locale non registrato: riattiva shadow/on." : "");
   const syncOffReason = syncBusy
     ? "Operazione sync in corso: attendi la fine."
     : syncStatus?.mode === "off" ? "Sync già spenta." : "";
@@ -672,9 +683,14 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
                 : "Mai rilevato"}</dd></div>
               {syncStatus?.last_shadow &&
                 <div><dt>Codici ultimo controllo shadow</dt><dd>{syncCodeCounts(syncStatus.last_shadow.codes)}</dd></div>}
-              <div><dt>Pull dal centrale applicato</dt><dd>No (C3)</dd></div>
+              <div><dt>Cursore pull C3</dt><dd>{number(syncStatus?.pull?.cursor || 0)}</dd></div>
+              <div><dt>Inbox pull (applicati/duplicati/propri/conflitti)</dt><dd>{number(syncStatus?.pull?.inbox?.applied || 0)} / {number(syncStatus?.pull?.inbox?.duplicate || 0)} / {number(syncStatus?.pull?.inbox?.skipped_own || 0)} / {number(syncStatus?.pull?.inbox?.conflict || 0)}</dd></div>
+              <div><dt>Mappa UUID pull</dt><dd>{number(syncStatus?.pull?.uuid_map_entries || 0)} voci</dd></div>
+              <div><dt>Ultimo pull</dt><dd>{syncStatus?.pull?.last_pull
+                ? `${identitySyncDateLabel(syncStatus.pull.last_pull.at as string) || "data non dichiarata"} · ${syncStatus.pull.last_pull.mode} · letti ${number((syncStatus.pull.last_pull.pulled as number) || 0)}, applicati ${number((syncStatus.pull.last_pull.applied as number) || 0)}, conflitti ${number((syncStatus.pull.last_pull.conflict as number) || 0)}${syncStatus.pull.last_pull.incomplete ? " · incompleto" : ""}${syncStatus.pull.last_pull.blocked ? ` · bloccato (${syncStatus.pull.last_pull.error_code || "codice non dichiarato"})` : ""}`
+                : "Mai rilevato"}</dd></div>
             </dl>
-            <p className="health-note" id="identity-sync-action-reasons">Push richiede shadow oppure on sul PC primario confermato e segreto dispositivo. Retry richiede on, primario e dead-letter. Passare a shadow/off ferma cattura e push.</p>
+            <p className="health-note" id="identity-sync-action-reasons">Push richiede shadow oppure on sul PC primario confermato e segreto dispositivo. Pull richiede shadow (solo confronto) oppure on (applica e avanza il cursore) e segreto dispositivo. Retry richiede on, primario e dead-letter. Passare a shadow/off ferma cattura e push.</p>
             <div className="button-row" aria-busy={syncBusy} aria-describedby="identity-sync-action-reasons">
               <span className="identity-sync-action">
                 <button id="identity-sync-shadow" className="secondary-btn" disabled={Boolean(syncCommonReason)}
@@ -693,6 +709,12 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
                   aria-describedby={syncPushReason ? "identity-sync-push-reason" : undefined}
                   onClick={() => identitySyncAction("push")}>{syncStatus?.mode === "shadow" ? "Controlla shadow" : "Push identità"}</button>
                 {syncPushReason && <small id="identity-sync-push-reason">{syncPushReason}</small>}
+              </span>
+              <span className="identity-sync-action">
+                <button id="identity-sync-pull" className="secondary-btn" disabled={Boolean(syncPullReason)}
+                  aria-describedby={syncPullReason ? "identity-sync-pull-reason" : undefined}
+                  onClick={() => identitySyncAction("pull")}>{syncStatus?.mode === "shadow" ? "Confronta pull" : "Pull dal centrale"}</button>
+                {syncPullReason && <small id="identity-sync-pull-reason">{syncPullReason}</small>}
               </span>
               <span className="identity-sync-action">
                 <button id="identity-sync-retry" className="secondary-btn" disabled={Boolean(syncRetryReason)}

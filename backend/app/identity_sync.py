@@ -706,7 +706,7 @@ def primary_status(db: Session) -> dict[str, Any]:
         "central_primary_verified_mismatch": bool(
             verified_evidence and not central_verified),
         "central_primary_verified_at": verified_at if central_verified else None,
-        "preparatory_until": "G1_C3_C4",
+        "preparatory_until": "G1_C4",
     }
 
 
@@ -6458,6 +6458,17 @@ def retry_dead_letters(db: Session) -> dict[str, Any]:
         return _retry_dead_letters_locked(db)
 
 
+def _pull_diagnostics_block(db: Session) -> dict[str, Any]:
+    """Blocco pull C3 per la diagnostica: import pigro (niente cicli)."""
+    try:
+        from .identity_pull import pull_diagnostics
+        return pull_diagnostics(db)
+    except Exception:  # noqa: BLE001 - diagnostica mai crasha su tabelle C3 assenti
+        return {"cursor": 0, "inbox": {"applied": 0, "duplicate": 0,
+                                        "skipped_own": 0, "conflict": 0},
+                "uuid_map_entries": 0, "last_pull": None}
+
+
 def sync_diagnostics(db: Session) -> dict[str, Any]:
     """Diagnostica Salute dati: sola lettura, nessun device creato."""
     mode = get_sync_mode(db)
@@ -6856,7 +6867,7 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
             "primary_device_id": primary["primary_device_id"],
             "activation_blocked": mode == "on" and not primary["primary_confirmed"],
             "preparatory_until": primary["preparatory_until"],
-            "economic_effect": "none" if mode != "on" else "push_only_no_pull_c3",
+            "economic_effect": "none" if mode != "on" else "push_and_pull_c3",
             "outbox": {
                 "pending": counts.get("pending", 0),
                 "pushing": counts.get("pushing", 0),
@@ -6910,10 +6921,12 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
             "row_assertions_suspended_until_c6": row_assertions_suspended,
             "last_push": last_push,
             "last_shadow": last_shadow,
-            "pull_applied": False,
+            "pull_applied": True,
+            "pull": _pull_diagnostics_block(db),
             "note": ("Off: legacy, nessuna cattura/invio. Shadow: dry-run senza "
-                     "scritture centrali/outbox (solo last_shadow diagnostico locale). "
-                     "On C2 preparatorio: solo PC primario confermato, outbox+push; "
-                     "pull C3, risoluzione/merge/undo C4, asserzioni riga C6."),
+                     "scritture centrali/outbox (solo riepiloghi diagnostici locali). "
+                     "On: PC primario confermato per push; pull C3 applica i "
+                     "change centrali con cursore e inbox, conflitti fail-closed; "
+                     "risoluzione/merge/undo C4, asserzioni riga C6."),
         }
     }
