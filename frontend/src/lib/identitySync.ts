@@ -98,6 +98,11 @@ export type IdentitySyncStatus = {
     uuid_map_entries: number;
     last_pull: Record<string, unknown> | null;
   };
+  conflicts: {
+    open: number; proposed: number; resolved: number; dismissed: number;
+    by_type: Record<string, number>;
+    last_fetch: Record<string, unknown> | null;
+  };
   note: string;
 };
 
@@ -544,7 +549,7 @@ const STATUS_KEYS = new Set([
   "legacy_invalid", "legacy_unresolved_basis", "row_assertions_basis",
   "device_mismatch_basis", "activation_blocked", "preparatory_until",
   "row_assertions_suspended_until_c6", "economic_effect", "outbox", "last_push",
-  "last_shadow", "pull_applied", "pull", "note",
+  "last_shadow", "pull_applied", "pull", "conflicts", "note",
 ]);
 const OUTBOX_KEYS = new Set([
   "pending", "pushing", "suspended", "acked", "acked_with_conflict",
@@ -677,13 +682,210 @@ const lastShadowValid = (value: unknown): boolean => {
   return true;
 };
 
+export type IdentityConflictItem = {
+  id: number;
+  conflict_key: string;
+  source: string;
+  central_conflict_id: number | null;
+  conflict_type: string;
+  entity_type: string;
+  entity_key: string;
+  entity_uuid: string | null;
+  incumbent: unknown;
+  challenger: unknown;
+  status: string;
+  resolution: string | null;
+  resolution_decision_uuid: string | null;
+  proposal: unknown;
+  resolutions_available: string[];
+  created_at: string | null;
+  resolved_at: string | null;
+  resolved_by: string | null;
+};
+
+const CONFLICT_RESOLUTIONS = new Set([
+  "keep_central", "keep_local", "merge_products", "mark_different",
+  "archive_product", "unarchive_product", "undo_decision", "dismiss",
+]);
+
+export type IdentityConflictResolutionChoices = {
+  survivor_uuid?: string;
+  decision_uuid?: string;
+  product_uuid?: string;
+  confirm_conscious?: boolean;
+};
+
+// Parametri di risoluzione C4 che il backend si aspetta nel corpo di
+// preview/resolve (router product_identity_eye): la preview lega il token
+// anche a questi valori, quindi pannello, anteprima e conferma devono
+// costruire il corpo con la stessa funzione.
+export type IdentityConflictResolutionParams = IdentityConflictResolutionChoices;
+
+const CONFLICT_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+const validConflictUuid = (value: unknown): value is string =>
+  typeof value === "string" && CONFLICT_UUID_RE.test(value) &&
+  value.toLowerCase() !== NIL_UUID;
+
+const pushUuid = (out: string[], seen: Set<string>, value: unknown) => {
+  if (!validConflictUuid(value)) return;
+  const uuid = value.toLowerCase();
+  if (!seen.has(uuid)) { seen.add(uuid); out.push(uuid); }
+};
+
+// Raccoglie UUID dai riepiloghi contendenti (incumbent/challenger),
+// annidati in payload/latest: prima le chiavi dirette dell'oggetto, poi
+// i sotto-oggetti. Le chiavi prodotto e decisione sono vocabolari
+// separati: un merged_into o un alias non diventano mai candidati.
+const collectSummaryUuids = (
+  value: unknown, keys: string[], out: string[], seen: Set<string>,
+  depth = 0,
+) => {
+  if (depth > 6 || value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    value.slice(0, 50).forEach((entry) =>
+      collectSummaryUuids(entry, keys, out, seen, depth + 1));
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of keys) pushUuid(out, seen, record[key]);
+  for (const entry of Object.values(record)) {
+    if (entry !== null && typeof entry === "object") {
+      collectSummaryUuids(entry, keys, out, seen, depth + 1);
+    }
+  }
+};
+
+const PRODUCT_SUMMARY_KEYS = [
+  "product_uuid", "related_product_uuid", "source_uuid", "target_uuid",
+  "entity_uuid",
+];
+const DECISION_SUMMARY_KEYS = ["undo_of_uuid", "decision_uuid"];
+
+// Prodotti coinvolti nel conflitto, in ordine dichiarato (incumbent,
+// poi challenger): candidati per survivor (merge) e target (archive).
+export function identityConflictProductUuids(
+  item: IdentityConflictItem): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (item.entity_type === "product") pushUuid(out, seen, item.entity_uuid);
+  collectSummaryUuids(item.incumbent, PRODUCT_SUMMARY_KEYS, out, seen);
+  collectSummaryUuids(item.challenger, PRODUCT_SUMMARY_KEYS, out, seen);
+  return out;
+}
+
+// Decisioni annullabili dichiarate dal conflitto: la voce stessa se è
+// una decisione, il target di un undo contendente, poi le decisioni
+// citate nei riepiloghi. È la scelta che l'UI offre per undo_decision.
+export function identityConflictDecisionUuids(
+  item: IdentityConflictItem): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (item.entity_type === "decision") {
+    pushUuid(out, seen, item.entity_uuid);
+    const fromKey = /(?:^|:)decision:([0-9a-f-]{36})/i.exec(item.entity_key || "");
+    if (fromKey) pushUuid(out, seen, fromKey[1]);
+  }
+  collectSummaryUuids(item.incumbent, DECISION_SUMMARY_KEYS, out, seen);
+  collectSummaryUuids(item.challenger, DECISION_SUMMARY_KEYS, out, seen);
+  return out;
+}
+
+// Corpo parametri per preview/resolve: solo i campi pertinenti alla
+// risoluzione scelta, mai valori di un'altra risoluzione rimasti in UI.
+export function identityConflictResolutionParams(
+  item: IdentityConflictItem, resolution: string,
+  choices: IdentityConflictResolutionChoices): IdentityConflictResolutionParams {
+  const params: IdentityConflictResolutionParams = {};
+  if (resolution === "merge_products") {
+    const survivor = choices.survivor_uuid ||
+      identityConflictProductUuids(item)[0];
+    if (validConflictUuid(survivor)) params.survivor_uuid = survivor.toLowerCase();
+  } else if (resolution === "undo_decision") {
+    const decision = choices.decision_uuid ||
+      identityConflictDecisionUuids(item)[0];
+    if (validConflictUuid(decision)) params.decision_uuid = decision.toLowerCase();
+    params.confirm_conscious = choices.confirm_conscious === true;
+  } else if (resolution === "archive_product" ||
+             resolution === "unarchive_product") {
+    const product = choices.product_uuid ||
+      identityConflictProductUuids(item)[0];
+    if (validConflictUuid(product)) params.product_uuid = product.toLowerCase();
+  }
+  return params;
+}
+
+// L'anteprima è richiedibile solo se i parametri pertinenti sono
+// completi: merge richiede due prodotti distinti e un sopravvissuto tra
+// essi, undo una decisione valida, archive/unarchive un prodotto.
+export function identityConflictParamsReady(
+  item: IdentityConflictItem, resolution: string,
+  choices: IdentityConflictResolutionChoices): boolean {
+  const params = identityConflictResolutionParams(item, resolution, choices);
+  if (resolution === "merge_products") {
+    const products = identityConflictProductUuids(item);
+    return products.length >= 2 && !!params.survivor_uuid &&
+      products.includes(params.survivor_uuid);
+  }
+  if (resolution === "undo_decision") return !!params.decision_uuid;
+  if (resolution === "archive_product" || resolution === "unarchive_product") {
+    return !!params.product_uuid &&
+      identityConflictProductUuids(item).includes(params.product_uuid);
+  }
+  return !!resolution;
+}
+
+// L'anteprima backend dichiara se l'undo richiede la conferma
+// consapevole (decisioni successive sullo stesso ambito): senza, la
+// conferma resta disabilitata finché l'operatore non la seleziona e
+// ripete l'anteprima coi parametri definitivi.
+export function identityConflictConsciousRequired(
+  impact?: Record<string, unknown> | null): boolean {
+  return impact?.confirm_conscious_required === true;
+}
+
+export function identityConflictResolutionLabel(value: string): string {
+  const labels: Record<string, string> = {
+    keep_central: "Mantieni la versione centrale",
+    keep_local: "Mantieni la versione locale (dichiarata)",
+    merge_products: "Fusione assistita dei due prodotti",
+    mark_different: "Sono prodotti diversi (not_same)",
+    archive_product: "Archivia il prodotto",
+    unarchive_product: "Riattiva il prodotto",
+    undo_decision: "Undo consapevole della decisione",
+    dismiss: "Ignora e chiudi il conflitto",
+  };
+  return labels[value] || value;
+}
+
+// Shape reale della coda conflitti C4 (GET /sync/conflicts): fail-closed,
+// mai fidarsi di conteggi o risoluzioni non dichiarate dal backend.
+export function identityConflictsQueueValid(value: unknown):
+    value is { conflicts: IdentityConflictItem[]; counts: Record<string, number>;
+               primary: Record<string, unknown>; mode: string } {
+  if (!plain(value) || !Array.isArray(value.conflicts) ||
+      !countMap(value.counts) || !plain(value.primary) ||
+      !["off", "shadow", "on"].includes(String(value.mode))) return false;
+  return value.conflicts.every((item) => plain(item) &&
+    count(item.id) !== null &&
+    typeof item.conflict_key === "string" && item.conflict_key.length > 0 &&
+    ["central", "inbox", "outbox"].includes(String(item.source)) &&
+    (item.central_conflict_id === null || count(item.central_conflict_id) !== null) &&
+    typeof item.conflict_type === "string" && item.conflict_type.length > 0 &&
+    typeof item.entity_key === "string" && item.entity_key.length > 0 &&
+    ["open", "proposed", "resolved", "dismissed"].includes(String(item.status)) &&
+    Array.isArray(item.resolutions_available) &&
+    item.resolutions_available.every((r) => CONFLICT_RESOLUTIONS.has(String(r))));
+}
+
 export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
   if (!plain(status) || !exactKeys(status, STATUS_KEYS) ||
       !["off", "shadow", "on"].includes(status.mode || "")) return false;
   // Shape reale backend C2: campi obbligatori, fail-closed.
   if (status.contract_version !== "identity-sync-v1" ||
       status.device_identity_model !== "owner_actor_plus_device_secret" ||
-      status.preparatory_until !== "G1_C4" || status.pull_applied !== true ||
+      status.preparatory_until !== "G1" || status.pull_applied !== true ||
       !boundedText(status.note, 500) ||
       !validUuidOrNull(status.device_id) || !validUuidOrNull(status.primary_device_id) ||
       !(status.device_name === null ||
@@ -708,7 +910,7 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
   if (status.central_primary_verified && !status.primary_confirmed) return false;
   if (status.sync_mode_invalid && status.mode !== "off") return false;
   if (status.mode !== "on" && status.row_assertions_suspended_until_c6 !== 0) return false;
-  if (status.economic_effect !== (status.mode === "on" ? "push_and_pull_c3" : "none")) return false;
+  if (status.economic_effect !== (status.mode === "on" ? "push_pull_conflicts_c4" : "none")) return false;
   // Basi dichiarate: tipi e cap, mai oggetti/numeri spacciati per testo.
   if (!boundedText(status.row_assertions_basis, 300) ||
       !boundedText(status.device_mismatch_basis, 300) ||
@@ -719,6 +921,13 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
         boundedText(status.legacy_unresolved_basis?.[k], 300))) return false;
   const o = status.outbox;
   if (!plain(o) || !exactKeys(o, OUTBOX_KEYS)) return false;
+  const cf = status.conflicts;
+  if (!plain(cf) || !exactKeys(cf, new Set(["open", "proposed", "resolved", "dismissed", "by_type", "last_fetch"]))) return false;
+  if (!(["open", "proposed", "resolved", "dismissed"] as const).every((k) => count(cf[k]) !== null)) return false;
+  if (!countMap(cf.by_type)) return false;
+  if (!(cf.last_fetch === null || (plain(cf.last_fetch) &&
+      count(cf.last_fetch.fetched) !== null && count(cf.last_fetch.open) !== null &&
+      ["off", "shadow", "on"].includes(String(cf.last_fetch.mode))))) return false;
   const pl = status.pull;
   if (!plain(pl) || !exactKeys(pl, new Set(["cursor", "inbox", "uuid_map_entries", "last_pull"]))) return false;
   if (count(pl.cursor) === null || count(pl.uuid_map_entries) === null) return false;

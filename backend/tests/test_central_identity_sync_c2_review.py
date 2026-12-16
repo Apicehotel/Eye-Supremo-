@@ -67,7 +67,7 @@ def test_weak_supplier_invalid_strong_and_legal_suffixes(db):
         "01234567897", False)
 
 
-def test_suspended_decisions_and_duplicate_candidate_visible(db):
+def test_decisions_not_suspended_and_duplicate_candidate_visible(db):
     _supplier, product, *_ = _seed(db)
     decision = ProductMatchDecision(
         uuid=str(uuid.uuid4()), action="undo", actor="utente-inventato",
@@ -78,8 +78,9 @@ def test_suspended_decisions_and_duplicate_candidate_visible(db):
     set_sync_mode(db, "on", confirm_primary=True, actor="utente-inventato")
     undo_event = db.scalar(select(IdentityOutbox).where(
         IdentityOutbox.entity_uuid == decision.uuid))
-    assert undo_event.status == "suspended"
-    assert undo_event.last_error_code == "decision_suspended_until_c4"
+    # C4: la decisione undo è catturata come pending, non più sospesa.
+    assert undo_event.status == "pending"
+    assert undo_event.last_error_code is None
 
     first_push = True
     async def transport(action, payload):
@@ -103,9 +104,6 @@ def test_suspended_decisions_and_duplicate_candidate_visible(db):
         db, actor="utente-inventato", transport=transport))
     assert result["conflict_opened"] == 1
     assert result["outbox"]["acked_with_conflict"] == 1
-    # Undo sospeso C4 + effetti snapshot che referenziano il prodotto:
-    # fail-closed, nessuno di essi viene pushato prima della risoluzione.
-    assert result["outbox"]["suspended"] >= 1
 
 
 def test_more_than_400_other_actor_decisions_do_not_starve(db):

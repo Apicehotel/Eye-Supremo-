@@ -1,6 +1,6 @@
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
-import { IDENTITY_SYNC_ACTIONS, IDENTITY_SYNC_RETRY_AFTER_SECONDS, applyIdentityPush, classifyIdentityDbError, identityRateRetryAfter, identitySyncEnabled, manageIdentityDevice, pullIdentityChanges, registerIdentityDevice } from "./identity_sync.ts";
+import { IDENTITY_SYNC_ACTIONS, IDENTITY_SYNC_RETRY_AFTER_SECONDS, applyIdentityPush, classifyIdentityDbError, identityRateRetryAfter, identitySyncEnabled, listIdentityConflicts, manageIdentityDevice, pullIdentityChanges, registerIdentityDevice } from "./identity_sync.ts";
 
 const DB_URL = Deno.env.get("SUPABASE_DB_URL")!;
 const sql = postgres(DB_URL, { prepare: false, max: 5, idle_timeout: 20, connect_timeout: 5 });
@@ -342,7 +342,8 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
     if (IDENTITY_SYNC_ACTIONS.has(action)) {
       // Flag server spento di default = comportamento legacy esatto (403).
       // C2: register/push persistenti e shadow dry-run con rollback;
-      // C3: pull/snapshot in sola lettura; conflitti restano C4 (501).
+      // C3: pull/snapshot in sola lettura; C4: identity_conflicts in sola
+      // lettura e decisioni di risoluzione/fusione riattivate nel push.
       if (!identitySyncEnabled(Deno.env.get("EYE_IDENTITY_SYNC_ENABLED")) || !["developer","supremo"].includes(a.role)) {
         return json({ error: "Azione non consentita" }, 403);
       }
@@ -366,6 +367,14 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
           : ["device_revoked", "device_owner_mismatch", "primary_device_required",
              "primary_revoke_requires_transfer_or_confirm", "device_secret_mismatch",
              "device_identity_unbound_requires_manual_claim"].includes(String(managed.code))
+          ? 409 : 422);
+      }
+      if (action === "identity_conflicts") {
+        // C4: elenco conflitti in sola lettura; risoluzione via push.
+        const listed = await listIdentityConflicts(
+          sql, body, typeof a.username === "string" ? a.username : "");
+        return json(listed, listed.ok ? 200
+          : ["device_revoked", "device_owner_mismatch", "device_secret_mismatch"].includes(String(listed.code))
           ? 409 : 422);
       }
       if (action === "identity_pull" || action === "identity_snapshot") {

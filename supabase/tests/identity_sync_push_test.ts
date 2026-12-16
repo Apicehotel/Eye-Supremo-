@@ -624,8 +624,9 @@ Deno.test({
       await assertGroupRolledBack(rollbackProduct, rollbackAlias,
                                   rollbackEvents, rollbackPush.body.results);
 
-      // Rollback gruppo se il product è rejected (merge sospeso C4):
-      // alias referente non resta orfano, outcome coerenti.
+      // C4: il merge non è più sospeso a priori. Un prodotto nato merged
+      // viene applicato; l'alias confermato che lo referenzia va in
+      // conflitto (target merged) e non viene applicato: niente orfani.
       const rejectedProduct = uuid(), rejectedAlias = uuid();
       const rejectedEvents = [
         event("product", rejectedProduct, {
@@ -646,14 +647,19 @@ Deno.test({
         action: "identity_push", contract_version: "identity-sync-v1", device_id: device,
         events: rejectedEvents,
       });
-      assert(rejectedGroup.body.results[0].status === "rejected" &&
-             rejectedGroup.body.results[0].code === "merge_suspended_until_c4" &&
-             rejectedGroup.body.results[1].status === "rejected" &&
-             rejectedGroup.body.results[1].code ===
-               "decision_effect_suspended_until_c4",
+      assert(rejectedGroup.body.results[0].status === "accepted",
              JSON.stringify(rejectedGroup.body));
-      await assertGroupRolledBack(rejectedProduct, rejectedAlias,
-                                  rejectedEvents, rejectedGroup.body.results);
+      assert(rejectedGroup.body.results[1].status === "conflict" &&
+             rejectedGroup.body.results[1].conflict_id >= 1,
+             JSON.stringify(rejectedGroup.body));
+      const mergeRows = await sql`
+        select (select status from eye_supremo.eye_identity_products
+                where product_uuid = ${rejectedProduct}) as product_status,
+               (select count(*)::int from eye_supremo.eye_identity_aliases
+                where alias_uuid = ${rejectedAlias}) as aliases`;
+      assert(mergeRows[0].product_status === "merged" &&
+             mergeRows[0].aliases === 0,
+             `Merge C4 incoerente: ${JSON.stringify(mergeRows[0])}`);
 
       // Union-find multi-prodotto: decisione referente di due provisional.
       const multiA = uuid(), multiB = uuid(), multiDecision = uuid();
@@ -815,7 +821,8 @@ Deno.test({
       assert(Number((await sql`select pieces_per_pack from eye_supremo.eye_identity_product_configs
                          where product_uuid = ${cfgProduct}`)[0].pieces_per_pack) === 4);
 
-      // Decisione C4 sospesa con riferimenti mixed-case blocca gli effetti.
+      // C4: decisioni archive con riferimenti mixed-case non sono più
+      // sospese: vengono accettate e gli effetti valutati nel merito.
       const suspProduct = uuid(), suspAlias = uuid();
       const suspPush = await requestFresh({
         action: "identity_push", contract_version: "identity-sync-v1",
@@ -844,16 +851,12 @@ Deno.test({
         ].map((e) => e.entity_type === "decision"
           ? { ...e, entity_uuid: e.payload.decision_uuid } : e),
       });
-      assert(suspPush.body.rejected === 4 &&
-             suspPush.body.results[0].code === "decision_effect_suspended_until_c4" &&
-             suspPush.body.results[1].code === "decision_effect_suspended_until_c4" &&
-             suspPush.body.results[2].code === "decision_suspended_until_c4" &&
-             suspPush.body.results[3].code === "decision_suspended_until_c4",
+      assert(suspPush.body.accepted === 4,
              JSON.stringify(suspPush.body));
       assert((await sql`select count(*)::int n from eye_supremo.eye_identity_products
-                         where product_uuid = ${suspProduct}`)[0].n === 0);
+                         where product_uuid = ${suspProduct}`)[0].n === 1);
       assert((await sql`select count(*)::int n from eye_supremo.eye_identity_aliases
-                         where alias_uuid = ${suspAlias}`)[0].n === 0);
+                         where alias_uuid = ${suspAlias}`)[0].n === 1);
 
       // Transfer self con case diverso: rifiutato, primario invariato.
       const selfTransfer = await requestFresh({
@@ -1665,7 +1668,8 @@ Deno.test({
              !seedCapPush.body.results[0].recoverable_cap_exceeded,
              JSON.stringify(seedCapPush.body));
 
-      // Barriera undo_of: effetti decision/config bloccati.
+      // C4: nessuna barriera undo_of nel batch: config e decisioni sono
+      // valutati nel merito e l'undo di una decisione esistente è valido.
       const barrierDecisionEffect = uuid(), undoRoot = uuid();
       const barrierPush = await pushFresh([
         event("config", product, { product_uuid: product, pieces_per_pack: 44 },
@@ -1677,9 +1681,7 @@ Deno.test({
           decision_uuid: undoRoot, action: "undo", actor: "admin",
           undo_of_uuid: decision }, { change_type: "undo" }),
       ]);
-      assert(barrierPush.body.results[0].code === "decision_effect_suspended_until_c4" &&
-             barrierPush.body.results[1].code === "decision_effect_suspended_until_c4" &&
-             barrierPush.body.results[2].code === "decision_suspended_until_c4",
+      assert(barrierPush.body.results.every((r: any) => r.status === "accepted"),
              JSON.stringify(barrierPush.body));
       // Barriera conflict_id aperto, poi risolto: niente barriera da risolto.
       const btConflictId = btPush.body.results[1].conflict_id;
@@ -1691,10 +1693,14 @@ Deno.test({
           actor: "admin", conflict_id: btConflictId },
           { change_type: "conflict_resolved" }),
       ]);
-      assert(conflictBarrier.body.results[0].code ===
-               "decision_effect_suspended_until_c4" &&
-             conflictBarrier.body.results[1].code === "decision_suspended_until_c4",
+      // C4: la resolve_conflict su conflitto aperto è accettata e lo
+      // risolve a centrale; la config è valutata nel merito.
+      assert(conflictBarrier.body.results[0].status === "accepted" &&
+             conflictBarrier.body.results[1].status === "accepted",
              JSON.stringify(conflictBarrier.body));
+      assert((await sql`select status from eye_supremo.eye_identity_conflicts
+                         where conflict_id = ${btConflictId}`)[0].status ===
+             "resolved");
       await sql`update eye_supremo.eye_identity_conflicts
                 set status = 'resolved', resolved_at = now(), resolved_by = 'admin'
                 where conflict_id = ${btConflictId}`;
@@ -1706,8 +1712,12 @@ Deno.test({
           actor: "admin", conflict_id: btConflictId },
           { change_type: "conflict_resolved" }),
       ]);
-      assert(resolvedBarrier.body.results[0].status === "accepted" &&
-             resolvedBarrier.body.results[1].code === "decision_suspended_until_c4",
+      // C4: una seconda resolve sullo stesso conflitto già risolto è
+      // rifiutata fail-closed (conflict_not_open); config nel merito
+      // (contenuto identico alla precedente: duplicate).
+      assert(["accepted", "duplicate"].includes(
+               resolvedBarrier.body.results[0].status) &&
+             resolvedBarrier.body.results[1].code === "conflict_not_open",
              JSON.stringify(resolvedBarrier.body));
       // Root invalido senza dipendenza nota: nessuna barriera. Root
       // counterRejected con dipendenza nota: dipendente bloccato.
@@ -1731,10 +1741,12 @@ Deno.test({
           { product_uuid: cfgProduct, pieces_per_pack: 5 }, { base_revision: 1 }),
       ]);
       assert(counterBarrier.body.results[0].status === "rejected" &&
-             counterBarrier.body.results[1].code ===
-               "decision_effect_suspended_until_c4",
+             counterBarrier.body.results[0].code === "device_counter_reused" &&
+             // C4: la config non è un effetto della decisione rifiutata:
+             // viene valutata nel merito e accettata.
+             counterBarrier.body.results[1].status === "accepted",
              JSON.stringify(counterBarrier.body));
-      // Barriera merge alias->product.
+      // C4: config indipendente e decisione merge nel merito.
       const mergeRoot = uuid();
       const mergeBarrier = await pushFresh([
         event("config", provProduct,
@@ -1744,9 +1756,10 @@ Deno.test({
           product_uuid: product, related_product_uuid: product2,
           alias_uuid: provAlias }),
       ]);
-      assert(mergeBarrier.body.results[0].code ===
-               "decision_effect_suspended_until_c4" &&
-             mergeBarrier.body.results[1].code === "decision_suspended_until_c4",
+      // La config indipendente passa; la decisione merge che cita un
+      // alias incoerente coi suoi prodotti resta fail-closed a centrale.
+      assert(mergeBarrier.body.results[0].status === "accepted" &&
+             mergeBarrier.body.results[1].code === "decision_alias_incoherent",
              JSON.stringify(mergeBarrier.body));
 
       // Verifica c9b38b7: prototipo action/summary mai accepted/throw.
@@ -1767,7 +1780,8 @@ Deno.test({
         assert(protoPush.body.results[0].code === "decision_summary_invalid",
                JSON.stringify(protoPush.body));
       }
-      // Prodotto merged root: config source/target bloccate C4.
+      // C4: prodotto merged nel merito: merge applicato, config sul
+      // prodotto merged in conflitto, config sul target accettata.
       const mergedBarrier = await pushFresh([
         event("product", product, { ...productPayload, status: "merged",
           merged_into_uuid: product2 }, { base_revision: 1, change_type: "merge" }),
@@ -1775,10 +1789,23 @@ Deno.test({
               { base_revision: 1 }),
         event("config", product2, { product_uuid: product2, pieces_per_pack: 92 }),
       ]);
-      assert(mergedBarrier.body.results?.[0].code === "merge_suspended_until_c4" &&
-             mergedBarrier.body.results?.[1].code === "decision_effect_suspended_until_c4" &&
-             mergedBarrier.body.results?.[2].code === "decision_effect_suspended_until_c4",
+      assert(mergedBarrier.body.results?.[0].status === "accepted" &&
+             mergedBarrier.body.results?.[1].code === "archive_vs_confirm" &&
+             mergedBarrier.body.results?.[2].status === "accepted",
              JSON.stringify(mergedBarrier.body));
+      // Ripristino stato per i blocchi successivi: undo con decisione a
+      // supporto (unmerge C4) rimette il prodotto attivo.
+      const unmergeDecision = uuid();
+      const unmergePush = await pushFresh([
+        event("decision", unmergeDecision, {
+          decision_uuid: unmergeDecision, action: "undo", actor: "admin",
+          product_uuid: product, undo_of_uuid: decision },
+          { change_type: "undo" }),
+        event("product", product, { ...productPayload, status: "active" },
+              { base_revision: 2 }),
+      ]);
+      assert(unmergePush.body.results?.every((r: any) => r.status === "accepted"),
+             JSON.stringify(unmergePush.body));
       // Closure chain: merge P->Q, confirm P/R, config R tutti bloccati.
       const chainMerge = uuid(), chainConfirm = uuid();
       const chainBarrier = await pushFresh([
@@ -1791,8 +1818,11 @@ Deno.test({
         event("config", temporalProduct,
           { product_uuid: temporalProduct, pieces_per_pack: 93 }),
       ]);
-      assert(chainBarrier.body.results?.every((r: any) =>
-               r.code.endsWith("_suspended_until_c4")),
+      // C4: le due decisioni sono accettate nel merito; la config con
+      // base_revision superata va in conflitto causale, non in barriera.
+      assert(chainBarrier.body.results?.[0].status === "accepted" &&
+             chainBarrier.body.results?.[1].status === "accepted" &&
+             chainBarrier.body.results?.[2].code === "base_revision_divergent",
              JSON.stringify(chainBarrier.body));
       // Undo/resolve target assente: non resolved, config bloccata.
       const undoAbsent = uuid();
@@ -1803,8 +1833,12 @@ Deno.test({
         event("config", product, { product_uuid: product, pieces_per_pack: 94 },
               { base_revision: 1 }),
       ]);
-      assert(undoAbsentBarrier.body.results?.[1].code ===
-               "decision_effect_suspended_until_c4",
+      // C4: undo con target assente è fail-closed a centrale
+      // (decision_reference_missing); la config va nel merito causale.
+      assert(undoAbsentBarrier.body.results?.[0].code ===
+               "decision_reference_missing" &&
+             undoAbsentBarrier.body.results?.[1].code ===
+               "base_revision_divergent",
              JSON.stringify(undoAbsentBarrier.body));
       const resolveAbsent = uuid();
       const resolveAbsentBarrier = await pushFresh([
@@ -1814,30 +1848,37 @@ Deno.test({
         event("config", product, { product_uuid: product, pieces_per_pack: 95 },
               { base_revision: 1 }),
       ]);
-      assert(resolveAbsentBarrier.body.results?.[1].code ===
-               "decision_effect_suspended_until_c4",
+      // C4: resolve su conflitto inesistente è rifiutata fail-closed
+      // (conflict_not_open); la config va nel merito causale.
+      assert(resolveAbsentBarrier.body.results?.[0].code ===
+               "conflict_not_open" &&
+             resolveAbsentBarrier.body.results?.[1].code ===
+               "base_revision_divergent",
              JSON.stringify(resolveAbsentBarrier.body));
-      // Root precomputed replay sospeso fa barriera a config nuova.
+      // C4: la decisione archive è accettata; il suo replay è duplicate
+      // stabile e la config nuova va nel merito causale.
       const replayRoot = uuid();
       const replayRootEvent = event("decision", replayRoot, {
         decision_uuid: replayRoot, action: "archive", actor: "admin",
         product_uuid: product, source_key: hash() });
       const replayFirst = await pushFresh([replayRootEvent]);
-      assert(replayFirst.body.results[0].code === "decision_suspended_until_c4",
+      assert(replayFirst.body.results[0].status === "accepted",
              JSON.stringify(replayFirst.body));
       const replayBarrier = await pushFresh([
         replayRootEvent,
         event("config", product, { product_uuid: product, pieces_per_pack: 96 },
               { base_revision: 1 }),
       ]);
-      assert(replayBarrier.body.results?.[0].code === "decision_suspended_until_c4" &&
+      assert(replayBarrier.body.results?.[0].status === "duplicate" &&
              replayBarrier.body.results?.[1].code ===
-               "decision_effect_suspended_until_c4",
+               "base_revision_divergent",
              JSON.stringify(replayBarrier.body));
 
       // Replay duplicate_content/decision/idempotency stabili.
+      // (C4: il contenuto corrente di provProduct è pieces 8, applicato
+      // dal blocco merge sopra, non più bloccato come effetto.)
       const duplicateContentEvent = event("config", provProduct,
-        { product_uuid: provProduct, pieces_per_pack: 3 });
+        { product_uuid: provProduct, pieces_per_pack: 8 });
       const duplicateContent = await pushFresh([duplicateContentEvent]);
       assert(duplicateContent.body.results[0].code === "duplicate_content" &&
              duplicateContent.body.results[0].seq > 0,
@@ -2571,8 +2612,11 @@ Deno.test({
         event("config", closureQ, { product_uuid: closureQ, pieces_per_pack: 1 }),
         event("config", closureS, { product_uuid: closureS, pieces_per_pack: 1 }),
       ]);
-      assert(closurePush1.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
+      // C4: niente barriera closure: la decisione incoerente (alias di
+      // un altro prodotto) è in conflitto nel merito, le config passano.
+      assert(closurePush1.body.results[0].code ===
+               "decision_alias_incoherent" &&
+             closurePush1.body.results[1].status === "accepted" &&
              closurePush1.body.results[2].status === "accepted",
              JSON.stringify(closurePush1.body));
       const closureRoot2 = uuid();
@@ -2585,8 +2629,10 @@ Deno.test({
         event("config", closureS, { product_uuid: closureS, pieces_per_pack: 2 },
               { base_revision: 1 }),
       ]);
-      assert(closurePush2.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
+      assert(closurePush2.body.results[0].code ===
+               "decision_summary_alias_uuid_mismatch" &&
+             closurePush2.body.results[1].code ===
+               "base_revision_divergent" &&
              closurePush2.body.results[2].status === "accepted",
              JSON.stringify(closurePush2.body));
       const closureConflict = await sql`
@@ -2610,8 +2656,11 @@ Deno.test({
         event("config", closureS, { product_uuid: closureS, pieces_per_pack: 3 },
               { base_revision: 2 }),
       ]);
-      assert(closurePush3.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
+      // C4: la resolve_conflict è accettata e risolve il conflitto;
+      // le config sono valutate nel merito causale.
+      assert(closurePush3.body.results[0].status === "accepted" &&
+             closurePush3.body.results[1].code ===
+               "base_revision_divergent" &&
              closurePush3.body.results[2].status === "accepted",
              JSON.stringify(closurePush3.body));
       // Merged root con target payload diverso dal centrale: entrambi
@@ -2629,11 +2678,12 @@ Deno.test({
         event("config", closureS, { product_uuid: closureS, pieces_per_pack: 4 },
               { base_revision: 3 }),
       ]);
-      assert(closurePush4.body.results[0].code === "merge_suspended_until_c4" &&
+      // C4: il re-merge del prodotto è applicato nel merito; le config
+      // sono valutate causalmente (Q divergente, X e S accettate).
+      assert(closurePush4.body.results[0].status === "accepted" &&
              closurePush4.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
-             closurePush4.body.results[2].code ===
-               "decision_effect_suspended_until_c4" &&
+               "base_revision_divergent" &&
+             closurePush4.body.results[2].status === "accepted" &&
              closurePush4.body.results[3].status === "accepted",
              JSON.stringify(closurePush4.body));
       // Root validation-rejected e counterRejected con dipendenza nota.
@@ -2647,8 +2697,7 @@ Deno.test({
               { base_revision: 4 }),
       ]);
       assert(closurePush5.body.results[0].code === "decision_summary_invalid" &&
-             closurePush5.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
+             closurePush5.body.results[1].status === "accepted" &&
              closurePush5.body.results[2].status === "accepted",
              JSON.stringify(closurePush5.body));
       const closureRoot6 = uuid();
@@ -2663,7 +2712,7 @@ Deno.test({
       ]);
       assert(closurePush6.body.results[0].status === "rejected" &&
              closurePush6.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
+               "base_revision_divergent" &&
              closurePush6.body.results[2].status === "accepted",
              JSON.stringify(closurePush6.body));
 
@@ -2692,13 +2741,12 @@ Deno.test({
           status: "confirmed", method: "human", decided_by: "admin" },
           { base_revision: 1 }),
       ]);
-      assert(reversePush.body.results[1].code ===
-               "decision_effect_suspended_until_c4" &&
-             reversePush.body.results[2].code ===
-               "decision_effect_suspended_until_c4",
+      // C4: niente barriera reverse: decisione e retarget sono nel merito.
+      assert(reversePush.body.results[1].status === "accepted" &&
+             reversePush.body.results[2].status === "accepted",
              JSON.stringify(reversePush.body));
       assert((await sql`select product_uuid from eye_supremo.eye_identity_aliases
-                         where alias_uuid = ${closureA}`)[0].product_uuid === closureP);
+                         where alias_uuid = ${closureA}`)[0].product_uuid === closureS);
 
       // Coppia necessaria oltre 12 candidati con decoy: il primo alias
       // valido di A blocca il valido di B (stesso normalized), i decoy
@@ -3184,18 +3232,21 @@ Deno.test({
             method: "human", decided_by: "admin" }, { base_revision: 1 }),
           ev("config", I, { product_uuid: I, pieces_per_pack: 2 }),
         ]);
+        // C4: la barriera reverse pre-C4 è sollevata: la decisione di
+        // archive è accettata e alias/relationship sono rivalutati nel
+        // merito (retarget umano esplicito), indipendente libero.
         assert(JSON.stringify(codes(r)) === JSON.stringify([
-          "rejected:decision_suspended_until_c4",
-          "rejected:decision_effect_suspended_until_c4",
-          "rejected:decision_effect_suspended_until_c4",
+          "accepted:accepted",
+          "accepted:accepted",
+          "accepted:accepted",
           "accepted:accepted"]), `catena${hops} ${JSON.stringify(codes(r))}`);
         const aliasNow = (await sql`select product_uuid from
           eye_supremo.eye_identity_aliases where alias_uuid = ${alias}`)[0];
-        assert(aliasNow.product_uuid === chain[0], "Alias catena spostato");
+        assert(aliasNow.product_uuid === D, "Alias catena non retargetato");
       }
-      // Decision confirm_same alias-only, alias superseded retarget,
-      // tombstone config/tracking su C, root merge decision, root product
-      // merged: tutti bloccati dalla closure reverse.
+      // C4: confirm_same alias-only, alias superseded retarget e
+      // tombstone config/tracking su C non sono più bloccati dalla
+      // closure reverse: decisioni accettate, effetti nel merito.
       {
         const B = uuid(), C = uuid(), D = uuid(), alias = uuid();
         await seedProduct(B, "deconly B"); await seedProduct(D, "deconly D");
@@ -3217,8 +3268,7 @@ Deno.test({
           ev("tracking", C, { product_uuid: C, enabled: false },
              { base_revision: 1 }),
         ]);
-        assert(codes(r).slice(1).every((c: string) =>
-          c === "rejected:decision_effect_suspended_until_c4"),
+        assert(codes(r).every((c: string) => c === "accepted:accepted"),
           JSON.stringify(codes(r)));
       }
       {
@@ -3233,7 +3283,8 @@ Deno.test({
             actor: "admin", product_uuid: B, related_product_uuid: X }),
           ev("alias", alias, { ...ap, product_uuid: D }, { base_revision: 1 }),
         ]);
-        assert(codes(r)[1] === "rejected:decision_effect_suspended_until_c4",
+        // C4: decisione merge accettata, retarget alias nel merito.
+        assert(codes(r)[1] === "accepted:accepted",
           JSON.stringify(codes(r)));
         const B2 = uuid(), X2 = uuid(), D2 = uuid(), C2 = uuid(), alias2 = uuid();
         await seedProduct(B2, "proot B"); await seedProduct(X2, "proot X");
@@ -3250,7 +3301,8 @@ Deno.test({
           ev("alias", alias2, { ...ap2, product_uuid: D2 },
              { base_revision: 1 }),
         ]);
-        assert(codes(r2)[1] === "rejected:decision_effect_suspended_until_c4",
+        // C4: prodotto merged accettato, retarget alias nel merito.
+        assert(codes(r2)[1] === "accepted:accepted",
           JSON.stringify(codes(r2)));
       }
       // Cap8 decision_effect con root a catena: resta chiuso, alias fermo.

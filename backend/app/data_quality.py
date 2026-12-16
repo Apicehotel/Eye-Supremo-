@@ -1187,7 +1187,7 @@ def data_quality_csv(report: dict[str, Any]) -> str:
         and activation_raw == (sync_mode == "on" and not primary_confirmed)) else None
     economic_raw = sync_identity.get("economic_effect")
     economic_effect = economic_raw if sync_mode is not None and economic_raw == (
-        "push_and_pull_c3" if sync_mode == "on" else "none") else None
+        "push_pull_conflicts_c4" if sync_mode == "on" else "none") else None
 
     outbox_metrics = ("pending", "pushing", "suspended", "acked",
                       "acked_with_conflict", "acked_state_incoherent",
@@ -1368,7 +1368,7 @@ def data_quality_csv(report: dict[str, Any]) -> str:
     add("central_identity_sync", "economic_effect", "", economic_effect)
     preparatory = sync_identity.get("preparatory_until")
     add("central_identity_sync", "preparatory_until", "",
-        preparatory if preparatory == "G1_C4" else None)
+        preparatory if preparatory == "G1" else None)
     pull_applied = sync_identity.get("pull_applied")
     add("central_identity_sync", "pull_applied", "",
         True if pull_applied is True else None,
@@ -1385,6 +1385,12 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             if metric == "conflict" else None)
     add("central_identity_sync", "uuid_map_entries", "",
         _csv_count(pull_block.get("uuid_map_entries")) if isinstance(pull_block, dict) else None)
+    conflicts_block = sync_identity.get("conflicts")
+    for metric in ("open", "proposed", "resolved", "dismissed"):
+        add("central_identity_sync", "conflicts", metric,
+            _csv_count(conflicts_block.get(metric)) if isinstance(conflicts_block, dict) else None,
+            note="coda conflitti C4: risoluzione solo umana con anteprima, mai automatica"
+            if metric == "open" else None)
     add("central_identity_sync", "note", "",
         _csv_bounded_text(sync_identity.get("note"), 500))
     for metric in outbox_metrics:

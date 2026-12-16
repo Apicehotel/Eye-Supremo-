@@ -353,7 +353,7 @@ def test_snapshot_imposta_cursore(db):
 def test_diagnostica_pull_e_migrazione_c3(db, tmp_path):
     block = sync_diagnostics(db)["central_identity_sync"]
     assert block["pull_applied"] is True
-    assert block["economic_effect"] in {"none", "push_and_pull_c3"}
+    assert block["economic_effect"] in {"none", "push_pull_conflicts_c4"}
     assert block["pull"]["cursor"] == 0
     assert set(block["pull"]["inbox"]) == {"applied", "duplicate", "skipped_own", "conflict"}
     path = tmp_path / "inventato.db"

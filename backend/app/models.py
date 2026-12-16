@@ -360,6 +360,35 @@ class IdentityUuidMap(Base):
     )
 
 
+class IdentityConflictItem(Base):
+    """Coda conflitti identità centrale (C4): copia locale risolvibile.
+
+    Materializzata da inbox (conflitti di pull), outbox (conflitti/sospesi
+    di push) e dall'elenco centrale ``identity_conflicts``. La risoluzione
+    è sempre una decisione umana append-only: questa riga è solo lo stato
+    operativo della coda, mai la fonte di verità storica.
+    """
+    __tablename__ = "identity_conflicts_local"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conflict_key: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    source: Mapped[str] = mapped_column(String(20), index=True)
+    central_conflict_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    conflict_type: Mapped[str] = mapped_column(String(60), index=True)
+    entity_type: Mapped[str] = mapped_column(String(30), index=True)
+    entity_key: Mapped[str] = mapped_column(String(200), index=True)
+    entity_uuid: Mapped[str | None] = mapped_column(String(36), index=True)
+    incumbent_json: Mapped[str | None] = mapped_column(Text)
+    challenger_json: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24), default="open", index=True)
+    resolution: Mapped[str | None] = mapped_column(String(40))
+    resolution_decision_uuid: Mapped[str | None] = mapped_column(String(36), index=True)
+    proposal_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime)
+    resolved_by: Mapped[str | None] = mapped_column(String(120))
+
+
 @event.listens_for(Session, "before_flush")
 def _identity_sync_capture(session, _flush_context, _instances):
     # Import pigro: identity_sync importa i modelli; a flush avvenuto il

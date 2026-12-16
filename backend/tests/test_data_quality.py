@@ -477,9 +477,9 @@ def _coherent_sync_report():
                 "product_groups": "base inventata"},
             "row_assertions_basis": "base inventata",
             "device_mismatch_basis": "base inventata",
-            "activation_blocked": False, "preparatory_until": "G1_C4",
+            "activation_blocked": False, "preparatory_until": "G1",
             "row_assertions_suspended_until_c6": 0,
-            "economic_effect": "push_and_pull_c3",
+            "economic_effect": "push_pull_conflicts_c4",
             "outbox": {
                 "pending": 1, "pushing": 0, "suspended": 1, "acked": 2,
                 "acked_with_conflict": 1, "conflict": 1, "dead_letter": 0,

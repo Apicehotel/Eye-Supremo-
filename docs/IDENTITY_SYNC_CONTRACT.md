@@ -83,9 +83,9 @@ un altro device non è possibile senza il segreto di quel device.
   `identity_shadow_check` esegue la stessa logica in transazione con
   rollback (`dry_run=true`, `persisted=false`, conflitti previsti senza
   persistenza). Da C3 `identity_pull`/`identity_snapshot` leggono il change
-  log centrale in sola lettura (vedi sezione C3); `identity_conflicts`
-  risponde ancora `501 identity_sync_not_implemented` senza scritture:
-  la risoluzione arriva in C4.
+  log centrale in sola lettura (vedi sezione C3); da C4
+  `identity_conflicts` elenca i conflitti centrali in sola lettura
+  (vedi sezione C4).
 - Body raw cappato in streaming prima del parsing (16 MB generoso per gli
   import legacy; azioni identità abilitate max 1 MB batch + 8 KB envelope
   auth, byte reali misurati sul body ricevuto) e rate limit in-memory solo
@@ -391,6 +391,80 @@ pagina invalida. Diagnostica Salute dati: blocco `pull` con
 cursore, conteggi inbox per esito, voci mappa UUID e riepilogo ultima
 lettura validato per tipi e coerenza interna (scartato se incoerente);
 CSV con righe `pull_cursor`, `pull_inbox`, `uuid_map_entries`.
+
+## Conflitti e risoluzione C4
+
+C4 è **codice preparatorio**, non attivazione operativa: gate G1–G5,
+bootstrap guidato C5 e catalogo UUID C7 restano separati. Nessun
+automatismo e nessun ultimo-scrittore-vince: ogni risoluzione è una
+decisione umana append-only.
+
+- Gateway: `identity_conflicts` non è più `501`: elenca i conflitti
+  centrali in sola lettura con la stessa autenticazione dispositivo del
+  pull (registrato, non revocato, owner e segreto corrispondenti),
+  paginazione per `conflict_id` (max 500) e filtro per stato.
+- Riattivazione fail-closed (locale e gateway): decisioni `undo`,
+  `resolve_conflict`, `merge`, `archive`, `unarchive` e prodotti
+  `merged` non sono più sospesi a priori. Restano: barriera effetti
+  finché la decisione non è ackata (un'entità è effetto solo se il suo
+  evento è causale-successivo alla decisione, per `device_counter`);
+  gateway che ricontrolla per ogni decisione referente, conflitto
+  aperto per `resolve_conflict` (`conflict_not_open`), undo tardivo
+  (`undo_vs_later_decision`), decisioni opposte (`decision_vs_decision`)
+  e coerenza alias; resurrezioni terminali (prodotto archiviato/fuso,
+  alias/relationship superseded/expired) ammesse solo con decisione
+  centrale a supporto (`unarchive`/`undo`), altrimenti restano i
+  conflitti storici `*_suspended_until_c4`. Le azioni confermanti non
+  possono referenziare prodotti non attivi (`archive_vs_confirm`).
+  Asserzioni riga restano sospese fino a C6.
+- Locale: coda `identity_conflicts_local` alimentata da inbox `conflict`
+  (in `on` il change in conflitto si materializza come voce aperta),
+  esiti outbox in conflitto/dead-letter con `conflict_id` centrale e
+  lettura centrale esplicita (`POST /sync/conflicts/fetch`): `off` non
+  contatta il centrale, `shadow` registra solo un riepilogo
+  diagnostico senza persistere voci, `on` inserisce/aggiorna le voci e
+  chiude le copie locali di conflitti risolti a centrale.
+- Risoluzione umana: anteprima impatto obbligatoria
+  (`POST /sync/conflicts/{id}/preview`) con token legato allo stato
+  corrente della voce, della risoluzione e dei parametri: token
+  stantio = rifiuto. Risoluzioni per sorgente dichiarate: fusione
+  assistita (`merge_products`, solo conflitti prodotto), `mark_different`
+  (relazione `not_same`), `undo_decision` (con conferma consapevole
+  obbligatoria se esistono decisioni successive sullo stesso
+  `source_key`), `archive_product`/`unarchive_product`,
+  `keep_central`/`keep_local`/`dismiss` come decisione append-only
+  `resolve_conflict`. I parametri pertinenti alla risoluzione viaggiano
+  nel corpo di anteprima e risoluzione e sono legati al token:
+  `survivor_uuid` (sopravvissuto scelto per `merge_products`),
+  `product_uuid` (bersaglio di `archive_product`/`unarchive_product`),
+  `decision_uuid` + `confirm_conscious` per `undo_decision`;
+  l'anteprima dell'undo dichiara target, decisioni successive e se la
+  conferma consapevole è richiesta, quella di archive/unarchive il
+  prodotto bersaglio e il suo stato. Il pannello UI li fa scegliere
+  all'operatore e li invia identici alle due chiamate: cambiare un
+  parametro invalida l'anteprima. D2: solo il PC primario in `on` applica; primario
+  in `shadow` o PC non primario registrano solo una **proposta**
+  (`status=proposed`), mai un'applicazione; `off` è sola lettura.
+  `resolve_conflict` senza `conflict_id` centrale resta record locale
+  non sincronizzabile (dichiarato, mai inviato come decisione centrale).
+- Fusione assistita: ripuntamento transazionale di alias, righe
+  fattura e relazioni (dedupe per chiave), config/tracking spostati
+  solo se il sopravvissuto non li ha, assorbito `merged` con
+  `merged_into_id` e mappa UUID `human_merge`. Undo della fusione:
+  ripristina assorbito e i suoi alias dagli snapshot della decisione;
+  config/tracking e righe fattura **non** tornano indietro (dichiarato
+  in anteprima e nella decisione).
+- Pull: le decisioni riattivate si applicano nel merito (merge con
+  ripuntamento, archive/unarchive, resolve che chiude la voce locale,
+  undo di merge/archive/resolve); i change `conflict` in `on` entrano
+  in coda locale con codice `conflict_queued_c4`.
+- UI Salute dati: pannello coda conflitti con sorgente/stato, select
+  etichettata per risoluzione, anteprima obbligatoria prima della
+  conferma, regioni `aria-live` per anteprima ed esito, D2 dichiarato;
+  diagnostica con blocco `conflicts` (conteggi per stato/sorgente,
+  proposte, ultima lettura centrale) in JSON/CSV/UI stessa shape.
+  Test DOM/accessibilità D7: validatore fail-closed della coda e
+  contratto sul componente (etichette, live region, anteprima).
 
 ## Test C1/C2
 
