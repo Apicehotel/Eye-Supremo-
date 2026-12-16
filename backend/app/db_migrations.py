@@ -28,6 +28,12 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     # Correzioni review PR #149: unicità alias per ambito/fornitore/codice.
     # Riesegue le fondazioni idempotenti anche su DB che hanno già la -01.
     ("2026-12-13-02", "PRODUCT_IDENTITY_FOUNDATIONS"),
+    # C2: outbox locale + stato revisioni centrali (additivo, flag off).
+    ("2026-12-15-01", "CENTRAL_IDENTITY_SYNC_C2"),
+    # Correzione revisione C2: claim atomico push + indici dipendenze.
+    ("2026-12-15-02", "CENTRAL_IDENTITY_SYNC_C2"),
+    # Riverifica C2: ultimo payload ackato per tombstone/downgrade snapshot.
+    ("2026-12-15-03", "CENTRAL_IDENTITY_SYNC_C2"),
 )
 
 _NORMALIZED_PRICE_COLUMNS = {
@@ -519,6 +525,93 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
     return counts
 
 
+def _central_identity_sync_c2(connection: sqlite3.Connection) -> dict[str, int]:
+    """Tabelle outbox/stato C2 e flag sync default off; ripetibile."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_outbox (
+            id INTEGER PRIMARY KEY,
+            event_uuid VARCHAR(36) NOT NULL UNIQUE,
+            device_counter INTEGER NOT NULL UNIQUE,
+            entity_type VARCHAR(30) NOT NULL,
+            entity_uuid VARCHAR(36) NOT NULL,
+            change_type VARCHAR(30) NOT NULL,
+            base_revision INTEGER NOT NULL DEFAULT 0,
+            actor VARCHAR(120),
+            payload_json TEXT NOT NULL,
+            payload_hash VARCHAR(64) NOT NULL,
+            status VARCHAR(20) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at DATETIME,
+            last_error_code VARCHAR(120),
+            central_seq INTEGER,
+            central_revision INTEGER,
+            conflict_id INTEGER,
+            created_at DATETIME,
+            updated_at DATETIME,
+            acked_at DATETIME,
+            claim_token VARCHAR(36),
+            claimed_at DATETIME,
+            device_id VARCHAR(36),
+            shipping_counter INTEGER,
+            shipping_actor VARCHAR(120),
+            recoverable_evidence_at DATETIME,
+            recoverable_evidence_key VARCHAR(64)
+        )
+        """
+    )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(identity_outbox)")}
+    for column, definition in (("claim_token", "VARCHAR(36)"), ("claimed_at", "DATETIME"), ("device_id", "VARCHAR(36)"), ("shipping_counter", "INTEGER"), ("shipping_actor", "VARCHAR(120)"), ("recoverable_evidence_at", "DATETIME"), ("recoverable_evidence_key", "VARCHAR(64)")):
+        if column not in columns:
+            connection.execute(f"ALTER TABLE identity_outbox ADD COLUMN {column} {definition}")
+    # Backfill: solo eventi già tentati/ackati hanno consumato il counter
+    # legacy sul gateway; mai tentati ricevono counter al primo claim.
+    connection.execute(
+        "UPDATE identity_outbox SET shipping_counter = device_counter "
+        "WHERE shipping_counter IS NULL AND (attempts > 0 OR status IN "
+        "('pushing', 'acked', 'conflict', 'dead_letter'))")
+    state_columns = {row[1] for row in connection.execute(
+        "PRAGMA table_info(identity_sync_entity_state)")}
+    if state_columns and "payload_json" not in state_columns:
+        connection.execute(
+            "ALTER TABLE identity_sync_entity_state ADD COLUMN payload_json TEXT")
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_sync_entity_state (
+            entity_type VARCHAR(30) NOT NULL,
+            entity_uuid VARCHAR(36) NOT NULL,
+            central_revision INTEGER NOT NULL DEFAULT 0,
+            last_seq INTEGER,
+            payload_hash VARCHAR(64),
+            payload_json TEXT,
+            status VARCHAR(20) NOT NULL DEFAULT 'unknown',
+            last_error_code VARCHAR(120),
+            updated_at DATETIME,
+            PRIMARY KEY (entity_type, entity_uuid)
+        )
+        """
+    )
+    for name, table, columns, unique in (
+        ("ix_identity_outbox_event_uuid", "identity_outbox", ("event_uuid",), True),
+        ("ix_identity_outbox_device_counter", "identity_outbox", ("device_counter",), True),
+        ("ix_identity_outbox_status", "identity_outbox", ("status",), False),
+        ("ix_identity_outbox_status_counter", "identity_outbox", ("status", "device_counter"), False),
+        ("ix_identity_outbox_entity", "identity_outbox", ("entity_type", "entity_uuid", "device_counter"), False),
+        ("ix_identity_outbox_payload_hash", "identity_outbox", ("payload_hash",), False),
+        ("ix_identity_outbox_next_attempt_at", "identity_outbox", ("next_attempt_at",), False),
+        ("ix_identity_outbox_created_at", "identity_outbox", ("created_at",), False),
+        ("ix_identity_outbox_claim", "identity_outbox", ("status", "claimed_at"), False),
+        ("ix_identity_outbox_shipping_counter", "identity_outbox", ("shipping_counter",), True),
+        ("ix_identity_sync_entity_state_status", "identity_sync_entity_state", ("status",), False),
+    ):
+        _create_index(connection, name, table, columns, unique)
+    if _table_exists(connection, "settings"):
+        connection.execute(
+            "INSERT OR IGNORE INTO settings(key, value) "
+            "VALUES ('central_identity_sync_mode', 'off')"
+        )
+    return {"identity_outbox": int(_table_exists(connection, "identity_outbox"))}
+
 
 def _sqlite_path(engine: Engine) -> Path | None:
     if engine.url.get_backend_name() != "sqlite" or not engine.url.database:
@@ -587,6 +680,15 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
                     connection.execute(sql)
             elif version == "2026-11-09-01":
                 log.info("Migrazione %s: ricalcolate %s righe", version, _recompute_normalized_prices(connection))
+            elif version in {"2026-12-15-01", "2026-12-15-02", "2026-12-15-03"}:
+                fk_before = set(connection.execute("PRAGMA foreign_key_check").fetchall())
+                counts = _central_identity_sync_c2(connection)
+                fk_after = set(connection.execute("PRAGMA foreign_key_check").fetchall())
+                if fk_after - fk_before:
+                    raise RuntimeError("Migrazione sync identità C2: nuove violazioni foreign key")
+                if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                    raise RuntimeError("Migrazione sync identità C2: controllo integrità fallito")
+                log.info("Migrazione %s: outbox sync identità %s", version, counts)
             elif version in {"2026-12-13-01", "2026-12-13-02"}:
                 fk_before = set(connection.execute("PRAGMA foreign_key_check").fetchall())
                 counts = _product_identity_foundations(connection)

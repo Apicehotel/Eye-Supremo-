@@ -1,8 +1,10 @@
 # Contratto sincronizzazione centrale identità (`identity-sync-v1`)
 
-Stato C1: **schema e validatore preparati nel repository, non applicati a
-Supabase produzione e gateway non deployato**. L'applicazione dello schema e il
-deploy con azioni abilitate richiedono il gate G1 con approvazione esplicita.
+Stato C2: **schema C1, outbox locale e push persistente preparati nel
+repository, non applicati a Supabase produzione e gateway non deployato**.
+L'applicazione dello schema e il deploy con azioni abilitate richiedono il
+gate G1 con approvazione esplicita. Pull/applicazione locale (C3) e coda di
+risoluzione conflitti (C4) non sono ancora implementati.
 
 ## Principi
 
@@ -32,8 +34,10 @@ Migrazione additiva ripetibile
   `_relationships`, `_decisions`, `_product_configs`, `_product_tracking`,
   `_changes`, `_conflicts`, `_uuid_map`, `_product_catalog`;
 - prodotti chiave UUID: omonimi con stesso nome normalizzato restano distinti;
-- un solo alias confermato per ambito/fornitore/descrizione normalizzata e per
-  fornitore/codice normalizzato (indici univoci parziali);
+- C1: un solo alias confermato per ambito/fornitore/descrizione normalizzata
+  e per fornitore/codice; C2 rende l'unicità **temporale** (alias sequenziali
+  non sovrapposti coesistono, sovrapposti in conflitto gateway serializzato)
+  e le relazioni terminali non bloccano una nuova confirmed stessa coppia;
 - colonne additive su `eye_central_invoice_rows`: `row_key`, `row_index`,
   `row_fingerprint`, codice fornitore, `product_uuid`, stato/banda/metodo,
   `identity_reliable`, versione contratto, revisione e `row_status`;
@@ -55,17 +59,31 @@ prima dell'attivazione e con decisione separata.
 
 ## Gateway e flag server
 
-Azioni riconosciute: `identity_register_device`, `identity_push`,
-`identity_pull`, `identity_snapshot`, `identity_conflicts`,
-`identity_shadow_check`.
+Azioni riconosciute: `identity_register_device`, `identity_revoke_device`,
+`identity_transfer_primary`, `identity_push`, `identity_pull`,
+`identity_snapshot`, `identity_conflicts`, `identity_shadow_check`.
+Revoca/trasferimento richiedono conferma esplicita e sono auditati in
+`eye_identity_device_audit` (register/claim/claim negato/revoca/transfer).
+Identità dispositivo = owner actor autenticato + segreto locale casuale:
+generato alla prima attivazione shadow/on, mai mostrato/esportato, inviato
+solo nell'envelope gateway; centrale conserva solo hash SHA-256. Register,
+revoke, transfer, push e shadow richiedono segreto corrispondente; device
+legacy senza owner/hash è `device_identity_unbound_requires_manual_claim`
+(mai claim automatico), mismatch fail-closed. Revoca/transfer da un PC per
+un altro device non è possibile senza il segreto di quel device.
 
 - `EYE_IDENTITY_SYNC_ENABLED` assente o diverso da `true` (default): azioni
   identità rifiutate con lo stesso `403` legacy delle azioni non consentite,
   dopo la stessa autenticazione esistente. Comportamento attuale invariato.
-- Flag `true`: in C1 solo `identity_shadow_check` è operativo e **valida in
-  dry-run senza persistere nulla** (`dry_run=true`, `persisted=false`).
-  Le altre azioni rispondono `501 identity_sync_not_implemented` senza
-  scritture: push/pull/snapshot/conflitti arrivano in C2–C4.
+- Flag `true`: `identity_register_device` registra/aggiorna il dispositivo in
+  modo idempotente (un dispositivo revocato resta revocato; claim primario
+  auditato, primario locale ≠ primario verificato sul centrale finché il
+  register non risponde ok),
+  `identity_push` applica il batch in modo persistente e
+  `identity_shadow_check` esegue la stessa logica in transazione con
+  rollback (`dry_run=true`, `persisted=false`, conflitti previsti senza
+  persistenza). Pull/snapshot/conflitti rispondono ancora
+  `501 identity_sync_not_implemented` senza scritture: arrivano in C3/C4.
 - Body raw cappato in streaming prima del parsing (16 MB generoso per gli
   import legacy; azioni identità abilitate max 1 MB batch + 8 KB envelope
   auth, byte reali misurati sul body ricevuto) e rate limit in-memory solo
@@ -80,6 +98,7 @@ Azioni riconosciute: `identity_register_device`, `identity_push`,
 {
   "contract_version": "identity-sync-v1",
   "device_id": "00000000-0000-4000-8000-0000000000aa",
+  "device_secret": "<segreto locale, mai in log/export>",
   "events": [{
     "contract_version": "identity-sync-v1",
     "event_uuid": "00000000-0000-4000-8000-000000000001",
@@ -128,12 +147,170 @@ segreti/evidenze/candidati). Campi extra innocui sono ignorati e contati in
 `extra_fields_ignored`; contratto diverso da `identity-sync-v1` è rifiutato con
 `contract_unsupported` e risposta `server_contract_versions`.
 
-Esito dry-run per evento: `accepted` con codice `valid_dry_run`, oppure
-`rejected` con codice motivo. Accettato in C1 significa solo «shape valida»:
-non è ack centrale, non assegna sequenza/revisione e non rende l'identità
-condivisa.
+## Outbox locale e push C2
 
-## Test C1
+C2 è **codice preparatorio**, non attivazione operativa: gate G1 (schema
+produzione), scelta/inventario PC primario, pull C3 e risoluzione C4 restano
+separati. Flag locale `central_identity_sync_mode`, default `off`:
+
+- `off`: nessuna cattura/push; legacy esatto.
+- `shadow`: snapshot stabile in dry-run con device locale esistente e actor
+  corrente; decisioni altro actor, eventi sospesi e dipendenti di esclusi
+  esclusi e contati; oltre 200 eventi batch dependency/clash-aware con
+  contesto minimo union-find (dipendenze + un referente per provisional,
+  referente condiviso marca tutti i prodotti referenziati), mai oltre
+  200 eventi/1 MB per batch; risposta validata, nessuna scrittura centrale
+  (l'attivazione shadow registra solo mode/device/segreto locali).
+- `on`: richiede conferma esplicita che questo è il PC primario a ogni
+  attivazione. Un setting legacy `on` senza conferma è bloccato in
+  cattura/push e dichiarato in diagnostica. Snapshot stabile senza suggeriti
+  e senza asserzioni riga; cattura transazionale prodotti, alias/relazioni
+  stabili, decisioni, config/monitoraggio condivisi da tabella stabile (JSON legacy non risolto escluso finché import non lo risolve). Supplier rename/P.IVA,
+  bulk matcher, invoice/row/mode e config/tracking reassign invalidano o
+  riasseriscono le superfici interessate. Terminale mai visto dal centrale
+  (pending mai tentato) viene **cancellato**, mai superseded con
+  `base_revision=0`; terminali ackati/tentati diventano superseded/disabled/
+  null accodati. Entità ackate cancellate/declassate in `off` producono
+  tombstone/downgrade riasserito da ultimo payload ackato alla riattivazione;
+  pending stale mai tentati vengono cancellati e contati.
+- Resolve/merge/undo, i loro **effetti** nella stessa transazione/snapshot e
+  prodotto `merged` sono **sospesi fino C4**; asserzioni
+  riga sono **sospese/non pushate fino C6** (fingerprint/row_key). Retry
+  dead-letter non li sblocca.
+- Chiave fornitore forte solo P.IVA/CF con checksum valido; altrimenti nome
+  canonico senza forma societaria (incluse `S.r.l.s.`/`S.a.p.a.`/
+  cooperativa sociale/`e C.`, `ß`→`ss`), `supplier_key_weak=true` derivato
+  dalla forma; nomi troppo lunghi non vengono troncati in chiave collidente
+  (alias sospeso locale). VAT estera non verificata resta weak per nome.
+  Gateway rifiuta mismatch weak e alias confirmed weak va in conflitto, mai
+  accettato come autorità centrale. Alias/relazioni confirmed/rejected senza
+  provenienza umana/legacy-group dichiarata sono sospesi locali e rifiutati
+  dal gateway (fail-closed); `provisional`/`legacy` solo se referenziati da
+  alias/decisione confermata verificabile, mai per autodichiarazione.
+  Prodotto provisional/legacy e alias/decisione referente syncabile viaggiano
+  come closure atomica nello stesso batch (locale, shadow e gateway
+  union-find su tutti i riferimenti, anche multi-prodotto/gruppi
+  sovrapposti): closure non eleggibile o oltre cap/byte = intero root
+  deferito, mai prodotto senza referente (eccezione barriera sotto); UUID
+  uppercase normalizzati lowercase in closure/sospensioni gateway e chiavi
+  locali legacy, mentre outbox locale non canonico è sospeso invalido; referente già ackato centrale
+  soddisfa il prodotto. Se il referente o il prodotto va in
+  conflitto/rifiuto, il gruppo rollbacka senza prodotto orfano (un prodotto
+  già centrale resta duplicate); alias debole/non syncabile non è referente
+  e resta sospeso.
+- Payload/envelope extra innocui contati ma persistiti solo in allowlist
+  sanitizzata in change log/conflitti/pull futuro.
+- Push: scan completo senza starvation oltre 400 decisioni altro actor;
+  dipendenze ackate e senza eventi pendenti (mancanti riparate da tabella
+  stabile o dipendenti sospesi dichiarati); stessa entità/decisione causale
+  in backoff/conflict/dead/suspended blocca successivi; massimo un evento
+  per entità per batch. `device_counter` locale è solo ordine causale di
+  enqueue: il counter spedito (`shipping_counter`, unico, nullable) viene
+  assegnato al primo claim nell'ordine di spedizione e persistito prima del
+  transport, così eventi saltati (altro actor/backoff/dipendenze) non
+  consumano counter del ledger. Claim atomico tutto-o-niente `pushing`
+  hash-bound (payload/counter/base/change) con token/scadenza e lock
+  identità su mode/push/retry; mode/primario/device ricontrollati a ogni
+  batch e dentro il claim. Evento assegnato con esito ignoto (pushing
+  attivo o retry dopo transport failure) fa da barriera: nessun primo invio
+  nuovo lo supera, il retry riusa stesso uuid/counter. Eventi mai tentati
+  di altro device vengono riassegnati al device corrente allo snapshot;
+  tentati di altro device restano sospesi e lo snapshot crea evento corrente.
+  Register valida owner/revoca/primario unico; push reale solo primario,
+  shadow dry-run anche non primario. Batch malformato/strutturale:
+  early-return HTTP 400, nessun esito per evento, nessun ledger/apply
+  parziale. Counter ledger centrale monotono sul counter di spedizione:
+  replay esatto duplicate, riuso diverso/non monotonia rifiutati, anche
+  conflict/rejected consumano il counter. Esiti in
+  `eye_identity_event_outcomes` append-only per tentativo (PK
+  event_uuid+counter): replay esatto accepted → duplicate stessa
+  seq/revision, conflict/rejected → stesso status/code/conflict_id; outcome
+  noto recuperabile con counter nuovo viene riapplicato per: referente/
+  dipendenza mancante o non confermata, sospesi C4/C6 inclusi unmerge/
+  unarchive/resurrezioni terminali/effetto decisione, upgrade identità senza
+  decisione, base_revision sconosciuta/terminale senza base, archive vs
+  confirm, db_unique/db_constraint, device_counter_reused. Divergenti
+  semantici/duplicate/contraddittori/cicli/decision_vs_decision/
+  base_revision_divergent restano conflitti C4, non recoverable automatici.
+  Localmente i recoverable condizionali ruotano solo quando la condizione è
+  cambiata; rebase su newer solo se mai spedito, mai mutando base di un
+  envelope già spedito. Gruppo referente con errore DB: savepoint per membro,
+  transienti 503 rollback, unique/constraint outcome stabili e fallback
+  singolo senza orfani/poison batch; seed outcome/ledger incoerenti sono
+  counter_reused senza insert. Localmente, e localmente suspended/dead-letter
+  riattivati ruotano uuid con shipping/actor da riassegnare ma conservano il
+  counter causale, così l'ordine della stessa entità non si inverte.
+  Errori DB transienti (lock/statement timeout, deadlock, serializzazione,
+  connessione) rollbackano l'intero batch senza outcome stabile e tornano
+  503 `temporarily_unavailable` retryable. Actor >120, batch >200 e HTTP
+  400/413/501 sono permanenti o dead-letter; 403/409/422/429/5xx restano
+  retryable secondo codice.
+- Gateway: timeout statement 15s/lock 5s impostati prima dell'advisory lock
+  unico (shadow e reale stesso lock), concorrenza identità max 2 richieste
+  (oltre: 429 `identity_rate_limited`, nessuna persistenza) per non saturare
+  il pool condiviso max 5 e affamare le azioni legacy. Ordine dipendenze,
+  duplicate alias/relazione semantici e relazioni
+  inverse/contraddittorie in conflitto, duplicate product anche su update e
+  multipli con `accepted + conflict_id` visibile localmente
+  (`acked_with_conflict`, batch non ok). Multi-challenger conserva ultimi 20.
+  Unique DB diventa conflitto, non dead-letter. `last_acked_seq` avanza solo
+  con batch interamente accepted/duplicate.
+- Transfer/revoke gateway riusciti azzerano localmente mode/primario/verifica
+  centrale (niente capture o diagnostica stale); register con
+  mismatch/revoca azzera la verifica centrale stale.
+- Barriera ledger: il minimo `shipping_counter` assegnato non risolto
+  (anche pending mai ritentato) blocca assegnati maggiori e primi invii;
+  solo la sua closure semantica può partire, in ordine shipping, entro cap
+  200 eventi/1 MB con margine envelope: dipendenza già ackata centrale è
+  soddisfatta anche con update pendente, dipendenza/referente pendente
+  eleggibile entra nella closure. Se la closure è permanentemente
+  ineleggibile (cross-actor, earlier conflict/dead/suspended/invalido) o
+  oltre cap, escape root-only con envelope esatto per risolvere l'esito
+  ignoto (duplicate o conflict recoverable), mai per solo backoff temporaneo. `shipping_actor` persistito al
+  claim: replay solo stesso actor/uuid/counter. Register reclama il
+  primario solo dopo conferma esplicita non ancora verificata; push
+  successivi verificano senza reclaim. Shadow post-push salta ackati
+  identici (restano referenti disponibili), counter simulati sopra il
+  massimo shipping locale noto; summary shadow dichiara events_checked/
+  batches_completed/incomplete e last_shadow locale sanitizzato se parziale
+  o bloccato, UI mostra denominatori e codici parziali. UUID normalizzati lowercase gateway/router, date/offset
+  fail-closed, flag server solo `true` (trim/case-insensitive), rate limit
+  per IP+utente+azione, cap body identità su prefisso streaming 64 KB
+  con escape unicode decodificati. Claim multi-processo serializzato da
+  write-lock SQLite sul setting shipping dentro la transazione di claim;
+  lock identità in-process da solo non è multi-processo.
+- Diagnostica JSON/CSV/UI dalla stessa shape backend: primario locale vs
+  verificato centrale con data/blocco, pending/pushing/suspended/conflict/
+  dead separati per entità, acked e acked-with-conflict (sottoinsieme),
+  unknown-outcome assegnati (sottoinsieme pending+pushing), codici errore
+  (base conflict+dead+suspended), device mismatch e legacy non risolto con
+  basi dichiarate per chiave, segreto configurato (mai valore), decisioni
+  ackate mancanti, asserzioni riga C6 con base, oldest pending/pushing/suspended,
+  last_push/last_shadow sanitizzati (timestamp vuoto/incoerente = null),
+  assegnati non risolti e minimo shipping, conflitti recuperabili,
+  tombstone senza payload, payload invalidi/non-oggetto e prodotti
+  provisional senza referente distinti (sottoinsiemi/basi/actor dichiarati;
+  referente ackato solo da azioni confermanti), shape legacy sanitizzata con
+  bucket unknown preservando somme,
+  pull C3 non applicato. UI valida shape status e risultati azione fail-closed
+  (campi/enum/cross-field/somme mappe/esiti), tone warn per problemi
+  dichiarati (sospesi attesi C4/C6 e pending in off da soli non sono warn;
+  pushing vecchio sì), messaggi con basi/sottoinsiemi e motivi pulsanti
+  visibili associati, focus ripristinato, alert per bloccato/errore; CSV
+  elenca le stesse metriche con note di base, missing distinto da zero,
+  guard su shape parziali e hardening formule Cf/bidi/NUL. Nessun test
+  DOM/browser dedicato DataHealth.
+
+Performance dichiarata: snapshot/push locale preload e cache; gateway batch
+max 200 serializzato da advisory lock, pre-pass outcome/ledger bulk e clash
+con filtri/limit SQL, duplicate product cap 20 dichiarato, pool
+gateway max 5 con concorrenza identità max 2, timeout statement/lock
+15s/5s prima dell'advisory lock e transport locale
+connect/read/write/pool 5/20/10/5s, indici C2 su primario/counter/supplier/
+decisioni/conflitti/change/audit/ledger. Benchmark locale con 2.000 prodotti
+inventati nel test di regressione; nessun benchmark produzione.
+
+## Test C1/C2
 
 - `supabase/tests/identity_sync_validator_test.ts`: shape reale valida,
   suggeriti/candidati/autorità autodichiarata rifiutati, actor/device/duplicati/
@@ -149,10 +326,437 @@ condivisa.
   append-only, snapshot/source-key vincolati, colonne riga presenti. UUID
   univoci per run e advisory lock condiviso col test di integrazione:
   ripetibile sullo stesso DB e serializzato nello stesso processo CI.
+- `supabase/tests/identity_sync_push_test.ts`: su Postgres locale di test
+  register idempotente, referente multi-prodotto union-find, referente
+  separato recuperato con counter nuovo (outcome append-only per tentativo),
+  push shape reale
+  prodotto/alias/config/decisione/asserzione riga, replay duplicate,
+  alias divergente e config da base vecchia in conflitto senza LWW,
+  suggerito rifiutato con batch che continua, decisione opposta di altro
+  dispositivo in conflitto, shadow con rollback senza persistenza,
+  dispositivo revocato rifiutato. UUID/codici univoci per run: ripetibile
+  sullo stesso DB.
+- `backend/tests/test_central_identity_sync_c2.py`: off senza cattura,
+  snapshot stabile senza id locali/testo libero, coalescing e rollback
+  transazionale, ack/conflict/dead-letter, backoff e ripresa, risposta
+  incoerente senza ack, decisione di altro actor pending, shadow senza
+  scritture locali, asserzione riga solo affidabile in `on`, chiave
+  fornitore debole, diagnostica Salute dati, API sync e migrazione locale
+  additiva ripetibile con backup.
 - CI `central-identity`: `deno check` gateway e il comando esistente su
   `supabase/tests/identity_integration_test.ts`, che importa e registra anche
-  i due test C1 qui sopra (schema ignorato senza database locale di test).
+  i test C1/C2 qui sopra (schema/push ignorati senza database locale di test).
+- `backend/tests/test_central_identity_sync_c2_review.py`: primario/blocco,
+  weak checksum, sospesi C4/C6, duplicate candidate visibile, >400 actor,
+  dipendenze, supplier/config reassign, terminali snapshot e benchmark
+  2.000 prodotti inventati.
+- `backend/tests/test_central_identity_sync_c2_riverifica.py`: terminale
+  pre-push cancellato, off→on stale/tombstone/downgrade, effetti undo
+  sospesi, shadow >200 dependency-aware, summary shape reale product_review,
+  provenienza/range fail-closed, weak forme legali/unicode, counter floor/
+  device mismatch, dipendenza mancante riparata.
+- `backend/tests/test_central_identity_sync_c2_finale.py`: ciclo shadow
+  prodotto/referente, segreto locale (generazione/retention/non esposizione/
+  blocco se mancante), referente alias/decisione al cap, acked mancanti,
+  errori register/revoke/transfer e mapping router.
+- `backend/tests/test_central_identity_sync_c2_verifica.py`: counter di
+  spedizione assegnato al claim (altro actor/retry stabile/barriera esito
+  ignoto), referente multi-prodotto e ackato, effetto undo sticky da
+  snapshot, shadow catena union-find entro cap 200, dead-letter retry come
+  nuovo evento, deactivate primario locale, device cambiato recuperato.
+- `backend/tests/test_central_identity_sync_c2_verifica2.py`: barriera
+  minimo shipping/actor spedizione, shadow post-push ackati identici e
+  offset counter, tombstone senza payload, timestamp vuoti, rotazione
+  recoverable con ordine entità, register claim solo post-conferma,
+  shadow parziale, closure oltre cap, ack revision non avanzata.
+- `backend/tests/test_central_identity_sync_c2_verifica3.py`: deadlock
+  barriera×dipendenza/referente ruotato cross-actor e cap, recoverable base
+  mutata/sticky C4/condizionali, UUID uppercase legacy, diagnostica crash/
+  shape/referente/CSV e shadow parziale/last_shadow.
+- `frontend/tests/identitySync.test.ts`: validator shape reale/cross-field e
+  risultati azione, shadow parziale con denominatori, summary/tone (sospesi
+  attesi/off/pushing), messaggi con basi/sottoinsiemi/codici e risposta
+  vuota/incoerente non confermata.
+- `supabase/tests/fixtures/producer_snapshot_events.json`: envelope generati
+  dal producer backend su dati inventati (segreto chiaramente finto, coppia
+  provisional+referente), validati dal gateway (shape reale producer→gateway).
 
-Limiti dichiarati: nessun test su Supabase produzione, gateway deployato o PC
-reale; nessuna outbox/pull/conflitti applicativi in C1; catalogo online resta
-per nome dichiarato non verificato finché C7/G5.
+Limiti dichiarati: nessun test su Supabase produzione, gateway deployato, PC
+reale o DOM/browser DataHealth; pull/applicazione locale C3 e risoluzione
+conflitti C4 non ancora
+implementati (i conflitti C2 sono registrati e dichiarati, non risolubili da
+UI); asserzioni riga C6 sospese; catalogo online resta per nome dichiarato
+non verificato finché C7/G5.
+
+
+## Verifica C2 117fbd8
+
+- Barriera: escape root-only ammesso se earlier pending è permanentemente ineleggibile (actor diverso, payload invalido, dipendenza permanente); vietato per backoff, pushing o eleggibilità temporanea.
+- Ledger: replay esatto o mismatch `event_uuid` con counter nuovo consuma quel counter; riuso successivo respinto.
+- Recoverable loop-prone (`identity_state_upgrade_without_decision`, referenced missing/not-confirmed, db recoverable, counter reused): attempts preservati in rotazione, backoff esplicito, cap 8 tentativi; upgrade ruota prima solo con evidenza referente ackata più recente.
+- Shadow: representative clash alias scelto tra overlap reali di validità e scope/codice; relazioni per categoria/direzione; duplicati prodotto per attributi completi; decisioni per `source_key` e `idempotency_key`.
+- Gruppo provisional: config, tracking e relationship verso provisional sono accettati solo se il prodotto è referenziato da alias/decisione confermata nello stesso gruppo o già ackato; senza referente restano conflict recoverable.
+- Diagnostica: entity/status `unknown`, invalid in tutti gli status, codici macchina sicuri fuori vocabolario dichiarati come warning, shadow bloccato `mode_changed`, `legacy_invalid`, counter spedizione invalido, `last_shadow`/`last_push` sanitizzati e verified primario solo coerente. CSV distingue missing da zero. Seed outcome accepted senza change/seq/revision coerenti o conflict non aperto non produce ack; outcome esatto device corrente prevale su outcome altro device. Upgrade evidence include related_product_uuid e mark_variants; db_constraint recoverable solo 23502/23503/23514/23P01.
+
+## Verifica C2 403de67
+
+- Gruppo provisional locale/shadow/gateway: config, tracking e relationship
+  viaggiano con prodotto provisional e referente alias/decisione nello stesso
+  batch; referente già ackato coerente (payload completo, hash, provenienza,
+  validità temporale) soddisfa anche se assente localmente. Closure con
+  backtracking: referente alternativo valido non è avvelenato da referente
+  clash/ineleggibile o dipendente fallito; verifica finale referente prima
+  del commit gruppo, mai provisional orfano se alias referente viene
+  superseded/retarget nello stesso batch.
+- Barriera: root sospeso con shipping assegnato ed envelope conservato blocca
+  indipendenti ed è dichiarato `barrier_root_suspended`; gateway propaga
+  barriera sospesa da undo_of/conflict_id/merge/alias al prodotto e blocca
+  decisioni effetto, senza barriera da eventi invalidi/counterRejected.
+- Replay: duplicate senza seq/revision su replay già tentato diventa marker
+  locale `duplicate_without_revision` senza invalidare altri risultati;
+  conflict senza conflict_id è outcome noto; gateway replay
+  duplicate_content/decision/idempotency, conflict senza ID/risolto e
+  replay-del-replay non diventano counter_reused permanente.
+- Recoverable: cap/backoff per tutti i codici, evidenza solo referente/state
+  ackato coerente non futuro; cap superabile una volta con evidenza nuova,
+  gateway retry_after/cap tentativi ed evidenza challenger con conteggio.
+- DB infra gateway: classificatore condiviso; solo vincoli dati producono
+  outcome evento, infra/schema/privilegi/unknown = 503 senza outcome con
+  Retry-After; commit ambiguo dichiarato outcome_unknown.
+- Diagnostica/CSV/UI: shipping assigned/unknown/min solo counter >0,
+  invalid/duplicate/barrier/recoverable cap-backoff separati,
+  `sync_mode_invalid`, `counter_setting_invalid`,
+  `central_primary_verified_mismatch` per qualsiasi evidenza verified
+  incoerente, referente basis pending/suspended/pushing + dipendenti,
+  last_shadow strict speculare validator UI, CSV missing≠zero anche mappe
+  vuote con totale positivo e tipi invalidi.
+
+## Verifica C2 a370a6e
+
+- Barriera: root `suspended` con shipping assegnato blocca indipendenti
+  anche se già tentato (esito centrale potenzialmente ignoto); summary con
+  `barrier_root_suspended`/`barrier_root_actor_mismatch`/
+  `barrier_root_invalid`/`barrier_root_backoff`/`barrier_root_dependency`/
+  `barrier_root_limit`. Diagnostica shipping raw-safe: testo/reali/zero/
+  negativi invalidi dichiarati, mai crash né assegnati.
+- Referente gateway: ricerca polinomiale cancellazione iterativa + greedy
+  (max 96 trial), 1 clash tra 10-12 validi non avvelena il core, coppie
+  >12 conservate; decisione referente include alias citato nel core.
+  Locale/shadow: closure config/tracking/relationship richiede referente
+  anche con prodotto provisional ackato; shadow minimal con potatura,
+  provisional attivo senza referente mai inviato da solo.
+- Recoverable: cap 8 anche su outcome `rejected`, attempts gateway solo
+  da prior coerenti con ledger, evidenza solo ackata coerente
+  (payload/hash/stato/provenienza, timestamp non futuro oltre skew),
+  conditional-ready non bypassa backoff, retry clampato 0-3600 anche con
+  prior futuro, cap superabile con evidenza ackata nuova.
+- Archive pre-C4: archive causale con `base_revision` coerente è chiusura
+  terminale anche con referente alias/decisione (evidenza storica);
+  dopo archive l'alias terminale è ammesso. Archive provisional senza
+  referente ammesso. Divergenza concorrente resta `base_revision_divergent`.
+- `last_shadow`: skipped snapshot esclusi non sono sottoinsieme di
+  `events` (solo `skipped_limit` lo è); invarianti batch/conflict_opened/
+  codici per status/error_code solo se blocked, speculari backend/UI.
+- Prior/seed gateway: prior altro device non avvelena, settled cross-device
+  duplicate, outcome code allowlist per status, seed accepted senza
+  entità/change non ackato, referente seed riverificato con validatore
+  producer, classificatore DB senza prefisso `23`.
+- Mode setting canonico esatto (`" ON "` = off + invalido), counter
+  setting oltre 2^53-1 invalido fail-closed, classificatori
+  recoverable/suspended/sticky exact, CSV mappe/summary tipizzati
+  (invalido = missing), validator UI device_mismatch/action matrix.
+
+## Verifica C2 c9b38b7
+
+- Invalid/dead-letter: payload localmente invalido = suspended
+  `invalid_payload_local` con shipping risolto; gateway `*_invalid` su
+  payload localmente valido = dead-letter col codice gateway conservato,
+  mai loop di rispedizione. Invalido strutturale (UUID/entity/hash) chiuso
+  localmente suspended, indipendenti procedono; batch invalid non è più
+  dead-letter generico.
+- Barriera: root escape con stessi gate actor/device/backoff/earlier;
+  claim rivalida barriera/eleggibilità sotto write-lock e rescanna se la
+  selezione è stale. Gateway: root prodotto merged, root precomputed
+  sospeso C4 (replay/backoff/cap) e closure su tutti i riferimenti evento/
+  summary fanno barriera intra-batch; undo/resolve con target assente non
+  sono resolved.
+- Recoverable: evidenza cap solo pertinente al codice, ackata coerente con
+  hash esatto, non futura, più nuova dell'outcome e consumata una volta
+  (watermark locale `recoverable_evidence_at`; gateway: evidenza centrale
+  successiva all'ultimo outcome). Referente pending bypassa backoff solo
+  se syncabile/confermante, coerente, device compatibile e backoff scaduto.
+- Diagnostica/CSV/UI: referente relationship conta 2 prodotti (bound shape
+  reale), primario ID uguali senza conferma by/at = non confermato,
+  oldest con timestamp invalidi contati per status
+  (`*_invalid_timestamp_events`, oldest solo da timestamp validi),
+  assigned/min su pending+pushing+suspended, last_push con
+  `conflict_opened` persistito e shape strict, last_shadow
+  `conflict_opened <= accepted+duplicate+conflict` e codici
+  accepted/duplicate esatti, validator azioni mode_changed/device canonico
+  (UUID v1-v5 variante 89ab), CSV cross-field incoerente = missing
+  dichiarato, mai zero.
+- Gateway validator: chiavi prototipo (`toString`, `constructor`,
+  `__proto__`) in action/summary rifiutate senza throw né persistenza;
+  replay outcome codici permanenti/conflict completi e metadata
+  recoverable su replay esatto senza incrementare attempts.
+
+## Verifica C2 2fc003f
+
+- Root strutturale locale: UUID/entity/hash/change_type/counter corrotti
+  (anche raw SQLite testo/reali/negativi) chiudono suspended
+  `invalid_payload_local` dichiarato, mai riattivati pending né spediti;
+  shipping risolto solo dall'owner (cross-actor resta barriera finché
+  l'owner chiude senza spedire), shipping_counter corrotto conservato come
+  evidenza e non barriera assegnata. Evento oltre 8192 byte: dead-letter
+  `event_too_large` stabile al claim, mai spedito. Claim `pushing` con
+  `claimed_at` futuro oltre skew 5 minuti (o non parsabile) recuperato come
+  scaduto dichiarato. Conflict `*_invalid` = dead-letter stabile come
+  rejected (payload locale invalido = suspended locale).
+- Referente pending bypassa backoff recoverable solo se eleggibile in
+  closure (earlier/actor/change_type/counter/device/backoff/envelope);
+  referente ineleggibile non ruota né ack da solo il dipendente.
+- Gateway cap recoverable: sblocco solo se la precondizione del codice è
+  ora soddisfatta (riferimenti presenti per `referenced_product_missing` e
+  affini, referente alternativo/terminale per orfani provisional, alias
+  coerente per decisione-alias, entità presente per base seed) o, per db
+  recoverable, entità pertinente cambiata nella finestra
+  (ultimo tentativo, ora DB + 5s]; evidenza irrilevante/futura non sblocca,
+  tentativo sbloccato la consuma. Codici sospesi C4/C6 e counter riusato:
+  nessuna evidenza centrale sblocca il cap. Referente seed senza change
+  log coerente non è ackato; outcome seed con SQLSTATE sconosciuto è
+  incoerente (`device_counter_reused`), non replay stabile.
+- Barriera gateway: closure bulk alias→prodotto→`merged_into` a catena,
+  decisione→riferimenti, summary alias/prodotto, incumbent/challenger
+  conflitto; target merged payload e centrale entrambi conservati; root
+  sospeso rifiutato per counter/validazione con dipendenza nota blocca i
+  dipendenti intra-batch, indipendenti liberi.
+- Selezione referente gateway lineare in savepoint (candidato applicato al
+  massimo una volta per passaggio), rappresentanti per need ordinati per
+  diversità (coppia necessaria >12 con decoy), budget tentativi adattivo e
+  deadline selezione sotto advisory lock; copertura parziale fail-closed.
+- Diagnostica referente: tombstone superseded/expired/archived/merged e
+  config/tracking/relationship di prodotto ackato confirmed coerente non
+  contano come bloccati. CSV: solo valori validati/coerenti esportati,
+  missing/incoerente = cella vuota con nota (mai 0/false inventati),
+  timestamp corrotti/futuri vuoti, codici fuori vocabolario non esportati,
+  last_push/last_shadow incoerenti vuoti in blocco. Validator azioni:
+  `mode_changed` solo push verso off/shadow.
+
+## Verifica C2 8de7ab3
+
+- `shipping_actor` è normalizzato (strip/NFC/casefold, blank = nessun owner)
+  in ogni confronto root/claim/barriera: root strutturale con owner blank o
+  stesso actor in forma non canonica chiude suspended e risolve shipping;
+  owner diverso resta barriera finché non chiude lui.
+- Referente decision/alias bypassa il backoff recoverable solo se tutta la
+  closure è eleggibile: dipendenze `related_product_uuid`/`alias_uuid`
+  dead-letter, suspended o in backoff rendono il referente ineleggibile e
+  il prodotto resta in conflict/backoff, mai ackato da solo.
+- Cap recoverable locale: evidenza pertinente ackata nello stesso
+  batch/timestamp dell'outcome cap sblocca una volta
+  (`evidence_at >= updated_at`); watermark consumato strettamente precedente
+  impedisce il riuso. Gateway: evidenza cap pertinente applica subito,
+  senza rinvio dal backoff residuo.
+- Tombstone config all-null e tracking `enabled=false` sono esenti dal
+  requisito referente in locale, diagnostica e gateway (come alias/
+  relationship terminali), se il prodotto esiste localmente.
+- Timestamp/attempts raw corrotti in outbox/state non crashano push né
+  diagnostica: sanitizzazione raw pre-pass sotto write-lock, evento tentato
+  corrotto chiuso suspended `invalid_payload_local` dichiarato con shipping
+  risolto solo owner/blank, `next_attempt_at` corrotto clampato a +1h,
+  attempts corrotti marker strutturale stabile.
+- Validator frontend shape reali: `mode_changed` dry-run bloccato con
+  destinazione off/shadow/on; `mode_or_primary_changed` pre-summary
+  (`persisted=false,pushed=0`) e summary persistito con mode corrente
+  off/shadow/on sovrascritto dalla diagnostica; messaggi mai "sync spenta"
+  o "nessuna scrittura" per push bloccato/persistito.
+- Diagnostica referente: ref inventate/non-UUID ed entity mismatch contano
+  come payload invalidi, non come referente bloccato. CSV/frontend/backend
+  condividono vocabolario codici producer per prefisso: suffisso generico
+  non rende noto un codice (`banana_invalid`, `db_unique:banana`,
+  `gateway_http_599` fuori vocabolario/non esportati; SQLSTATE e status
+  HTTP producer reali noti).
+- Gateway selezione referente: deadline globale multi-componente sotto
+  advisory lock oltre al budget per-componente; oltre il globale copertura
+  parziale fail-closed, dipendenti scoperti in conflitto recoverable senza
+  `applyOne`, nessun provisional orfano.
+- Precedenza deterministica: envelope oltre 8192 byte mai tentato/assegnato
+  = dead-letter `event_too_large` anche se strutturalmente invalido;
+  tentato/assegnato strutturalmente corrotto resta suspended dichiarato.
+  Conflict/rejected `invalid` e `*_invalid_*` (es. `config_invalid_extra`)
+  chiudono come `*_invalid`: dead-letter se payload locale valido,
+  suspended locale se invalido, mai loop.
+- Timestamp producer diagnostici (`last_push`, `last_shadow`, oldest,
+  verified) futuri oltre skew 5 minuti sono invalidi in backend, frontend
+  e CSV; `decided_at` payload mantiene tolleranza gateway separata.
+
+## Verifica C2 bc80c84
+
+- Actor con caratteri di controllo/Cf non è identità valida: root con
+  `shipping_actor` contenente NUL/zero-width non deadlocka la barriera e
+  push actor corrotto non viene spedito. `shipping_actor` senza
+  `shipping_counter` assegnato è prenotazione owner: solo lui può
+  claimare, envelope mai con actor diverso dall'autenticato.
+- Referente decision: dipendenza `related_product_uuid` in conflict
+  recoverable/backoff o pushing rende il referente ineleggibile per il
+  bypass backoff; solo il prodotto root in conflict recoverable ruota
+  nella stessa closure.
+- Diagnostica: `acked_decisions_missing_local` conta solo state decision
+  ackati coerenti (status/revisione/payload/hash/UUID); referente pending
+  con dipendenza permanente non è disponibile e il prodotto resta
+  dichiarato `referente_blocked`.
+- Tombstone config/tracking esente referente solo con prodotto già ackato
+  centrale; prodotto provisional locale senza state ackato sospende
+  `dependency_missing_local` dichiarato, mai pending per sempre.
+- Gateway barriera reverse: retarget alias/relationship dal prodotto root
+  sospeso è bloccato usando i riferimenti centrali correnti, anche se il
+  payload nuovo punta altrove. Deadline selezione referente con fetta equa
+  del budget globale per componente; replay cap `retry_after_seconds`
+  decade col tempo trascorso; sola riga config/tracking/relationship senza
+  prodotto referente non sblocca il cap.
+- Vocabolario codici producer esatto backend/frontend/CSV: prefisso noto
+  con suffisso inventato (`product_banana_invalid`) è `unknown`/incoerente,
+  mai esportato come codice noto. Validator frontend:
+  `mode_or_primary_changed` persistito richiede `blocked=true`.
+- Raw outbox: status sconosciuto e attempts enormi chiudono suspended
+  `invalid_payload_local` stabile; candidati referente locali con diversità
+  di firma (cap 24/tipo) contro decoy oltre i primi 12.
+
+## Verifica C2 6d372e2
+
+- Actor canonica unica locale/gateway: `strip().lower()`, niente
+  casefold/NFC (`ß` non equivale a `ss`, `ß×61` valido, nessuna
+  collisione `ß×60`/`s×120`); lunghezze in code point anche gateway
+  (61 emoji valide). Actor >120, formula o controllo/Cf non è identità:
+  `shipping_actor` invalido non crea owner né deadlocka indipendenti,
+  `set_sync_mode` valida come push, envelope valida actor e bound
+  counter/base max-safe, `_text_ok` replica `isText` gateway
+  (`decided_by="=admin"` invalido locale, non dead-letter).
+- State ackato usato solo se coerente (`_coherent_acked_payload`,
+  revision max-safe): esenzione tombstone, soppressione enqueue,
+  snapshot, repair e referente non si accontentano di `revision > 0`.
+  Tombstone con state incoerente suspended dichiarato
+  `dependency_missing_local`, mai pending muto; outcome conflict non
+  sovrascrive lo snapshot ackato coerente (evidenza cap preservata,
+  ruota una volta). Diagnostica nuova metrica
+  `acked_state_incoherent` in JSON/UI/CSV.
+- `referente_blocked` replica eleggibilità earliest closure: earliest
+  dipendenza dead/suspended/invalida/attempts enormi blocca dichiarato,
+  referente dietro earlier eleggibile è disponibile, dependent con
+  earlier permanente stessa entità non è over-taint referente.
+  Attempts bound 1.000.000 in diagnostica/referente/cap.
+- Gateway barriera reverse completa: closure segue anche
+  `merged_into` all'indietro (catene 1-3 anelli) e prodotto→alias;
+  retarget alias/relationship, decision alias-only, alias terminale e
+  tombstone su prodotto merged verso root sospeso bloccati, incluso
+  cap `decision_effect`. Deadline: slice riservata anche ai dipendenti
+  coperti (deferiti recoverable oltre slice, componenti successive non
+  affamate). Decoy firme distinte >12: pre-screen isolamento esclude
+  infeasible per clash/provenienza, coppia valida trovata.
+- Vocabolario outcome gateway allowlist esatta status×codice (niente
+  suffissi inventati replayati); `dependency_missing_central`, codici
+  template validator e `forbidden_field:*` normalizzato coerenti
+  backend/frontend/CSV. `last_acked_seq` clampato al max seq reale;
+  evidence referente/change paginata con bound dichiarati
+  1000/2000/1000 e filtro revision. Replay cap `retry_after` dal più
+  recente outcome matching, outcome futuro oltre skew incoerente, cap
+  `decision_effect` con root risolto non resta chiuso,
+  `device_counter_reused` retry dichiarato 30s.
+## Verifica C2 8599822
+
+- Payload corrotto fail-closed prima di hash/serializzazione/digest:
+  surrogate lone, depth/nodi/stringhe oltre bound, cicli e huge sono
+  invalidi locali o `payload_too_deep`/`event_too_large` gateway, mai
+  crash. Payload locale allowlist per entità e summary decision mirror
+  gateway: extra innocui/forbidden non diventano evidence ackata né
+  hash divergente; extra summary decision conteggiati una volta nel
+  risultato e nel totale batch, response extra bound/coerente.
+- Actor/decided_by/owner/auth: solo forma canonica esatta producer
+  `strip().lower()` già applicata, 1..120 code point, niente Cc/Cf
+  (C1 incluso), surrogate, formula o non-stringa coercita. Vale per
+  alias/relationship in ogni status, decision actor, envelope,
+  provenienza, `aliasSyncable`, evidence centrale SQL+revalidazione,
+  register/revoke/transfer/push owner. Username/PIN gateway strict
+  stringa. Testo libero producer rifiuta C1/surrogate; `_clean`/CSV
+  rimuovono Cf/surrogate prima del controllo formula.
+- `acked_state_incoherent`: base dichiarata righe state grezze prima
+  del dedup per entità (`acked_state_incoherent_basis` JSON/UI/CSV);
+  duplicato incoerente nascosto da state coerente, status
+  `ACKED`/`acked `/sconosciuto con payload e revision
+  testo/float/negativa/bool/oltre max-safe sono contati. Evidence
+  referente ackata solo da state preferito per entità: terminale
+  preferito cancella referente precedente.
+- Referente cap dichiarato: firma alias senza `alias_uuid` (diversità
+  reale), cap push 24/tipo e shadow 12/tipo; truncazione candidati
+  eleggibili = `skipped_limit`/temporaneo, mai permanent o escape
+  root-only. Basis diagnostica dichiara cap non considerato.
+- Cap `decision_effect_suspended_until_c4`: root assente dal batch
+  non è evidenza e non sblocca; sblocca solo root presente nel batch
+  e provato risolto a centrale, senza root non risolto che copra i
+  riferimenti. Locale resta fail-closed al cap senza loop.
+- Deadline pre-screen gateway: riserva 40% tentativi e finestra a
+  selectCore; budget/deadline controllati e tentativi conteggiati per
+  prodotto need, supporto e candidato; slice componente dinamica sul
+  tempo globale residuo/componenti rimaste anti-starvation. Singolo
+  `applyOne` resta soft-deadline dichiarato.
+- Doppio conteggio: `conflict_opened` e recoverable/cap/backoff
+  dichiarati sottoinsiemi in UI; label last_shadow non somma
+  `conflict + conflict_opened`. Validator frontend basis bounded
+  senza Cc/Cf/C1/surrogate.
+
+## Verifica C2 1c705ed
+
+- Enum payload non-stringa (`[]`/`{}`) fail-closed locale senza crash
+  diagnostica; JSON locale/gateway response rifiuta chiavi duplicate e
+  costanti non finite, DAG condiviso bounded accettato, cicli respinti.
+- Cap 200: bound nodi per evento, non batch; 200 eventi validi con extra
+  bounded non diventano `payload_too_deep` permanente. Codici batch-level
+  sono retryable locali, mai dead-letter per-evento. Body gateway
+  null/non-oggetto = 400; duplicate top-level anche con escape Unicode e
+  whitespace arbitrario respinte.
+- Evidenza cap consumata una volta tramite fingerprint
+  revision/hash/stato/change (`recoverable_evidence_key` locale,
+  `cap_evidence_key` outcome centrale): duplicate ack/touch/precondizione
+  stantia non riaprono il cap. Referente centrale richiede change +
+  outcome + ledger coerenti, device con hash segreto e non revocato al
+  tempo del change; ramo decisione riverifica alias completo e undo
+  provenuto. Alias validità UTC, anni 1900-2100, stato `expired`
+  terminale dichiarato.
+- Deadline: push locale non inizia nuovi batch oltre 150s
+  (`push_deadline_exceeded`); gateway deferisce oltre 12s e applica
+  statement timeout residuo per evento, closure cappata fail-closed.
+- Summary after ghost respinto, riferimenti summary verificati esistenti
+  in apply; extra failBatch/normale coerenti e bound totale 200.000;
+  forbidden code sanitizzato. Outcome seed entity×codice e duplicate
+  change actor/device/counter verificati.
+- Clean Cf/Cs/NBSP, actor/testo senza spazi Unicode non canonici, CSV
+  frontend/backend parity NBSP numerico/testo, Cf e formula fullwidth.
+  Basis referente reale entro cap condiviso 400 JSON/UI/CSV; validator
+  frontend ghost mode/row-assertions/codici/timestamp/map cardinality e
+  verified oltre 30 giorni dichiarato da riverificare.
+## Verifica C2 4c20549
+
+- Payload corrotti con valori unhashable in enum, marker, `row_key`/hash e
+  dipendenze sono fail-closed senza eccezioni che blocchino cattura,
+  diagnostica o push; tipo entità/UUID mancanti non creano eventi.
+- Il vocabolario outcome è mirror esatto gateway per status: unità prodotto,
+  mismatch summary UUID, `duplicate_product_candidate`, codici recoverable /
+  suspended / invalid segmentati e cap gateway con SQLSTATE dati riconosciuti.
+  La risposta push accetta la shape reale (`server_contract_versions`,
+  `last_acked_seq`, duplicate candidates) e rifiuta code/top-level/extra
+  incoerenti; l'extra per risultato è cappato a 1.000 e il totale è
+  proporzionato ai risultati.
+- `payload_too_deep` per-evento è deterministico e chiude in dead-letter;
+  a livello batch il gateway lo intercetta prima della transazione, senza
+  ledger/outcome parziali. Il retry da eccezione trasporto per batch/body
+  troppo grandi è bounded; la deadline locale di 150 secondi è ricontrollata
+  dopo la selezione e prima del claim.
+- Seed device legacy non canonico non viene sovrascritto se esiste qualunque
+  evidenza in state, counter, segreto o last_push. Timestamp, CSV e frontend
+  condividono forma reale, fraction 1–6 e offset massimo 14:00; `%` è
+  prefisso formula su producer, gateway e diagnostica. UUID del contratto
+  sono v1–v5 lowercase canonici lato producer e gateway.
+- Frontend: fixture diagnostiche relative al momento del test, date
+  impossibili respinte, totali shadow distinti dagli eventi controllati
+  (cap 20.000) e risposte azione con diagnostica parziale senza contratto
+  rifiutate.

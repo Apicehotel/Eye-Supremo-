@@ -20,7 +20,7 @@ export const api = async <T>(path:string, options?:RequestInit):Promise<T> => {
     const response = await activeDataService.raw('core', path, {...options, headers:securedHeaders(options?.headers)});
     if(options?.signal?.aborted)throw new DOMException('Richiesta annullata','AbortError');
     if(response.status===401&&currentSession()===sentSession){clearAuth();window.dispatchEvent(new Event('eye-auth-expired'))}
-    if(!response.ok) {const body=await response.json().catch(()=>null);throw new Error(typeof body?.detail==='string'?body.detail:(body?.detail?.message||'Operazione non riuscita'))}
+    if(!response.ok) {const body=await response.json().catch(()=>null);throw new Error((typeof body?.detail==='string'?body.detail:(body?.detail?.message||body?.message||'Operazione non riuscita'))+((body?.detail?.code||body?.code)?` (${body?.detail?.code||body?.code})`:''))}
     return response.json();
   } catch(error) {
     if(error instanceof TypeError) throw new Error('Backend locale non raggiungibile. Avvia Eye Supremo e riprova.');
@@ -34,7 +34,7 @@ export const eyeApi = async <T>(path:string, options?:RequestInit):Promise<T> =>
     const response = await activeDataService.raw('eye', path, {...options, headers:securedHeaders(options?.headers)});
     if(options?.signal?.aborted)throw new DOMException('Richiesta annullata','AbortError');
     if(response.status===401&&currentSession()===sentSession){localStorage.removeItem('eye-supremo.session');localStorage.removeItem('eye-supremo.user');window.dispatchEvent(new Event('eye-auth-expired'))}
-    if(!response.ok) {const body=await response.json().catch(()=>null);throw new Error(typeof body?.detail==='string'?body.detail:(body?.detail?.message||'Operazione non riuscita'))}
+    if(!response.ok) {const body=await response.json().catch(()=>null);throw new Error((typeof body?.detail==='string'?body.detail:(body?.detail?.message||body?.message||'Operazione non riuscita'))+((body?.detail?.code||body?.code)?` (${body?.detail?.code||body?.code})`:''))}
     return response.json();
   } catch(error) {
     if(error instanceof TypeError) throw new Error('Backend locale non raggiungibile. Avvia Eye Supremo e riprova.');
@@ -45,7 +45,7 @@ export const eyeApi = async <T>(path:string, options?:RequestInit):Promise<T> =>
 export const eyeBlob = async (path:string, options?:RequestInit):Promise<Blob> => {
   try {
     const response = await activeDataService.raw('eye', path, {...options, headers:securedHeaders(options?.headers)});
-    if(!response.ok) {const body=await response.json().catch(()=>null);throw new Error(typeof body?.detail==='string'?body.detail:(body?.detail?.message||'Operazione non riuscita'))}
+    if(!response.ok) {const body=await response.json().catch(()=>null);throw new Error((typeof body?.detail==='string'?body.detail:(body?.detail?.message||body?.message||'Operazione non riuscita'))+((body?.detail?.code||body?.code)?` (${body?.detail?.code||body?.code})`:''))}
     return response.blob();
   } catch(error) {
     if(error instanceof TypeError) throw new Error('Backend locale non raggiungibile. Avvia Eye Supremo e riprova.');

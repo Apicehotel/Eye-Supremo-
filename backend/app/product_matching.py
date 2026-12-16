@@ -2901,6 +2901,7 @@ def _rebuild_product_candidates_locked(
 
     match_inserts: list[dict[str, Any]] = []
     match_updates: list[dict[str, Any]] = []
+    changed_match_row_ids: list[int] = []
     row_product_updates: dict[int | None, list[int]] = defaultdict(list)
     now = datetime.now()
     for cluster, candidate, alias in evaluated_clusters:
@@ -2953,6 +2954,7 @@ def _rebuild_product_candidates_locked(
                         "version": 1,
                     }
                 )
+                changed_match_row_ids.append(row.id)
                 report["row_matches_created_or_updated"] += 1
             elif product_id_changed or any(
                 getattr(existing, key) != value for key, value in values.items()
@@ -2966,12 +2968,19 @@ def _rebuild_product_candidates_locked(
                         "version": int(existing.version or 1) + 1,
                     }
                 )
+                changed_match_row_ids.append(row.id)
                 report["row_matches_created_or_updated"] += 1
 
     # Commit a blocchi: il write lock SQLite viene rilasciato tra un
     # blocco e l'altro. Un'interruzione lascia stato parziale ma
     # idempotente: la firma/report finali non vengono salvati e il
     # controllo stale rigenera.
+    if changed_match_row_ids:
+        # Core bulk bypassa before_flush: C2 invalida asserzioni legacy
+        # (sospese fino a C6) per le righe toccate, prima dei commit chunk.
+        from .identity_sync import capture_matcher_bulk
+        capture_matcher_bulk(db, changed_match_row_ids)
+        db.flush()
     for target_product_id, changed_row_ids in row_product_updates.items():
         for start in range(0, len(changed_row_ids), 1000):
             db.execute(

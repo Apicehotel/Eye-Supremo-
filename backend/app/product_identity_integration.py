@@ -32,7 +32,7 @@ import json
 import math
 import uuid as uuid_module
 from collections import Counter, defaultdict, deque
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import lru_cache
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -1282,11 +1282,11 @@ def reliability_summary(entries: Iterable[dict[str, Any]], *, mode: str) -> dict
 
 
 def _alias_validity_state(alias: ProductAlias, on_date: date | None = None) -> str:
-    if alias.status in {"rejected", "superseded"}:
+    if alias.status in {"rejected", "superseded", "expired"}:
         return str(alias.status)
     if alias.status not in {"confirmed", "suggested"}:
         return "invalid_status"
-    day = on_date or date.today()
+    day = on_date or datetime.now(UTC).date()
     future = alias.valid_from is not None and alias.valid_from > day
     expired = alias.valid_to is not None and alias.valid_to < day
     if future and expired:
@@ -1715,7 +1715,7 @@ def identity_search_candidates_with_meta(
         elif normalized_query and any(normalized_query in name for name in names if name):
             add(product, rank=5, reason="canonical_name_partial")
 
-    today = date.today()
+    today = datetime.now(UTC).date()
     alias_stmt = select(ProductAlias).where(
         ProductAlias.status.in_(("confirmed", "suggested")),
         or_(ProductAlias.valid_from.is_(None), ProductAlias.valid_from <= today),
@@ -1890,7 +1890,7 @@ def global_alias_conflict(
     normalized = normalize_text(normalized_name or "")
     if not normalized:
         return False
-    today = date.today()
+    today = datetime.now(UTC).date()
     confirmed: set[int] = set()
     confirmed_archived: set[int] = set()
     rejected: set[int] = set()
@@ -2184,7 +2184,7 @@ def _global_alias_conflict_checker(db: Session, index: dict[str, Any]):
     candidato, confermati multipli/archiviati o confermato+rejected
     sulla stessa identità sono ambigui. La chiave stabile UUID resta.
     """
-    today = date.today()
+    today = datetime.now(UTC).date()
     confirmed: dict[str, set[int]] = defaultdict(set)
     confirmed_archived: dict[str, set[int]] = defaultdict(set)
     rejected: dict[str, set[int]] = defaultdict(set)
@@ -2642,7 +2642,7 @@ def central_identity_contract(
 def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
     """Copertura identità per Fase 0 con aggregati SQL (niente ORM totale)."""
     mode = get_product_identity_mode(db)
-    today = date.today()
+    today = datetime.now(UTC).date()
     product_condition = or_(
         InvoiceRowPolicy.analysis_status.is_(None),
         InvoiceRowPolicy.analysis_status == "product",
@@ -2876,13 +2876,14 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
     ) = [int(value or 0) for value in alias_validity_row]
     alias_invalid_status = alias_total - sum(
         int(alias_by_status.get(status, 0))
-        for status in ("confirmed", "suggested", "rejected", "superseded")
+        for status in ("confirmed", "suggested", "rejected", "superseded", "expired")
     )
     # Aggregato SQL per stato/validità: niente materializzazione di tutti
     # gli alias in Python per la diagnostica.
     validity_expr = case(
         (ProductAlias.status == "rejected", "rejected"),
         (ProductAlias.status == "superseded", "superseded"),
+        (ProductAlias.status == "expired", "expired"),
         (ProductAlias.status.notin_(("confirmed", "suggested")), "invalid_status"),
         (and_(
             ProductAlias.valid_from.is_not(None), ProductAlias.valid_from > today,
@@ -2906,6 +2907,7 @@ def identity_coverage_diagnostics(db: Session) -> dict[str, Any]:
         "future_and_expired": eligible_future_and_expired,
         "rejected": int(alias_by_status.get("rejected", 0)),
         "superseded": int(alias_by_status.get("superseded", 0)),
+        "expired_status": int(alias_by_status.get("expired", 0)),
     }
     # Stati non ammessi e date valide non devono sparire dal totale.
     accounted = sum(alias_by_validity_state.values())
