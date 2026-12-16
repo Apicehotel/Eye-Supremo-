@@ -477,9 +477,9 @@ def _coherent_sync_report():
                 "product_groups": "base inventata"},
             "row_assertions_basis": "base inventata",
             "device_mismatch_basis": "base inventata",
-            "activation_blocked": False, "preparatory_until": "G1_C3_C4",
+            "activation_blocked": False, "preparatory_until": "G1_C4",
             "row_assertions_suspended_until_c6": 0,
-            "economic_effect": "push_only_no_pull_c3",
+            "economic_effect": "push_and_pull_c3",
             "outbox": {
                 "pending": 1, "pushing": 0, "suspended": 1, "acked": 2,
                 "acked_with_conflict": 1, "conflict": 1, "dead_letter": 0,
@@ -524,7 +524,7 @@ def _coherent_sync_report():
                 "skipped_actor_mismatch": 0, "skipped_acked_identical": 0,
                 "codes": {"valid_dry_run": 3, "duplicate_event": 1,
                           "base_revision_divergent": 1}},
-            "pull_applied": False, "note": "nota inventata",
+            "pull_applied": True, "note": "nota inventata",
         },
     }
 
@@ -536,7 +536,7 @@ def test_csv_sync_shape_reale_coerente_esportata():
     assert rows[(sync, "mode", "")][0] == "on"
     assert rows[(sync, "primary_confirmed", "")][0] == "true"
     assert rows[(sync, "central_primary_verified_at", "")][0] == "2026-12-15T10:00:00Z"
-    assert rows[(sync, "pull_applied", "")][0] == "false"
+    assert rows[(sync, "pull_applied", "")][0] == "true"
     assert rows[(sync, "outbox_referente_blocked", "")][0] == "2"
     assert rows[(sync, "outbox_assigned_unresolved", "")][0] == "1"
     assert rows[(sync, "outbox_min_assigned_shipping_counter", "")][0] == "7"

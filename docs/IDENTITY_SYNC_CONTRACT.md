@@ -82,8 +82,10 @@ un altro device non è possibile senza il segreto di quel device.
   `identity_push` applica il batch in modo persistente e
   `identity_shadow_check` esegue la stessa logica in transazione con
   rollback (`dry_run=true`, `persisted=false`, conflitti previsti senza
-  persistenza). Pull/snapshot/conflitti rispondono ancora
-  `501 identity_sync_not_implemented` senza scritture: arrivano in C3/C4.
+  persistenza). Da C3 `identity_pull`/`identity_snapshot` leggono il change
+  log centrale in sola lettura (vedi sezione C3); `identity_conflicts`
+  risponde ancora `501 identity_sync_not_implemented` senza scritture:
+  la risoluzione arriva in C4.
 - Body raw cappato in streaming prima del parsing (16 MB generoso per gli
   import legacy; azioni identità abilitate max 1 MB batch + 8 KB envelope
   auth, byte reali misurati sul body ricevuto) e rate limit in-memory solo
@@ -310,6 +312,86 @@ connect/read/write/pool 5/20/10/5s, indici C2 su primario/counter/supplier/
 decisioni/conflitti/change/audit/ledger. Benchmark locale con 2.000 prodotti
 inventati nel test di regressione; nessun benchmark produzione.
 
+## Pull, inbox e applicazione C3
+
+C3 è **codice preparatorio**, non attivazione operativa: gate G1–G5,
+bootstrap guidato C5 e risoluzione conflitti C4 restano separati.
+Stesso flag locale `central_identity_sync_mode` (default `off`):
+
+- `off`: il pull non contatta il centrale; comportamento legacy esatto.
+- `shadow`: il pull classifica i change centrali in dry-run
+  (`would_apply`/conflitti) senza modificare entità, cursore o mappa;
+  persiste solo il riepilogo dell'ultima lettura nella diagnostica.
+- `on`: applica pagina per pagina (max 500 change, max 20 pagine per
+  chiamata) in transazioni locali con savepoint per change. Il cursore
+  incrementale (`central_identity_pull_cursor`, seq centrale) avanza solo
+  sulle pagine interamente registrate in inbox; una pagina con shape o
+  seq non coerenti blocca il pull senza avanzare (`pull_response_invalid`).
+
+Gateway: `identity_pull`/`identity_snapshot` richiedono dispositivo
+registrato non revocato, owner = actor autenticato e segreto
+corrispondente (stessi codici `device_*` del push). Lo snapshot dichiara
+un tetto `snapshot_seq` (max seq alla prima pagina o valore fornito) e
+restituisce solo change entro il tetto; il pull incrementale non ha
+tetto. Il client ancora lo snapshot: rimanda il tetto ricevuto nelle
+pagine successive e blocca (`pull_response_invalid`) pagine con tetto
+diverso o change oltre il tetto; il gateway rifiuta
+`snapshot_seq < since_seq` e `snapshot_seq` sul pull incrementale. La
+risposta contiene solo change sanitizzati del change log
+append-only; l'unica scrittura centrale è `last_pull_at` del
+dispositivo.
+
+Inbox locale (`identity_inbox`, migrazione additiva `2026-12-16-01`):
+ogni change ricevuto è registrato una sola volta per `event_uuid` e
+`central_seq` con esito `applied`/`duplicate`/`skipped_own`/`conflict` e
+codice dichiarato. Il replay di una pagina è idempotente: nessuna
+entità viene creata due volte. Gli eventi del proprio dispositivo sono
+`skipped_own` (già presenti localmente) e aggiornano lo stato di
+sincronizzazione.
+
+Applicazione per entità (payload validato con le stesse regole del
+producer C2, fail-closed): prodotti, alias (ambito globale o fornitore
+risolto dalla chiave centrale; fornitore ignoto = placeholder creato,
+mai match per nome), relazioni, decisioni umane append-only,
+config/tracking **condivisi per prodotto tra tutti gli hotel** (D3).
+Le decisioni con azione sospesa fino a C4 (`undo`, `resolve_conflict`,
+`merge`, `archive`, `unarchive`) non sono applicate: diventano
+conflitti dichiarati. Nessuna fusione automatica, nessun
+ultimo-scrittore-vince: divergenza con outbox locale non confermata,
+dipendenza mancante, prodotto locale divergente o change `conflict`
+restano in inbox come `conflict` fail-closed verso C4. In particolare
+le decisioni con dipendenze dichiarate ma assenti in locale (prodotto,
+prodotto correlato, alias o `undo_of`) sono `conflict` con codice
+`dependency_missing` e non vengono registrate come applicate; se
+manca il prodotto ma l'alias esiste, il prodotto è risolto dall'alias.
+Una relazione la cui chiave naturale esiste già con un UUID diverso è
+`conflict` con codice `uuid_divergent`, mai adottata in silenzio. La
+classificazione `shadow` coincide con `on` per decisioni sospese,
+dipendenze mancanti e UUID divergenti, e il riepilogo dichiara
+`incomplete` quando restano pagine da leggere.
+
+Mappa UUID (`identity_uuid_map`): il ripuntamento locale→centrale è
+registrato solo per ragioni umane dichiarate (`human_merge`,
+`bootstrap_match`, `duplicate_confirmed`), mai da euristiche. Se un
+prodotto distinto esiste già con l'UUID centrale, il ripuntamento è un
+conflitto: nessuna fusione. L'applicazione è atomica per change: il
+savepoint è confermato solo per esiti `applied`/`duplicate` e annullato
+per ogni `conflict`, quindi un ripuntamento seguito da un conflitto
+nello stesso change non lascia mutazioni committate. La cattura outbox
+è soppressa durante l'applicazione, quindi i change ricevuti non
+rimbalzano in push.
+
+Asserzioni riga (`row_assertion`) restano sospese fino a C6 e change
+`conflict` fino a C4: entrambi registrati in inbox come conflitti
+dichiarati, mai applicati. L'`entity_uuid` di un'asserzione riga deve
+essere il binding deterministico
+`row_assertion_entity_uuid(row_key, product_uuid, invoice_source_hash)`
+(la stessa derivazione del gateway): un UUID arbitrario rende la
+pagina invalida. Diagnostica Salute dati: blocco `pull` con
+cursore, conteggi inbox per esito, voci mappa UUID e riepilogo ultima
+lettura validato per tipi e coerenza interna (scartato se incoerente);
+CSV con righe `pull_cursor`, `pull_inbox`, `uuid_map_entries`.
+
 ## Test C1/C2
 
 - `supabase/tests/identity_sync_validator_test.ts`: shape reale valida,
@@ -343,6 +425,19 @@ inventati nel test di regressione; nessun benchmark produzione.
   scritture locali, asserzione riga solo affidabile in `on`, chiave
   fornitore debole, diagnostica Salute dati, API sync e migrazione locale
   additiva ripetibile con backup.
+- `supabase/tests/identity_sync_pull_test.ts`: su Postgres locale di test
+  pull paginato con cursore, snapshot con tetto coerente, snapshot
+  multipagina ancorato al tetto della prima pagina, tetto incoerente col
+  `since` rifiutato, `snapshot_seq` sul pull incrementale rifiutato,
+  dispositivo ignoto/revocato/segreto errato, flag spento legacy.
+- `backend/tests/test_central_identity_sync_c3.py` e
+  `test_central_identity_sync_c3_verifica.py`: off/shadow/on, replay,
+  snapshot ancorato e bloccante su tetto cambiato o change oltre tetto,
+  mappa UUID atomica (rollback su conflict, pre-check multi-prodotto),
+  decisioni `dependency_missing` e prodotto risolto dall'alias, relazione
+  `uuid_divergent`, shadow `incomplete` e classificazioni coerenti con
+  `on`, binding UUID asserzione riga valido/arbitrario, `last_pull`
+  validato, diagnostica e migrazione idempotente.
 - CI `central-identity`: `deno check` gateway e il comando esistente su
   `supabase/tests/identity_integration_test.ts`, che importa e registra anche
   i test C1/C2 qui sopra (schema/push ignorati senza database locale di test).

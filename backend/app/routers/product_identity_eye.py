@@ -46,6 +46,7 @@ from ..product_review import (
     undo_decision,
 )
 from ..central_service import central_identity_gateway_action
+from ..identity_pull import pull_identity_sync
 from ..identity_sync import deactivate_primary_local, get_device_id, get_device_secret, get_sync_mode, push_identity_sync, retry_dead_letters, set_sync_mode, sync_diagnostics
 from ..security import current_role
 
@@ -647,6 +648,30 @@ async def product_identity_sync_push(
             else "gateway_unavailable"
         raise HTTPException(503, {"code": code,
                                   "message": "Centrale identità non disponibile: eventi conservati in outbox."}) from error
+
+
+@router.post("/sync/pull")
+async def product_identity_sync_pull(
+    payload: dict[str, Any] = Body(default={}),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Pull C3: shadow = comparazione senza modifiche; on = applica e avanza il cursore."""
+    _require_payload_fields(payload, {"snapshot"})
+    try:
+        return await pull_identity_sync(
+            db, actor=actor, transport=central_identity_gateway_action,
+            snapshot=payload.get("snapshot") is True)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error), "message": "Pull identità non valido."}) from error
+    except RuntimeError as error:
+        db.rollback()
+        raw_code = str(error)
+        code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) \
+            else "gateway_unavailable"
+        raise HTTPException(503, {"code": code,
+                                  "message": "Centrale identità non disponibile: cursore invariato."}) from error
 
 
 @router.post("/sync/retry-dead-letter")

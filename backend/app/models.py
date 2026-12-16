@@ -316,6 +316,50 @@ class IdentitySyncEntityState(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
+class IdentityInbox(Base):
+    """Change centrale ricevuto via pull (C3): registro append-only locale.
+
+    Ogni ``seq`` centrale viene registrato una sola volta; lo stato dice se
+    è stato applicato, saltato perché proprio/duplicato, o fermato
+    fail-closed come conflitto/dipendenza (risoluzione in C4).
+    """
+    __tablename__ = "identity_inbox"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    central_seq: Mapped[int] = mapped_column(Integer, unique=True, index=True)
+    entity_type: Mapped[str] = mapped_column(String(30), index=True)
+    entity_uuid: Mapped[str] = mapped_column(String(36), index=True)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    change_type: Mapped[str] = mapped_column(String(30))
+    payload_json: Mapped[str] = mapped_column(Text)
+    actor: Mapped[str | None] = mapped_column(String(120))
+    device_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="applied", index=True)
+    error_code: Mapped[str | None] = mapped_column(String(120))
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class IdentityUuidMap(Base):
+    """Mappa UUID locale divergente -> UUID centrale sopravvissuto (C3/C5).
+
+    Registrata solo da decisione umana/bootstrap approvato: mai creata da
+    euristiche automatiche. Applicarla ripunta il prodotto locale senza
+    fonderlo con un altro prodotto esistente (conflitto fail-closed).
+    """
+    __tablename__ = "identity_uuid_map"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    local_uuid: Mapped[str] = mapped_column(String(36), index=True)
+    central_uuid: Mapped[str] = mapped_column(String(36), index=True)
+    device_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    reason: Mapped[str] = mapped_column(String(40), default="human_merge")
+    decided_by: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    __table_args__ = (
+        UniqueConstraint("local_uuid", "device_id", name="uq_identity_uuid_map_local_device"),
+    )
+
+
 @event.listens_for(Session, "before_flush")
 def _identity_sync_capture(session, _flush_context, _instances):
     # Import pigro: identity_sync importa i modelli; a flush avvenuto il

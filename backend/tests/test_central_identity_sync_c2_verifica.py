@@ -231,6 +231,6 @@ def test_csv_diagnostica_basi_sottoinsiemi_e_last_push(db):
         "outbox_conflict_by_entity", "outbox_dead_letter_by_entity",
         "oldest_pending_at", "oldest_suspended_at", "last_push_ok",
         "sottoinsieme di acked", "base conflict+dead_letter+suspended",
-        "C2: pull C3 non applicato",
+        "C3: pull applicato con cursore e inbox",
     ):
         assert expected in csv_text, expected

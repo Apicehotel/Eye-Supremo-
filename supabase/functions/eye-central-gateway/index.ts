@@ -1,6 +1,6 @@
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
-import { IDENTITY_SYNC_ACTIONS, IDENTITY_SYNC_RETRY_AFTER_SECONDS, applyIdentityPush, classifyIdentityDbError, identityRateRetryAfter, identitySyncEnabled, manageIdentityDevice, registerIdentityDevice } from "./identity_sync.ts";
+import { IDENTITY_SYNC_ACTIONS, IDENTITY_SYNC_RETRY_AFTER_SECONDS, applyIdentityPush, classifyIdentityDbError, identityRateRetryAfter, identitySyncEnabled, manageIdentityDevice, pullIdentityChanges, registerIdentityDevice } from "./identity_sync.ts";
 
 const DB_URL = Deno.env.get("SUPABASE_DB_URL")!;
 const sql = postgres(DB_URL, { prepare: false, max: 5, idle_timeout: 20, connect_timeout: 5 });
@@ -342,7 +342,7 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
     if (IDENTITY_SYNC_ACTIONS.has(action)) {
       // Flag server spento di default = comportamento legacy esatto (403).
       // C2: register/push persistenti e shadow dry-run con rollback;
-      // pull/snapshot/conflitti restano C3/C4 (501 senza scritture).
+      // C3: pull/snapshot in sola lettura; conflitti restano C4 (501).
       if (!identitySyncEnabled(Deno.env.get("EYE_IDENTITY_SYNC_ENABLED")) || !["developer","supremo"].includes(a.role)) {
         return json({ error: "Azione non consentita" }, 403);
       }
@@ -366,6 +366,14 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
           : ["device_revoked", "device_owner_mismatch", "primary_device_required",
              "primary_revoke_requires_transfer_or_confirm", "device_secret_mismatch",
              "device_identity_unbound_requires_manual_claim"].includes(String(managed.code))
+          ? 409 : 422);
+      }
+      if (action === "identity_pull" || action === "identity_snapshot") {
+        const pulled = await pullIdentityChanges(
+          sql, body, typeof a.username === "string" ? a.username : "",
+          action === "identity_snapshot");
+        return json(pulled, pulled.ok ? 200
+          : ["device_revoked", "device_owner_mismatch", "device_secret_mismatch"].includes(String(pulled.code))
           ? 409 : 422);
       }
       if (action === "identity_shadow_check" || action === "identity_push") {
