@@ -1,7 +1,11 @@
--- C7: catalogo online per UUID. Solo additivo/ripetibile: nessuna tabella
+-- C7: catalogo online per UUID. Additivo/ripetibile: nessuna tabella
 -- esistente viene alterata in modo distruttivo, le RPC per nome restano
 -- invariate nella firma (il dettaglio fattura/prodotto filtra solo le
 -- righe `superseded`, che da C6 non sono più consultabili come correnti).
+-- Unica eccezione dichiarata: la vista di ricerca è un oggetto derivato
+-- (nessun dato proprio) e viene ricreata con DROP + CREATE, perché in
+-- produzione esisteva già in una forma senza `row_id` su cui
+-- CREATE OR REPLACE VIEW fallisce (42P16); vedi la sezione vista.
 -- Il catalogo v2 (eye_identity_product_catalog, creato in C1) è derivato
 -- e rigenerabile: lo popola eye_identity_refresh_catalog(), eseguibile
 -- solo da service_role / connessione server del gateway.
@@ -76,7 +80,38 @@ grant execute on function eye_supremo.eye_identity_refresh_catalog()
 -- Vista di ricerca centrale nel repo (prima definita solo fuori dalle
 -- migrazioni): da C7 filtra le righe `superseded`, che restano conservate
 -- e riferibili ma fuori da ricerca/dettaglio/consumo economico.
-create or replace view eye_supremo.eye_central_invoice_search as
+-- La vista è un oggetto derivato (nessun dato proprio) e viene ricreata
+-- con DROP + CREATE, non con CREATE OR REPLACE: nella forma preesistente
+-- in produzione (17 colonne, `original_description` dove C7 inserisce
+-- `row_id`) CREATE OR REPLACE VIEW non può inserire/rinominare colonne
+-- a metà elenco e fallisce con 42P16. La wrapper
+-- public.eye_central_invoice_search, quando esiste E dipende da questa
+-- vista (forma produzione: la richiama colonna per colonna), viene
+-- rimossa prima e ricreata identica dopo (stesse 17 colonne, stesso
+-- ordine); una wrapper indipendente da questa vista (forma storica
+-- sulle tabelle `public`) non viene toccata. Ripetibile: con la vista
+-- già in forma C7, DROP + CREATE produce la stessa definizione.
+do $c7view$
+begin
+  if exists (
+    select 1
+    from pg_rewrite rw
+    join pg_class wrapper on wrapper.oid = rw.ev_class
+    join pg_namespace wn on wn.oid = wrapper.relnamespace
+    join pg_depend d on d.objid = rw.oid and d.deptype = 'n'
+    join pg_class main_view on main_view.oid = d.refobjid
+    join pg_namespace mn on mn.oid = main_view.relnamespace
+    where wn.nspname = 'public'
+      and wrapper.relname = 'eye_central_invoice_search'
+      and mn.nspname = 'eye_supremo'
+      and main_view.relname = 'eye_central_invoice_search'
+  ) then
+    drop view public.eye_central_invoice_search;
+    perform set_config('eye_c7.recreate_public_wrapper', 'yes', true);
+  end if;
+end $c7view$;
+drop view if exists eye_supremo.eye_central_invoice_search;
+create view eye_supremo.eye_central_invoice_search as
 select i.id, i.source_hash, i.source_filename, i.invoice_number,
        i.invoice_date, i.taxable, i.vat, i.total, i.currency,
        i.destination_hotel, s.ragione_sociale as supplier_name,
@@ -88,6 +123,19 @@ join eye_supremo.eye_central_suppliers s on s.id = i.supplier_id
 join eye_supremo.eye_central_invoice_rows r on r.invoice_id = i.id
 where r.row_status = 'current';
 revoke all on eye_supremo.eye_central_invoice_search from anon, authenticated;
+-- Ricreazione identica della wrapper public rimossa sopra (17 colonne
+-- esplicite sulla vista eye_supremo, come nella forma produzione).
+do $c7view$
+begin
+  if coalesce(current_setting('eye_c7.recreate_public_wrapper', true), '') = 'yes' then
+    execute 'create view public.eye_central_invoice_search as
+      select id, source_hash, source_filename, invoice_number, invoice_date,
+             taxable, vat, total, currency, destination_hotel, supplier_name,
+             original_description, normalized_description, quantity,
+             unit_price, line_total, analysis_status
+      from eye_supremo.eye_central_invoice_search';
+  end if;
+end $c7view$;
 
 -- Dettaglio fattura v1: stessa firma e stesso risultato, ma le righe
 -- `superseded` non compaiono più tra le righe correnti della fattura.
