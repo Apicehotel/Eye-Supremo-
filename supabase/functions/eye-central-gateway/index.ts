@@ -570,6 +570,15 @@ Deno.serve({port: Number(Deno.env.get("PORT") || 8000)}, async (req) => {
           : ["device_revoked", "device_owner_mismatch", "device_secret_mismatch"].includes(String(pulled.code))
           ? 409 : 422);
       }
+      if (action === "identity_catalog_refresh") {
+        // C7: refresh del catalogo v2 derivato (sola rigenerazione da
+        // registro identità + righe current). Nessuno switch UI: il
+        // passaggio della UI online a UUID resta il gate G5.
+        const refreshed = await sql`
+          select eye_supremo.eye_identity_refresh_catalog() as result`;
+        return json({ ok: true, catalog_version: "uuid-v2",
+                      ...(refreshed[0]?.result || {}) });
+      }
       if (action === "identity_shadow_check" || action === "identity_push") {
         const result = await applyIdentityPush(
           sql, body, typeof a.username === "string" ? a.username : "", raw.bytes,

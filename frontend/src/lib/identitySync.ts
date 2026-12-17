@@ -121,6 +121,13 @@ export type IdentitySyncStatus = {
       import_authority: string; import_format: string };
     gates: { g2_primary_load: string; g3_shadow_other_pcs: string };
   };
+  catalog: {
+    mode: string;
+    default: string;
+    gate_g5_approved: boolean;
+    active_catalog: string;
+    shadow_compare_available: boolean;
+  };
   note: string;
 };
 
@@ -567,7 +574,7 @@ const STATUS_KEYS = new Set([
   "legacy_invalid", "legacy_unresolved_basis", "row_assertions_basis",
   "device_mismatch_basis", "activation_blocked", "preparatory_until",
   "row_assertions_suspended_until_c6", "economic_effect", "outbox", "last_push",
-  "last_shadow", "pull_applied", "pull", "conflicts", "bootstrap", "note",
+  "last_shadow", "pull_applied", "pull", "conflicts", "bootstrap", "catalog", "note",
 ]);
 const OUTBOX_KEYS = new Set([
   "pending", "pushing", "suspended", "acked", "acked_with_conflict",
@@ -977,6 +984,24 @@ export function identityBootstrapBlockValid(
   return true;
 }
 
+// Blocco catalogo online C7: shape reale fail-closed. Il default è la
+// v1 per nome; 'uuid' è coerente solo con gate G5 approvato e catalogo
+// attivo uuid-v2, mai il contrario.
+export function identityCatalogBlockValid(value: unknown): boolean {
+  if (!plain(value) || !exactKeys(value, new Set([
+        "mode", "default", "gate_g5_approved", "active_catalog",
+        "shadow_compare_available"]))) return false;
+  if (value.default !== "name") return false;
+  if (!["name", "uuid"].includes(String(value.mode))) return false;
+  if (typeof value.gate_g5_approved !== "boolean" ||
+      typeof value.shadow_compare_available !== "boolean") return false;
+  if (value.shadow_compare_available !== true) return false;
+  if (value.gate_g5_approved !== (value.mode === "uuid")) return false;
+  if (value.active_catalog !==
+      (value.mode === "uuid" ? "uuid-v2" : "name-v1")) return false;
+  return true;
+}
+
 export type IdentityBootstrapProposal = {
   id: number;
   proposal_key: string;
@@ -1057,6 +1082,7 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
       count(cf.last_fetch.fetched) !== null && count(cf.last_fetch.open) !== null &&
       ["off", "shadow", "on"].includes(String(cf.last_fetch.mode))))) return false;
   if (!identityBootstrapBlockValid(status.bootstrap, status)) return false;
+  if (!identityCatalogBlockValid(status.catalog)) return false;
   const pl = status.pull;
   if (!plain(pl) || !exactKeys(pl, new Set(["cursor", "inbox", "uuid_map_entries", "last_pull"]))) return false;
   if (count(pl.cursor) === null || count(pl.uuid_map_entries) === null) return false;

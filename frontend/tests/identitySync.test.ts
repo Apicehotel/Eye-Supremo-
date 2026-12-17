@@ -97,6 +97,10 @@ const status = (over: Partial<IdentitySyncStatus> = {}): IdentitySyncStatus => (
       import_format: "XML FatturaPA" },
     gates: { g2_primary_load: "future_gate", g3_shadow_other_pcs: "future_gate" },
   },
+  catalog: {
+    mode: "name", default: "name", gate_g5_approved: false,
+    active_catalog: "name-v1", shadow_compare_available: true,
+  },
   ...over,
 });
 const onConfirmed = (over: Partial<IdentitySyncStatus> = {}) => status({

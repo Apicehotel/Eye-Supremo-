@@ -893,6 +893,181 @@ async def central_product_detail(canonical_name: str) -> dict:
     return data if isinstance(data, dict) else {"product": None, "history": []}
 
 
+# ---------------------------------------------------------------------------
+# C7: catalogo online v2 per UUID (RPC eye_identity_*). Letture affiancate
+# alla v1 per nome: il default resta v1 finché il gate G5 non viene
+# approvato (setting locale `central_catalog_uuid_mode`, default 'name').
+# Validazione fail-closed delle risposte: UUID canonici, totali coerenti
+# con offset/pagina, cap dichiarati; shape incoerente = catalogo v2 non
+# disponibile dichiarato, mai numeri inventati.
+# ---------------------------------------------------------------------------
+
+CATALOG_UUID_MODE_KEY = "central_catalog_uuid_mode"
+CATALOG_UUID_RPC_LIMIT = 500
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def get_central_catalog_uuid_mode(db) -> str:
+    """'name' (default, v1) oppure 'uuid' (v2, solo dopo gate G5)."""
+    from .models import AppSetting
+
+    setting = db.get(AppSetting, CATALOG_UUID_MODE_KEY)
+    mode = str(setting.value if setting else "name").strip().lower()
+    return mode if mode in {"name", "uuid"} else "name"
+
+
+def _catalog_v2_unavailable(message: str) -> dict:
+    return {
+        "enabled": True, "available": False, "items": [], "total": None,
+        "limit": None, "offset": 0, "rpc_limit": CATALOG_UUID_RPC_LIMIT,
+        "has_more": False, "truncated": True, "total_unknown": True,
+        "catalog_version": "uuid-v2", "message": message,
+    }
+
+
+async def _identity_rpc(name: str, payload: dict) -> dict | None:
+    if not configured():
+        return None
+    url = settings.supabase_url.rstrip("/") + f"/rest/v1/rpc/{name}"
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(url, json=payload, headers={
+            "apikey": settings.supabase_publishable_key or "",
+            "Content-Type": "application/json"})
+        _check(response)
+        data = response.json()
+    return data if isinstance(data, dict) else None
+
+
+async def central_identity_product_page(
+        query: str = "", limit: int = 200, offset: int = 0) -> dict:
+    effective_limit = max(1, min(int(limit or 200), CATALOG_UUID_RPC_LIMIT))
+    effective_offset = max(0, int(offset or 0))
+    if not configured():
+        return {**_catalog_v2_unavailable("Supabase centrale non configurato"),
+                "enabled": False, "limit": effective_limit,
+                "offset": effective_offset}
+    try:
+        data = await _identity_rpc("eye_identity_product_page", {
+            "p_username": _credentials()[0], "p_pin": _credentials()[1],
+            "p_query": query, "p_limit": effective_limit,
+            "p_offset": effective_offset})
+    except httpx.HTTPError as exc:
+        return {**_catalog_v2_unavailable(
+            f"Catalogo UUID non raggiungibile: {exc}"),
+            "limit": effective_limit, "offset": effective_offset}
+    if data is None:
+        return {**_catalog_v2_unavailable("Catalogo UUID non disponibile"),
+                "limit": effective_limit, "offset": effective_offset}
+    items = data.get("items")
+    total = data.get("total")
+    if (not isinstance(items, list) or type(total) is not int or total < 0
+            or len(items) > effective_limit
+            or effective_offset + len(items) > total
+            or any(not isinstance(item, dict)
+                   or not _UUID_RE.match(str(item.get("product_uuid") or ""))
+                   for item in items)):
+        return {**_catalog_v2_unavailable(
+            "Risposta catalogo UUID incoerente"),
+            "limit": effective_limit, "offset": effective_offset}
+    has_more = effective_offset + len(items) < total
+    if data.get("has_more") is not None and bool(data["has_more"]) != has_more:
+        return {**_catalog_v2_unavailable(
+            "Risposta catalogo UUID incoerente"),
+            "limit": effective_limit, "offset": effective_offset}
+    return {
+        "enabled": True, "available": True, "items": items, "total": total,
+        "limit": effective_limit, "offset": effective_offset,
+        "rpc_limit": CATALOG_UUID_RPC_LIMIT, "has_more": has_more,
+        "truncated": has_more, "total_unknown": False,
+        "catalog_version": "uuid-v2",
+    }
+
+
+async def central_identity_product_detail(product_uuid: str) -> dict:
+    candidate = str(product_uuid or "").strip().lower()
+    if not _UUID_RE.match(candidate):
+        return {"enabled": configured(), "available": False,
+                "product": None, "catalog_version": "uuid-v2",
+                "message": "UUID prodotto non valido"}
+    if not configured():
+        return {"enabled": False, "available": False, "product": None,
+                "catalog_version": "uuid-v2",
+                "message": "Supabase centrale non configurato"}
+    try:
+        data = await _identity_rpc("eye_identity_product_detail", {
+            "p_username": _credentials()[0], "p_pin": _credentials()[1],
+            "p_product_uuid": candidate})
+    except httpx.HTTPError as exc:
+        return {"enabled": True, "available": False, "product": None,
+                "catalog_version": "uuid-v2",
+                "message": f"Dettaglio UUID non raggiungibile: {exc}"}
+    if data is None or data.get("catalog_version") != "uuid-v2":
+        return {"enabled": True, "available": False, "product": None,
+                "catalog_version": "uuid-v2",
+                "message": "Dettaglio UUID non disponibile"}
+    product = data.get("product")
+    if product is not None and (
+            not isinstance(product, dict)
+            or str(product.get("product_uuid") or "").lower() != candidate):
+        return {"enabled": True, "available": False, "product": None,
+                "catalog_version": "uuid-v2",
+                "message": "Dettaglio UUID incoerente"}
+    return {"enabled": True, "available": True, **data}
+
+
+async def central_identity_coverage() -> dict:
+    if not configured():
+        return {"enabled": False, "available": False,
+                "catalog_version": "uuid-v2"}
+    try:
+        data = await _identity_rpc("eye_identity_coverage", {
+            "p_username": _credentials()[0], "p_pin": _credentials()[1]})
+    except httpx.HTTPError:
+        data = None
+    if data is None or data.get("catalog_version") != "uuid-v2":
+        return {"enabled": True, "available": False,
+                "catalog_version": "uuid-v2"}
+    required = ("current_rows", "superseded_rows", "reliable_rows",
+                "excluded_rows", "excluded_missing_identity",
+                "excluded_identity_not_reliable",
+                "excluded_product_not_active_or_confirmed")
+    if any(type(data.get(key)) is not int or data[key] < 0
+           for key in required):
+        return {"enabled": True, "available": False,
+                "catalog_version": "uuid-v2"}
+    excluded_sum = sum(data[key] for key in (
+        "excluded_missing_identity", "excluded_identity_not_reliable",
+        "excluded_product_not_active_or_confirmed"))
+    if excluded_sum != data["excluded_rows"]:
+        return {"enabled": True, "available": False,
+                "catalog_version": "uuid-v2"}
+    return {"enabled": True, "available": True, **data}
+
+
+async def central_identity_catalog_compare(query: str = "") -> dict:
+    if not configured():
+        return {"enabled": False, "available": False,
+                "catalog_version": "uuid-v2"}
+    try:
+        data = await _identity_rpc("eye_identity_catalog_compare", {
+            "p_username": _credentials()[0], "p_pin": _credentials()[1],
+            "p_query": query})
+    except httpx.HTTPError:
+        data = None
+    if data is None:
+        return {"enabled": True, "available": False,
+                "catalog_version": "uuid-v2"}
+    v1, v2 = data.get("v1"), data.get("v2")
+    if (not isinstance(v1, dict) or not isinstance(v2, dict)
+            or type(v1.get("total")) is not int
+            or type(v2.get("total")) is not int
+            or not isinstance(data.get("divergences"), list)):
+        return {"enabled": True, "available": False,
+                "catalog_version": "uuid-v2"}
+    return {"enabled": True, "available": True, **data}
+
+
 async def central_supplier_page(query: str = "", limit: int = 200) -> dict:
     if not configured():
         return {"enabled": False, "items": [], "total": 0, "message": "Supabase centrale non configurato"}

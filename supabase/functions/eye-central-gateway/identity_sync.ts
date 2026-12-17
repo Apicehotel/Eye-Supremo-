@@ -713,6 +713,7 @@ export const IDENTITY_SYNC_ACTIONS = new Set([
   "identity_register_device", "identity_revoke_device",
   "identity_transfer_primary", "identity_push", "identity_pull",
   "identity_snapshot", "identity_conflicts", "identity_shadow_check",
+  "identity_catalog_refresh",
 ]);
 export type IdentityRateEntry = { windowStart: number; count: number };
 // Rate identità dichiarato: shadow 120/min, altre azioni 60/min.

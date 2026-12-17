@@ -1,12 +1,11 @@
 # Contratto sincronizzazione centrale identità (`identity-sync-v1`)
 
 Stato: **schema C1, outbox/push C2, pull/applicazione C3, conflitti e
-risoluzione C4, bootstrap guidato C5 e righe centrali con identità C6
-preparati nel repository, non applicati a Supabase produzione e gateway
-non deployato**.
+risoluzione C4, bootstrap guidato C5, righe centrali con identità C6 e
+catalogo online per UUID C7 preparati nel repository, non applicati a
+Supabase produzione e gateway non deployato**.
 L'applicazione dello schema e il deploy con azioni abilitate richiedono i
-gate G1–G5 con approvazione esplicita. Resta C7 (catalogo online per
-UUID).
+gate G1–G5 con approvazione esplicita.
 
 ## Principi
 
@@ -614,6 +613,64 @@ il caricamento usa il push C2 esistente.
   `row_status='current'`: le righe `superseded` restano conservate e
   riferibili, il loro consumo economico è C7. Nessun test su Supabase
   produzione, gateway deployato o PC reali.
+
+## Catalogo online per UUID C7
+
+- **Catalogo v2 derivato**: `eye_identity_product_catalog` (creato in
+  C1) è popolato da `eye_identity_refresh_catalog()` — eseguibile solo
+  da `service_role`/connessione server, anche via azione gateway
+  `identity_catalog_refresh` dietro flag server — da registro identità
+  + righe `current`: solo prodotti attivi e `identity_state=confirmed`,
+  statistiche affidabili solo da righe `identity_reliable`. Il refresh
+  è una rigenerazione completa dichiarata (conteggi restituiti), mai
+  una fonte di verità.
+- **Esclusi dichiarati con motivo**: una riga `current` è esclusa dal
+  consumo v2 con motivo macchina da
+  `eye_identity_row_exclusion_reason`: `missing_identity` (nessun
+  product_uuid), `product_not_active_or_confirmed` (prodotto assente,
+  non attivo o non confermato), `identity_not_reliable` (asserzione
+  presente ma non affidabile). Le righe `superseded` non sono escluse:
+  sono fuori per stato, conteggiate a parte nella coverage.
+- **RPC di lettura v2** (stesso pattern credenziali delle RPC v1,
+  `SECURITY DEFINER`, execute solo via credenziale applicativa):
+  `eye_identity_product_page` (omonimi distinti per UUID, ordine
+  `canonical_name, product_uuid`, totale reale, `limit` cappato a 500
+  dichiarato, `offset`, `has_more`/`truncated` coerenti),
+  `eye_identity_product_detail` (prodotto, alias confermati,
+  config/tracking, history solo da righe `current` affidabili con
+  totale e troncamento dichiarati, righe escluse con motivo),
+  `eye_identity_coverage` (current/superseded/reliable/excluded con
+  motivi e somme che devono quadrare) e
+  `eye_identity_catalog_compare` (confronto shadow v1/v2 con stessi
+  filtri: totali per versione, omonimi spezzati in v2, nomi solo in v1
+  o solo in v2, divergenze come codici macchina).
+- **Superfici di consultazione filtrate**: la vista
+  `eye_central_invoice_search` entra nelle migrazioni del repo e
+  filtra `row_status='current'`; le RPC v1 `eye_central_invoice_detail`
+  e la history di `eye_central_product_detail` mostrano solo righe
+  `current` (firma e risultato invariati). Le `superseded` restano
+  conservate e riferibili, mai nel consumo economico.
+- **Gate G5 (switch UI)**: il default resta il catalogo per nome v1.
+  Il backend espone le letture v2 su rotte affiancate
+  `/central/catalog-v2/*` con envelope dichiarato (`catalog_mode`,
+  `gate_g5_approved`, `serving: 'shadow_preview'|'uuid'`) e le rotte
+  online frontend `/central/catalog-v2/*` rispondono sempre
+  `serving: 'shadow_preview'`: lo switch diventa effettivo solo con il
+  setting locale `central_catalog_uuid_mode='uuid'`, che è la
+  registrazione dell'approvazione del gate G5 di Domenico dopo un
+  periodo di sync stabile. Diagnostica Salute dati: blocco `catalog`
+  (mode, default `name`, gate approvato, catalogo attivo, confronto
+  shadow disponibile) validato fail-closed lato frontend.
+- **Validazione consumer fail-closed**: il backend valida le risposte
+  RPC v2 (UUID canonici, totale coerente con offset/pagina, `has_more`
+  coerente, somme esclusioni della coverage che quadrano, UUID del
+  dettaglio uguale al richiesto); shape incoerente = v2 non disponibile
+  dichiarato, mai numeri inventati o fallback silenzioso a identità
+  non verificate.
+- **Limiti dichiarati**: nessun test su Supabase produzione, gateway
+  deployato, PC reali o DOM/browser reale; il refresh è manuale via
+  gateway (nessuna schedulazione automatica in C7); le RPC v1 per nome
+  restano disponibili e invariate nella firma.
 
 ## Test C1/C2
 

@@ -453,6 +453,11 @@ def _product_identity_foundations(connection: sqlite3.Connection) -> dict[str, i
         connection.execute(
             "INSERT OR IGNORE INTO settings(key, value) VALUES ('product_identity_v1_mode', 'off')"
         )
+        # C7/G5: lo switch del catalogo online a UUID resta spento finché
+        # Domenico non approva il gate G5 (default = catalogo per nome v1).
+        connection.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES ('central_catalog_uuid_mode', 'name')"
+        )
 
     for name, table, columns, unique in (
         ("ix_products_uuid", "products", ("uuid",), True),
