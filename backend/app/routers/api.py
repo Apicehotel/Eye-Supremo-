@@ -2345,8 +2345,23 @@ def invoices(q: str = "", year: int | None = None, supplier_id: int | None = Non
     return [serialize_invoice(i) for i in db.scalars(stmt.order_by(Invoice.data.desc()).offset(skip).limit(limit)).unique().all()]
 
 
+
+def _require_invoice_import_allowed(db: Session) -> None:
+    """D10: import/creazione fatture solo sul PC amministrazione.
+
+    Un PC designato ``consultation`` (wizard bootstrap C5) riceve 403
+    dichiarato su import XML e creazione manuale; la consultazione
+    resta libera. Senza designazione vale il comportamento storico.
+    """
+    from ..identity_bootstrap import require_invoice_import_allowed
+    try:
+        require_invoice_import_allowed(db)
+    except ValueError as error:
+        raise HTTPException(403, {"code": str(error), "message": "Importazione fatture riservata al PC amministrazione; questo PC è in sola consultazione."}) from error
+
 @router.post("/invoices")
 def add_invoice(payload: InvoiceIn, force: bool = False, db: Session = Depends(get_db)):
+    _require_invoice_import_allowed(db)
     duplicates = duplicate_candidates(db, payload.hash_file, payload.numero, payload.data, payload.supplier_id, payload.totale)
     if duplicates and not force: raise HTTPException(409, {"message": "Possibile duplicato", "matches": [x.id for x in duplicates]})
     return {"id": create_invoice(db, payload).id}
@@ -2364,6 +2379,7 @@ ALLOWED = {".pdf", ".xml", ".jpg", ".jpeg", ".png", ".csv"}
 
 @router.post("/imports/preview")
 async def import_preview(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    _require_invoice_import_allowed(db)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED: raise HTTPException(415, "Formato file non supportato")
     content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
@@ -2382,6 +2398,7 @@ async def import_preview(file: UploadFile = File(...), db: Session = Depends(get
 
 @router.post("/imports/{job_id}/confirm")
 def import_confirm(job_id: int, payload: dict | None = None, force: bool = False, db: Session = Depends(get_db)):
+    _require_invoice_import_allowed(db)
     job = db.get(ImportJob, job_id)
     if not job or not job.payload_json: raise HTTPException(404, "Anteprima non trovata")
     if job.status == "completed": raise HTTPException(409, "Importazione già confermata")

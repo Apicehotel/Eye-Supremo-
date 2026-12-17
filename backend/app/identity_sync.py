@@ -6561,6 +6561,30 @@ def _conflicts_diagnostics_block(db: Session) -> dict[str, Any]:
                 "by_type": {}, "last_fetch": None}
 
 
+def _bootstrap_diagnostics_block(db: Session) -> dict[str, Any]:
+    """Blocco bootstrap guidato C5 per la diagnostica: import pigro."""
+    try:
+        from .identity_bootstrap import bootstrap_diagnostics
+        return bootstrap_diagnostics(db)
+    except Exception:  # noqa: BLE001 - diagnostica mai crasha su tabelle C5 assenti
+        return {"wizard_steps": ["inventory", "shadow_report",
+                                  "primary_choice", "backup",
+                                  "primary_load", "reconciliation"],
+                "last_step": None, "primary_selected": False,
+                "primary_choice_automatic": False,
+                "backup": {"verified": False, "fresh": False, "at": None,
+                           "bytes": None, "sha256": None},
+                "load": {"status": "not_started", "total_events": 0,
+                         "acked": 0, "pending": 0, "blocked": 0,
+                         "conflict": 0, "dead_letter": 0,
+                         "resumable": False, "resume_action": ""},
+                "proposals": {"proposed": 0, "applied": 0,
+                              "rejected": 0, "conflict": 0},
+                "uuid_map_entries": 0,
+                "gates": {"g2_primary_load": "future_gate",
+                          "g3_shadow_other_pcs": "future_gate"}}
+
+
 def sync_diagnostics(db: Session) -> dict[str, Any]:
     """Diagnostica Salute dati: sola lettura, nessun device creato."""
     mode = get_sync_mode(db)
@@ -7016,12 +7040,16 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
             "pull_applied": True,
             "pull": _pull_diagnostics_block(db),
             "conflicts": _conflicts_diagnostics_block(db),
+            "bootstrap": _bootstrap_diagnostics_block(db),
             "note": ("Off: legacy, nessuna cattura/invio. Shadow: dry-run senza "
                      "scritture centrali/outbox (solo riepiloghi diagnostici locali). "
                      "On: PC primario confermato per push; pull C3 applica i "
                      "change centrali con cursore e inbox, conflitti fail-closed; "
                      "da C4 i conflitti si risolvono solo da decisione umana "
                      "con anteprima (coda conflitti), fusione assistita e undo "
-                     "consapevole; asserzioni riga C6."),
+                     "consapevole; bootstrap guidato C5 con inventario, "
+                     "backup verificato, caricamento riprendibile e mappe "
+                     "UUID approvate da una persona (gate G2/G3 futuri); "
+                     "asserzioni riga C6."),
         }
     }

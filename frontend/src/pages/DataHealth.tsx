@@ -3,6 +3,7 @@ import { AlertTriangle, CheckCircle2, Database, Download, HardDrive, RefreshCw }
 import { euro, eyeApi, eyeBlob } from "../lib/api";
 import { useLatestRequest } from "../hooks/useLatestRequest";
 import { Empty, Loading, PageHeader, Status } from "../components/UI";
+import { IdentityBootstrapPanel } from "../components/IdentityBootstrapPanel";
 import { IdentityConflictsPanel } from "../components/IdentityConflictsPanel";
 import { aliasValidityLabel, excludedSummaryText, identityExcludedHeading, identityModeLabel, identityStateCountLabel, identityStateLabel, identitySummaryText, identityTone, isIdentityPreview, isIdentityVisible, italianCodeLabel, safeCount, isQualifiedWouldIncludeIdentity } from "../lib/productIdentity";
 import { supabaseOnline } from "../lib/supabaseDataService";
@@ -749,6 +750,8 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
           </article>
 
           <IdentityConflictsPanel mode={syncStatus?.mode || "off"} />
+
+          {syncValid && syncStatus ? <IdentityBootstrapPanel status={syncStatus} /> : null}
 
           <article className="panel">
             <div className="panel-title"><h2>Prezzi normalizzati</h2><Status tone={quality.normalized_prices.stored_missing_or_zero.rows ? "warn" : "ok"}>{percent(quality.normalized_prices.stored_present.percent_rows)} presente</Status></div>

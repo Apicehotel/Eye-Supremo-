@@ -103,6 +103,24 @@ export type IdentitySyncStatus = {
     by_type: Record<string, number>;
     last_fetch: Record<string, unknown> | null;
   };
+  bootstrap: {
+    wizard_steps: string[];
+    last_step: Record<string, unknown> | null;
+    primary_selected: boolean;
+    primary_choice_automatic: boolean;
+    backup: { verified: boolean; fresh: boolean; at: string | null;
+      bytes: number | null; sha256: string | null };
+    load: { status: string; total_events: number; acked: number;
+      pending: number; blocked: number; conflict: number;
+      dead_letter: number; resumable: boolean; resume_action: string };
+    proposals: { proposed: number; applied: number; rejected: number;
+      conflict: number };
+    uuid_map_entries: number;
+    pc_role: { role: string | null; designated: boolean;
+      import_allowed: boolean; consultation_only: boolean;
+      import_authority: string; import_format: string };
+    gates: { g2_primary_load: string; g3_shadow_other_pcs: string };
+  };
   note: string;
 };
 
@@ -549,7 +567,7 @@ const STATUS_KEYS = new Set([
   "legacy_invalid", "legacy_unresolved_basis", "row_assertions_basis",
   "device_mismatch_basis", "activation_blocked", "preparatory_until",
   "row_assertions_suspended_until_c6", "economic_effect", "outbox", "last_push",
-  "last_shadow", "pull_applied", "pull", "conflicts", "note",
+  "last_shadow", "pull_applied", "pull", "conflicts", "bootstrap", "note",
 ]);
 const OUTBOX_KEYS = new Set([
   "pending", "pushing", "suspended", "acked", "acked_with_conflict",
@@ -879,6 +897,116 @@ export function identityConflictsQueueValid(value: unknown):
     item.resolutions_available.every((r) => CONFLICT_RESOLUTIONS.has(String(r))));
 }
 
+// Blocco bootstrap guidato C5: shape reale fail-closed. La scelta del
+// primario non è mai automatica; i gate G2/G3 restano futuri e dichiarati.
+export const BOOTSTRAP_WIZARD_STEPS = [
+  "inventory", "shadow_report", "primary_choice", "backup",
+  "primary_load", "reconciliation",
+] as const;
+const BOOTSTRAP_LOAD_STATUSES = new Set([
+  "not_started", "started", "in_progress", "blocked", "complete",
+]);
+
+export function identityBootstrapBlockValid(
+    value: unknown, status?: IdentitySyncStatus | null): boolean {
+  if (!plain(value) || !exactKeys(value, new Set([
+        "wizard_steps", "last_step", "primary_selected",
+        "primary_choice_automatic", "backup", "load", "proposals",
+        "uuid_map_entries", "pc_role", "gates"]))) return false;
+  const wizardSteps = value.wizard_steps as unknown;
+  if (!Array.isArray(wizardSteps) ||
+      wizardSteps.length !== BOOTSTRAP_WIZARD_STEPS.length ||
+      !BOOTSTRAP_WIZARD_STEPS.every((s, i) => wizardSteps[i] === s)) return false;
+  if (value.primary_choice_automatic !== false) return false;
+  if (typeof value.primary_selected !== "boolean") return false;
+  void status;
+  if (!(value.last_step === null || (plain(value.last_step) &&
+      BOOTSTRAP_WIZARD_STEPS.includes(
+        value.last_step.step as typeof BOOTSTRAP_WIZARD_STEPS[number]) &&
+      dateMs(value.last_step.at) !== null))) return false;
+  const backup = value.backup;
+  if (!plain(backup) || !exactKeys(backup, new Set(
+        ["verified", "fresh", "at", "bytes", "sha256"]))) return false;
+  if (typeof backup.verified !== "boolean" || typeof backup.fresh !== "boolean") return false;
+  if (backup.verified) {
+    if (count(backup.bytes) === null || (backup.bytes as number) <= 0 ||
+        typeof backup.sha256 !== "string" ||
+        !/^[0-9a-f]{64}$/.test(backup.sha256) ||
+        dateMs(backup.at) === null) return false;
+  } else if (backup.bytes !== null || backup.sha256 !== null ||
+             backup.at !== null || backup.fresh) return false;
+  const load = value.load;
+  if (!plain(load) || !exactKeys(load, new Set([
+        "status", "total_events", "acked", "pending", "blocked",
+        "conflict", "dead_letter", "resumable", "resume_action"]))) return false;
+  if (!BOOTSTRAP_LOAD_STATUSES.has(String(load.status))) return false;
+  if (!(["total_events", "acked", "pending", "blocked", "conflict",
+         "dead_letter"] as const).every((k) => count(load[k]) !== null)) return false;
+  if ((load.conflict as number) + (load.dead_letter as number) !== load.blocked) return false;
+  if ((load.acked as number) + (load.pending as number) +
+      (load.blocked as number) !== load.total_events) return false;
+  const expectedLoadStatus = (load.total_events as number) === 0 ? "not_started"
+    : (load.blocked as number) > 0 ? "blocked"
+    : (load.pending as number) > 0 ? "in_progress" : "complete";
+  if (load.status !== expectedLoadStatus && load.status !== "started") return false;
+  if (typeof load.resumable !== "boolean" ||
+      load.resumable !== (expectedLoadStatus === "in_progress" ||
+                          expectedLoadStatus === "blocked")) return false;
+  if (!boundedText(load.resume_action, 300)) return false;
+  const proposals = value.proposals;
+  if (!plain(proposals) || !exactKeys(proposals, new Set(
+        ["proposed", "applied", "rejected", "conflict"])) ||
+      !Object.values(proposals).every((v) => count(v) !== null)) return false;
+  if (count(value.uuid_map_entries) === null) return false;
+  const pcRole = value.pc_role;
+  if (!plain(pcRole) || !exactKeys(pcRole, new Set(
+        ["role", "designated", "import_allowed", "consultation_only",
+         "import_authority", "import_format"]))) return false;
+  if (!(pcRole.role === null || pcRole.role === "administration" ||
+        pcRole.role === "consultation")) return false;
+  if (pcRole.designated !== (pcRole.role !== null)) return false;
+  if (pcRole.import_allowed !== (pcRole.role !== "consultation")) return false;
+  if (pcRole.consultation_only !== (pcRole.role === "consultation")) return false;
+  if (pcRole.import_authority !== "administration" ||
+      pcRole.import_format !== "XML FatturaPA") return false;
+  const gates = value.gates;
+  if (!plain(gates) || !exactKeys(gates, new Set(
+        ["g2_primary_load", "g3_shadow_other_pcs"])) ||
+      gates.g2_primary_load !== "future_gate" ||
+      gates.g3_shadow_other_pcs !== "future_gate") return false;
+  return true;
+}
+
+export type IdentityBootstrapProposal = {
+  id: number;
+  proposal_key: string;
+  local_uuid: string;
+  central_uuid: string;
+  evidence: { signals?: string[]; automatic?: boolean } | null;
+  strength: string;
+  status: string;
+  decided_by: string | null;
+  decision_uuid: string | null;
+};
+
+// Shape reale della coda proposte mappa C5: mai fidarsi di proposte con
+// evidenza automatica o UUID non validi.
+export function identityBootstrapProposalsValid(value: unknown):
+    value is { proposals: IdentityBootstrapProposal[];
+               counts: Record<string, number>; mode: string } {
+  if (!plain(value) || !Array.isArray(value.proposals) ||
+      !countMap(value.counts) ||
+      !["off", "shadow", "on"].includes(String(value.mode))) return false;
+  return value.proposals.every((item) => plain(item) &&
+    count(item.id) !== null &&
+    validUuidOrNull(item.local_uuid) === true &&
+    validUuidOrNull(item.central_uuid) === true &&
+    item.local_uuid !== item.central_uuid &&
+    ["evident", "candidate", "weak"].includes(String(item.strength)) &&
+    ["proposed", "applied", "rejected", "conflict"].includes(String(item.status)) &&
+    !(plain(item.evidence) && item.evidence.automatic === true));
+}
+
 export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
   if (!plain(status) || !exactKeys(status, STATUS_KEYS) ||
       !["off", "shadow", "on"].includes(status.mode || "")) return false;
@@ -928,6 +1056,7 @@ export function identitySyncValid(status?: IdentitySyncStatus | null): boolean {
   if (!(cf.last_fetch === null || (plain(cf.last_fetch) &&
       count(cf.last_fetch.fetched) !== null && count(cf.last_fetch.open) !== null &&
       ["off", "shadow", "on"].includes(String(cf.last_fetch.mode))))) return false;
+  if (!identityBootstrapBlockValid(status.bootstrap, status)) return false;
   const pl = status.pull;
   if (!plain(pl) || !exactKeys(pl, new Set(["cursor", "inbox", "uuid_map_entries", "last_pull"]))) return false;
   if (count(pl.cursor) === null || count(pl.uuid_map_entries) === null) return false;
@@ -1262,7 +1391,7 @@ export function identitySyncSummaryText(status?: IdentitySyncStatus | null): str
   const primaryNote = status.central_primary_verified
     ? "Primario verificato sul centrale."
     : "Primario confermato solo localmente, non ancora verificato sul centrale.";
-  return `${base} ${primaryNote} Pull C3 attivo: cursore ${status.pull.cursor}, inbox ${status.pull.inbox.applied} applicati, ${status.pull.inbox.conflict} conflitti fail-closed. Resolve/merge/undo C4 e asserzioni riga C6 non attivi.${extraNote}${reasonsNote}`;
+  return `${base} ${primaryNote} Pull C3 attivo: cursore ${status.pull.cursor}, inbox ${status.pull.inbox.applied} applicati, ${status.pull.inbox.conflict} conflitti fail-closed. Risoluzione conflitti C4 da decisione umana; bootstrap guidato C5 con mappe solo approvate (gate G2/G3 futuri); asserzioni riga C6 non attive.${extraNote}${reasonsNote}`;
 }
 
 export function identitySyncTone(status?: IdentitySyncStatus | null): "ok" | "warn" | "neutral" {
