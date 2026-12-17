@@ -208,6 +208,54 @@ async function search(body: any) {
   return { items, count: items.length };
 }
 
+// C6: impronta stabile della riga (descrizione originale normalizzata +
+// quantità + totale riga): rileva re-import con righe riordinate o
+// modificate a parità di row_key. Stessa formula per ogni re-import,
+// calcolata qui dal gateway sui valori effettivamente salvati.
+async function rowFingerprint(normalizedDescription: string, quantity: number, lineTotal: number): Promise<string> {
+  const input = `row-fingerprint-v1|${normalizedDescription}|${quantity}|${lineTotal}`;
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)))]
+    .map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// C6: identità riga dal contratto product-identity-v1, fail-closed come
+// il validatore locale/gateway sync: solo identità applicata affidabile
+// in `on` (confirmed/auto_high, banda coerente, prodotto attivo e
+// identity_state confirmed). Candidati/suggeriti/shadow/provvisori/
+// archiviati/conflict non vengono mai persistiti come identità.
+// L'id locale del fornitore (supplier_id_local) non viene mai letto:
+// l'autorità è la chiave fornitore centrale (partita IVA/codice fiscale).
+interface ValidatedRowIdentity {
+  product_uuid: string;
+  identity_state: string;
+  match_status: string;
+  match_band: string;
+  match_method: string | null;
+  supplier_code: string | null;
+  supplier_code_normalized: string | null;
+}
+
+function validatedRowIdentity(pi: any): ValidatedRowIdentity | null {
+  if (!pi || typeof pi !== "object") return null;
+  if (pi.contract_version !== "product-identity-v1") return null;
+  if (pi.mode !== "on" || pi.reliable !== true || pi.applied !== true) return null;
+  if (typeof pi.product_uuid !== "string" || !UUID_RE.test(pi.product_uuid)) return null;
+  if (!["confirmed", "auto_high"].includes(pi.match_status) || pi.match_band !== pi.match_status) return null;
+  if (pi.identity_state !== "confirmed" || pi.product_status !== "active") return null;
+  return {
+    product_uuid: pi.product_uuid.toLowerCase(),
+    identity_state: "confirmed",
+    match_status: pi.match_status,
+    match_band: pi.match_band,
+    match_method: typeof pi.match_method === "string" ? pi.match_method.slice(0, 80) : null,
+    supplier_code: typeof pi.supplier_code === "string" ? pi.supplier_code.slice(0, 160) : null,
+    supplier_code_normalized: typeof pi.supplier_code_normalized === "string"
+      ? pi.supplier_code_normalized.slice(0, 160) : null,
+  };
+}
+
 async function upsertInvoice(body: any) {
   const p = body.invoice || {}, s = body.supplier || {};
   return await sql.begin(async (tx) => {
@@ -224,12 +272,13 @@ async function upsertInvoice(body: any) {
       returning id
     `;
     const supplierId = supplierRows[0].id;
+    const sourceHash = cleanText(body.source_hash,128);
     const invoiceRows = await tx`
       insert into eye_supremo.eye_central_invoices(
         source_hash,source_filename,supplier_id,invoice_number,invoice_date,
         taxable,vat,total,currency,destination_hotel,extracted_text
       ) values(
-        ${cleanText(body.source_hash,128)},
+        ${sourceHash},
         ${cleanText(body.source_filename,260) || "documento"},
         ${supplierId},
         ${cleanText(p.numero,120) || "N/D"},
@@ -245,27 +294,163 @@ async function upsertInvoice(body: any) {
       returning id
     `;
     const invoiceId = invoiceRows[0].id;
-    await tx`delete from eye_supremo.eye_central_invoice_rows where invoice_id=${invoiceId}`;
-    for (const r of Array.isArray(body.rows) ? body.rows : []) {
-      const status = ["product","accounting_excluded","review"].includes(r.analysis_status) ? r.analysis_status : "product";
-      await tx`
-        insert into eye_supremo.eye_central_invoice_rows(
-          invoice_id,original_description,normalized_description,quantity,original_unit,
-          normalized_unit,unit_price,line_total,vat_rate,normalized_price,confidence,
-          analysis_status,exclusion_reason
-        ) values(
-          ${invoiceId},
-          ${cleanText(r.descrizione_originale,500) || "Riga"},
-          ${cleanText(r.descrizione_normalizzata || r.descrizione_originale,500) || "riga"},
-          ${Number(r.quantita || 1)},${cleanText(r.unita_originale,30) || null},
-          ${cleanText(r.unita_normalizzata,30) || null},${Number(r.prezzo_unitario || 0)},
-          ${Number(r.totale_riga || 0)},${r.aliquota_iva == null ? null : Number(r.aliquota_iva)},
-          ${r.prezzo_normalizzato == null ? null : Number(r.prezzo_normalizzato)},
-          ${Number(r.confidence ?? 1)},${status},${cleanText(r.motivo_esclusione,240) || null}
-        )
-      `;
+    // C6: niente più delete cieco delle righe. Ogni riga ha row_key
+    // stabile `source_hash:indice` (prodotta all'import XML
+    // dell'amministrazione, unica sorgente delle fatture) e fingerprint:
+    // upsert per row_key sulle righe `current`, righe sparite marcate
+    // `superseded` (mai cancellate: possono avere asserzioni identità),
+    // righe tornate `current` riattivate. Le colonne identità esistenti
+    // non vengono mai azzerate da un re-import senza contratto valido:
+    // un'identità affidabile già presente resta finché un'asserzione
+    // (push C6) o un nuovo contratto affidabile non la aggiorna.
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+    const seenKeys: string[] = [];
+    let rowsSuperseded = 0, rowsWithIdentity = 0, rowsIdentitySuspended = 0;
+    // Righe legacy senza row_key (create prima di C6): aggancio per
+    // posizione PRIMA dell'upsert keyed, in ordine di id crescente,
+    // riusando le righe fisiche. Le prime N ricevono la row_key
+    // posizionale e vengono aggiornate in place dal loop qui sotto;
+    // le eccedenti rispetto al nuovo import diventano `superseded`
+    // (mai cancellate). Farlo dopo l'upsert violerebbe l'indice
+    // univoco parziale C1 sulle righe current (conteggio uguale:
+    // chiave già inserita dal loop) o lascerebbe le legacy come
+    // duplicati `current` senza chiave (conteggio minore). Se una
+    // riga keyed `current` occupa già quella posizione, la legacy è
+    // un duplicato e diventa `superseded`.
+    const legacyRows = await tx`
+      select id from eye_supremo.eye_central_invoice_rows
+      where invoice_id = ${invoiceId} and row_status = 'current' and row_key is null
+      order by id`;
+    let legacyRowsKeyed = 0, legacyRowsSuperseded = 0;
+    for (let index = 0; index < legacyRows.length; index++) {
+      const legacyId = legacyRows[index].id;
+      let keyed = false;
+      if (index < rows.length) {
+        const clash = await tx`
+          select id from eye_supremo.eye_central_invoice_rows
+          where invoice_id = ${invoiceId} and row_status = 'current'
+            and row_key = ${`${sourceHash}:${index}`} and id <> ${legacyId}
+          limit 1`;
+        if (!clash[0]) {
+          await tx`
+            update eye_supremo.eye_central_invoice_rows set
+              row_key = ${`${sourceHash}:${index}`}, row_index = ${index}
+            where id = ${legacyId}`;
+          keyed = true;
+          legacyRowsKeyed++;
+        }
+      }
+      if (!keyed) {
+        await tx`
+          update eye_supremo.eye_central_invoice_rows set row_status = 'superseded'
+          where id = ${legacyId}`;
+        legacyRowsSuperseded++;
+        rowsSuperseded++;
+      }
     }
-    return { id: invoiceId };
+    for (let index = 0; index < rows.length; index++) {
+      const r = rows[index] || {};
+      const status = ["product","accounting_excluded","review"].includes(r.analysis_status) ? r.analysis_status : "product";
+      const rowKey = `${sourceHash}:${index}`;
+      seenKeys.push(rowKey);
+      const quantity = Number(r.quantita || 1);
+      const lineTotal = Number(r.totale_riga || 0);
+      const normalizedDescription = cleanText(r.descrizione_normalizzata || r.descrizione_originale,500) || "riga";
+      const fingerprint = await rowFingerprint(normalizedDescription, quantity, lineTotal);
+      const identity = validatedRowIdentity(r.product_identity);
+      let identityToWrite = identity;
+      if (identity) {
+        // Mai creare prodotti canonici impliciti da una riga: se il
+        // prodotto non è nel registro centrale attivo/confermato,
+        // l'asserzione resta sospesa (riga salvata senza identità
+        // affidabile) e viaggerà come evento row_assertion in push.
+        const central = await tx`
+          select status, identity_state from eye_supremo.eye_identity_products
+          where product_uuid = ${identity.product_uuid} limit 1`;
+        if (!central[0] || central[0].status !== "active" || central[0].identity_state !== "confirmed") {
+          identityToWrite = null;
+          rowsIdentitySuspended++;
+        }
+      }
+      const existing = await tx`
+        select id, product_uuid, identity_reliable, row_status from eye_supremo.eye_central_invoice_rows
+        where invoice_id = ${invoiceId} and row_key = ${rowKey}
+        order by (row_status = 'current') desc, id limit 1`;
+      if (existing[0]) {
+        const keepIdentity = !identityToWrite && existing[0].identity_reliable;
+        await tx`
+          update eye_supremo.eye_central_invoice_rows set
+            row_status = 'current',
+            original_description = ${cleanText(r.descrizione_originale,500) || "Riga"},
+            normalized_description = ${normalizedDescription},
+            quantity = ${quantity}, original_unit = ${cleanText(r.unita_originale,30) || null},
+            normalized_unit = ${cleanText(r.unita_normalizzata,30) || null},
+            unit_price = ${Number(r.prezzo_unitario || 0)}, line_total = ${lineTotal},
+            vat_rate = ${r.aliquota_iva == null ? null : Number(r.aliquota_iva)},
+            normalized_price = ${r.prezzo_normalizzato == null ? null : Number(r.prezzo_normalizzato)},
+            confidence = ${Number(r.confidence ?? 1)}, analysis_status = ${status},
+            exclusion_reason = ${cleanText(r.motivo_esclusione,240) || null},
+            row_index = ${index}, row_fingerprint = ${fingerprint}
+            ${identityToWrite ? tx`
+              , product_uuid = ${identityToWrite.product_uuid},
+              identity_state = ${identityToWrite.identity_state},
+              match_status = ${identityToWrite.match_status},
+              match_band = ${identityToWrite.match_band},
+              match_method = ${identityToWrite.match_method},
+              identity_reliable = true,
+              identity_contract_version = 'product-identity-v1',
+              supplier_code = ${identityToWrite.supplier_code},
+              supplier_code_normalized = ${identityToWrite.supplier_code_normalized},
+              identity_revision = identity_revision + 1` : tx``}
+          where id = ${existing[0].id}`;
+        if (identityToWrite || keepIdentity) rowsWithIdentity++;
+      } else {
+        await tx`
+          insert into eye_supremo.eye_central_invoice_rows(
+            invoice_id,original_description,normalized_description,quantity,original_unit,
+            normalized_unit,unit_price,line_total,vat_rate,normalized_price,confidence,
+            analysis_status,exclusion_reason,row_key,row_index,row_fingerprint,row_status,
+            product_uuid,identity_state,match_status,match_band,match_method,
+            identity_reliable,identity_contract_version,supplier_code,supplier_code_normalized,
+            identity_revision
+          ) values(
+            ${invoiceId},
+            ${cleanText(r.descrizione_originale,500) || "Riga"},
+            ${normalizedDescription},
+            ${quantity},${cleanText(r.unita_originale,30) || null},
+            ${cleanText(r.unita_normalizzata,30) || null},${Number(r.prezzo_unitario || 0)},
+            ${lineTotal},${r.aliquota_iva == null ? null : Number(r.aliquota_iva)},
+            ${r.prezzo_normalizzato == null ? null : Number(r.prezzo_normalizzato)},
+            ${Number(r.confidence ?? 1)},${status},${cleanText(r.motivo_esclusione,240) || null},
+            ${rowKey},${index},${fingerprint},'current',
+            ${identityToWrite ? identityToWrite.product_uuid : null},
+            ${identityToWrite ? identityToWrite.identity_state : null},
+            ${identityToWrite ? identityToWrite.match_status : null},
+            ${identityToWrite ? identityToWrite.match_band : null},
+            ${identityToWrite ? identityToWrite.match_method : null},
+            ${identityToWrite ? true : false},
+            ${identityToWrite ? "product-identity-v1" : null},
+            ${identityToWrite ? identityToWrite.supplier_code : null},
+            ${identityToWrite ? identityToWrite.supplier_code_normalized : null},
+            ${identityToWrite ? 1 : 0}
+          )`;
+        if (identityToWrite) rowsWithIdentity++;
+      }
+    }
+    // Righe `current` non più presenti nel nuovo import: superseded,
+    // mai cancellate (storico e asserzioni restano riferibili).
+    const superseded = await tx`
+      update eye_supremo.eye_central_invoice_rows set row_status = 'superseded'
+      where invoice_id = ${invoiceId} and row_status = 'current'
+        and row_key is not null and not (row_key = any(${seenKeys}))
+      returning id`;
+    rowsSuperseded += superseded.length;
+    return { id: invoiceId, rows: rows.length, rows_superseded: rowsSuperseded,
+             rows_with_identity: rowsWithIdentity,
+             rows_identity_suspended: rowsIdentitySuspended,
+             legacy_rows_keyed: legacyRowsKeyed,
+             legacy_rows_superseded: legacyRowsSuperseded,
+             legacy_rows_unkeyed: legacyRows.length - legacyRowsKeyed - legacyRowsSuperseded };
   });
 }
 

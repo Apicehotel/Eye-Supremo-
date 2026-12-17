@@ -297,9 +297,14 @@ def test_row_assertion_only_reliable_on_and_entity_binding(db):
                 if e[0] == "row_assertion"]
     db.add(AppSetting(key="product_identity_v1_mode", value="on"))
     db.commit()
-    assert not [e for e in snapshot_events(db, actor="utente-inventato")
-                if e[0] == "row_assertion"]
-    # Diagnostica sospese solo con sync on: off non dichiara sospensioni.
+    # C6: con identità `on` lo snapshot include l'asserzione affidabile
+    # (in C2 era esclusa/sospesa), con row_key legata a hash e posizione.
+    c6_events = [e for e in snapshot_events(db, actor="utente-inventato")
+                 if e[0] == "row_assertion"]
+    assert len(c6_events) == 1
+    assert c6_events[0][1]["row_key"] == "hash-inventato-123:0"
+    assert c6_events[0][1]["product_uuid"] == str(product.uuid).lower()
+    # Diagnostica asserzioni solo con sync on: off non le dichiara.
     assert sync_diagnostics(db)["central_identity_sync"]["row_assertions_suspended_until_c6"] == 0
     set_sync_mode(db, "on", confirm_primary=True, actor="utente-inventato")
     assert sync_diagnostics(db)["central_identity_sync"]["row_assertions_suspended_until_c6"] == 1

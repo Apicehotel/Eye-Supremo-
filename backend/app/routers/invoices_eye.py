@@ -203,9 +203,17 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
     identity_mode = get_product_identity_mode(db)
     row_identities = load_row_identities(db, [r.id for r in invoice.rows])
     central_rows = []
-    for r in invoice.rows:
+    # Ordine deterministico per id locale: lo stesso usato da
+    # row_assertion_payload per row_index/row_key.
+    for row_index, r in enumerate(sorted(invoice.rows, key=lambda item: item.id)):
         match, product = row_identities.get(r.id, (None, None))
         central_rows.append({
+            # C6: chiave stabile della riga centrale, stessa formula
+            # dell'asserzione riga (source_hash:posizione per id locale).
+            # Questo è l'unico punto di import XML (amministrazione):
+            # gli altri PC non producono righe né asserzioni proprie.
+            "row_key": f"{job.file_hash}:{row_index}",
+            "row_index": row_index,
             "descrizione_originale": r.descrizione_originale,
             "descrizione_normalizzata": r.descrizione_normalizzata,
             "quantita": str(r.quantita),
@@ -218,10 +226,12 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
             "confidence": float(r.confidence),
             "codice_articolo_fornitore": r.codice_articolo_fornitore,
             "codice_articolo_normalizzato": r.codice_articolo_normalizzato,
-            # Contratto PR 4 retrocompatibile: il gateway attuale ignora i
-            # campi extra e usa descrizione/nome come fallback finché una PR
-            # centrale separata non persiste UUID/stato. Nessuna migrazione
-            # Supabase viene applicata qui.
+            # Contratto product-identity-v1: da C6 il gateway valida il
+            # contratto fail-closed e persiste UUID/stato sulle colonne
+            # identità della riga centrale (solo identità applicata
+            # affidabile in `on` e prodotto presente nel registro
+            # centrale); in caso contrario la riga resta senza identità
+            # affidabile e l'asserzione viaggia come evento separato.
             "product_identity": central_identity_contract(
                 mode=identity_mode, row=r, match=match, product=product, supplier=supplier
             ),

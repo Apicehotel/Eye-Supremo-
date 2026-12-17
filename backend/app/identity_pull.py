@@ -16,8 +16,11 @@ Semantica flag ``central_identity_sync_mode``:
   con modifiche locali non ackate, revisioni stantie con contenuto
   diverso, prodotti da ripuntare già presenti e decisioni sospese fino a
   C4 vengono registrati in inbox come ``conflict`` fail-closed e
-  l'entità non viene toccata (risoluzione in C4). Le asserzioni riga
-  restano sospese fino a C6.
+  l'entità non viene toccata (risoluzione in C4). Da C6 le asserzioni
+  riga si applicano ai match locali della riga (fattura per hash,
+  posizione per ``row_index``): gli altri PC le ricevono in
+  consultazione e non producono asserzioni proprie; prodotto/riga
+  mancanti o identità locale affidabile divergente restano ``conflict``.
 
 Replay sicuro: ``event_uuid``/``seq`` già in inbox vengono saltati; il
 cursore non avanza mai su una pagina strutturalmente invalida.
@@ -61,7 +64,9 @@ from .models import (
     IdentityOutbox,
     IdentitySyncEntityState,
     IdentityUuidMap,
+    Invoice,
     InvoiceRow,
+    InvoiceRowMatch,
     Product,
     ProductAlias,
     ProductConfig,
@@ -725,6 +730,70 @@ def _apply_tracking(db: Session, change: dict[str, Any]) -> str:
     return "applied"
 
 
+def _row_assertion_target(db: Session, change: dict[str, Any]):
+    """Risolvi (prodotto, riga, match) locali per un'asserzione C6.
+
+    Ritorna ``(product, row, match, None)`` oppure
+    ``(None, None, None, codice_conflitto)``. Sola lettura: usata sia
+    dall'applier ``on`` sia dalla classificazione shadow, così i due
+    percorsi non divergono mai.
+    """
+    payload = change["payload"]
+    product = _product_by_uuid(db, resolve_uuid(db, payload.get("product_uuid")))
+    if product is None:
+        return None, None, None, "dependency_missing"
+    if product.status != "active" or product.identity_state != "confirmed":
+        return None, None, None, "row_assertion_identity_invalid"
+    invoice = db.scalars(select(Invoice).where(
+        Invoice.hash_file == payload.get("invoice_source_hash"))).first()
+    if invoice is None:
+        return None, None, None, "row_assertion_row_not_central"
+    rows = list(db.scalars(select(InvoiceRow).where(
+        InvoiceRow.invoice_id == invoice.id).order_by(InvoiceRow.id)))
+    row_index = payload.get("row_index")
+    if not isinstance(row_index, int) or isinstance(row_index, bool) \
+            or row_index < 0 or row_index >= len(rows):
+        return None, None, None, "row_assertion_row_not_central"
+    row = rows[row_index]
+    match = db.scalars(select(InvoiceRowMatch).where(
+        InvoiceRowMatch.invoice_row_id == row.id)).first()
+    if match is not None and match.product_id is not None \
+            and match.product_id != product.id \
+            and match.status in {"confirmed", "auto_high"}:
+        return None, None, None, "row_assertion_divergent"
+    return product, row, match, None
+
+
+def _apply_row_assertion(db: Session, change: dict[str, Any]) -> str:
+    payload = change["payload"]
+    product, row, match, error = _row_assertion_target(db, change)
+    if error is not None:
+        return f"conflict:{error}"
+    assert product is not None and row is not None
+    if match is not None and match.product_id == product.id \
+            and match.status == payload.get("match_status"):
+        return "duplicate"
+    if match is None:
+        match = InvoiceRowMatch(invoice_row_id=row.id)
+        db.add(match)
+    match.product_id = product.id
+    match.status = payload["match_status"]
+    match.method = payload.get("match_method") or "central_row_assertion"
+    match.score = _decimal(payload.get("match_score"))
+    match.algorithm_version = payload.get("contract_version")
+    match.decided_by = change.get("actor") or "central"
+    match.decided_at = datetime.now()
+    match.evidence_json = json.dumps({
+        "source": "central_pull", "row_key": payload.get("row_key"),
+        "entity_uuid": change["entity_uuid"],
+        "contract_version": payload.get("contract_version"),
+    }, ensure_ascii=False, sort_keys=True)
+    match.updated_at = datetime.now()
+    match.version = int(match.version or 1) + 1
+    db.flush()
+    return "applied"
+
+
 _APPLIERS = {
     "product": _apply_product,
     "alias": _apply_alias,
@@ -732,6 +801,7 @@ _APPLIERS = {
     "decision": _apply_decision,
     "config": _apply_config,
     "tracking": _apply_tracking,
+    "row_assertion": _apply_row_assertion,
 }
 
 
@@ -739,7 +809,9 @@ def _classify_shadow(db: Session, change: dict[str, Any], seen: set[tuple[str, s
     """Classificazione dry-run: nessuna scrittura su entità locali."""
     entity_type = change["entity_type"]
     if entity_type == "row_assertion":
-        return "conflict"
+        # C6: stessa risoluzione dell'applier, sola lettura.
+        _, _, _, error = _row_assertion_target(db, change)
+        return "conflict" if error is not None else "would_apply"
     if entity_type == "conflict":
         return "conflict"
     if _local_unacked_divergent(db, entity_type, change["entity_uuid"], change["payload"]):
@@ -837,9 +909,6 @@ def apply_changes(db: Session, changes: list[dict[str, Any]], *,
             status = "skipped_own"
             counts["skipped_own"] += 1
             _update_state(db, change)
-        elif change["entity_type"] == "row_assertion":
-            status, error_code = "conflict", "row_assertion_suspended_until_c6"
-            counts["conflict"] += 1
         elif change["entity_type"] == "conflict":
             # C4: il change conflitto non si applica mai da solo, ma entra
             # nella coda conflitti locale come voce aperta risolvibile da

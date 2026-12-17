@@ -7,6 +7,7 @@ import "./identity_sync_push_test.ts";
 import "./identity_sync_pull_test.ts";
 import "./identity_sync_conflicts_test.ts";
 import "./identity_sync_bootstrap_test.ts";
+import "./identity_sync_rows_test.ts";
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
 

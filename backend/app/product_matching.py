@@ -2976,8 +2976,9 @@ def _rebuild_product_candidates_locked(
     # idempotente: la firma/report finali non vengono salvati e il
     # controllo stale rigenera.
     if changed_match_row_ids:
-        # Core bulk bypassa before_flush: C2 invalida asserzioni legacy
-        # (sospese fino a C6) per le righe toccate, prima dei commit chunk.
+        # Core bulk bypassa before_flush: si invalidano le asserzioni
+        # pendenti delle righe toccate prima dei commit chunk; dopo i
+        # chunk, capture_row_assertions accoda lo stato finale (C6).
         from .identity_sync import capture_matcher_bulk
         capture_matcher_bulk(db, changed_match_row_ids)
         db.flush()
@@ -3000,6 +3001,13 @@ def _rebuild_product_candidates_locked(
         db.execute(update(InvoiceRowMatch), match_updates[start : start + 1000])
         if commit:
             db.commit()
+    if changed_match_row_ids:
+        # C6: asserzioni riga dallo stato finale dei match appena
+        # scritti (solo affidabili; gli altri PC non producono
+        # asserzioni proprie, le ricevono via pull).
+        from .identity_sync import capture_row_assertions
+        capture_row_assertions(db, changed_match_row_ids)
+        db.flush()
 
     report["candidates"] = dict(sorted(band_counts.items()))
     report["generated_at"] = datetime.now().isoformat(timespec="seconds")

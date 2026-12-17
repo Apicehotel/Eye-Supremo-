@@ -1409,10 +1409,12 @@ async function applyEvent(
 
   // Idempotenza evento: replay identico = duplicate, payload diverso con
   // stesso event_uuid = rifiuto permanente (mai riscrivere la storia).
-  // row_assertion sospesa fino a C6: il blocco row_assertion sotto e'
-  // morto in C2 (row_assertion_row_not_central/product_not_central/
-  // divergent/duplicate_row_assertion mai emessi, fuori vocabolario).
-  if (entityType === "row_assertion") return rejected("row_assertion_suspended_until_c6");
+  // C6: le asserzioni riga sono riattivate — il blocco row_assertion sotto
+  // applica solo identità affidabili su righe centrali esistenti con
+  // row_key; prodotto non centrale, riga non centrale o identità affidabile
+  // divergente diventano conflitto (mai identità inventata, mai LWW).
+  // Il codice storico row_assertion_suspended_until_c6 resta nel
+  // vocabolario outcome solo per i replay degli esiti C2–C5.
   // C4: decisioni undo/resolve_conflict/merge/archive/unarchive e prodotti
   // merged non sono più rifiutati a priori. Restano fail-closed: sotto, la
   // decisione resolve_conflict richiede un conflitto aperto, l'undo tardivo
@@ -2955,6 +2957,19 @@ export async function applyIdentityPush(
           [uuids]);
         for (const row of rows) entityKeys.add(`${type}:${row.entity_uuid}`);
       }
+      // C6: l'entità row_assertion non vive in una tabella registro: la
+      // sua esistenza centrale è il change log stesso (l'asserzione è
+      // applicata sulle colonne identità della riga fattura).
+      const rowAssertionUuids = cleanEvents
+        .filter((e) => e.entity_type === "row_assertion")
+        .map((e) => String(e.entity_uuid));
+      if (rowAssertionUuids.length) {
+        const changeRows = await tx`
+          select distinct entity_uuid from eye_supremo.eye_identity_changes
+          where entity_type = 'row_assertion'
+            and entity_uuid = any(${rowAssertionUuids}::uuid[])`;
+        for (const row of changeRows) entityKeys.add(`row_assertion:${row.entity_uuid}`);
+      }
       const byCounter = (rows: any[]) => {
         const map = new Map<number, any[]>();
         for (const row of rows) {
@@ -3890,7 +3905,7 @@ export async function applyIdentityPush(
         const q = event.payload as Record<string, unknown>;
         const refs: string[] = [`${event.entity_type}:${event.entity_uuid}`];
         if (event.entity_type === "alias" || event.entity_type === "config" ||
-            event.entity_type === "tracking") {
+            event.entity_type === "tracking" || event.entity_type === "row_assertion") {
           if (q.product_uuid) refs.push(`product:${q.product_uuid}`);
         } else if (event.entity_type === "relationship") {
           if (q.source_uuid) refs.push(`product:${q.source_uuid}`);

@@ -269,10 +269,22 @@ Deno.test({
         action: "identity_push", contract_version: "identity-sync-v1",
         device_id: device, events,
       });
-      assert(pushed.body.accepted === 4 && pushed.body.rejected === 1, JSON.stringify(pushed.body));
-      assert(pushed.body.results[4].code === "row_assertion_suspended_until_c6");
+      // C6: l'asserzione riga è riattivata — prodotto e riga centrale
+      // (row_key seminata nel setup) esistono, quindi viene applicata
+      // sulle colonne identità della riga, non più sospesa.
+      assert(pushed.body.accepted === 5 && pushed.body.rejected === 0, JSON.stringify(pushed.body));
+      assert(pushed.body.results[4].status === "accepted" &&
+             pushed.body.results[4].code === "accepted", JSON.stringify(pushed.body.results[4]));
       assert(pushed.body.persisted === true && pushed.body.dry_run === false);
       assert(pushed.body.results.slice(0, 4).every((r: any) => r.seq >= 1 && r.revision === 1));
+      const assertedRow = await sql`
+        select product_uuid, identity_reliable, identity_revision, match_status
+        from eye_supremo.eye_central_invoice_rows where row_key = ${`${invoiceHash}:0`}`;
+      assert(assertedRow[0].product_uuid === product &&
+             assertedRow[0].identity_reliable === true &&
+             Number(assertedRow[0].identity_revision) === 1 &&
+             assertedRow[0].match_status === "confirmed",
+             `Asserzione C6 non applicata: ${JSON.stringify(assertedRow)}`);
       // Outcome stabili persistiti per accepted e rejected, coerenti con la risposta.
       const outcomes = await sql`
         select event_uuid, status, code, seq, revision
@@ -292,14 +304,13 @@ Deno.test({
         action: "identity_push", contract_version: "identity-sync-v1",
         device_id: device, events,
       });
-      assert(replay.body.duplicate === 4 && replay.body.rejected === 1, JSON.stringify(replay.body));
-      // Replay accepted -> duplicate con stesso seq/revision; rejected stesso code.
+      assert(replay.body.duplicate === 5 && replay.body.rejected === 0, JSON.stringify(replay.body));
+      // Replay accepted -> duplicate con stesso seq/revision.
       replay.body.results.forEach((r: any, i: number) => {
-        if (i < 4) assert(r.status === "duplicate" && r.code === "duplicate_event" &&
-                          r.seq === pushed.body.results[i].seq &&
-                          r.revision === pushed.body.results[i].revision,
-                          JSON.stringify(r));
-        else assert(r.status === "rejected" && r.code === pushed.body.results[i].code);
+        assert(r.status === "duplicate" && r.code === "duplicate_event" &&
+               r.seq === pushed.body.results[i].seq &&
+               r.revision === pushed.body.results[i].revision,
+               JSON.stringify(r));
       });
       assert((await sql`select count(*)::int n from eye_supremo.eye_identity_event_outcomes
                          where device_id = ${device}`)[0].n === events.length,

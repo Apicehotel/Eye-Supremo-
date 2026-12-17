@@ -1,11 +1,12 @@
 # Contratto sincronizzazione centrale identità (`identity-sync-v1`)
 
 Stato: **schema C1, outbox/push C2, pull/applicazione C3, conflitti e
-risoluzione C4 e bootstrap guidato C5 preparati nel repository, non
-applicati a Supabase produzione e gateway non deployato**.
+risoluzione C4, bootstrap guidato C5 e righe centrali con identità C6
+preparati nel repository, non applicati a Supabase produzione e gateway
+non deployato**.
 L'applicazione dello schema e il deploy con azioni abilitate richiedono i
-gate G1–G5 con approvazione esplicita. Restano C6 (righe centrali con
-identità) e C7 (catalogo online per UUID).
+gate G1–G5 con approvazione esplicita. Resta C7 (catalogo online per
+UUID).
 
 ## Principi
 
@@ -177,9 +178,10 @@ separati. Flag locale `central_identity_sync_mode`, default `off`:
   tombstone/downgrade riasserito da ultimo payload ackato alla riattivazione;
   pending stale mai tentati vengono cancellati e contati.
 - Resolve/merge/undo, i loro **effetti** nella stessa transazione/snapshot e
-  prodotto `merged` sono **sospesi fino C4**; asserzioni
-  riga sono **sospese/non pushate fino C6** (fingerprint/row_key). Retry
-  dead-letter non li sblocca.
+  prodotto `merged` erano **sospesi fino C4** (riattivati in C4);
+  le asserzioni riga erano **sospese/non pushate fino C6** e sono
+  riattivate in C6 (vedi sezione C6). Retry dead-letter non sblocca
+  gli esiti sospesi storici.
 - Chiave fornitore forte solo P.IVA/CF con checksum valido; altrimenti nome
   canonico senza forma societaria (incluse `S.r.l.s.`/`S.a.p.a.`/
   cooperativa sociale/`e C.`, `ß`→`ss`), `supplier_key_weak=true` derivato
@@ -382,8 +384,9 @@ nello stesso change non lascia mutazioni committate. La cattura outbox
 è soppressa durante l'applicazione, quindi i change ricevuti non
 rimbalzano in push.
 
-Asserzioni riga (`row_assertion`) restano sospese fino a C6 e change
-`conflict` fino a C4: entrambi registrati in inbox come conflitti
+Asserzioni riga (`row_assertion`): in C3 erano sospese, da C6 si
+applicano ai match locali (sezione C6); i change
+`conflict` fino a C4 erano registrati in inbox come conflitti
 dichiarati, mai applicati. L'`entity_uuid` di un'asserzione riga deve
 essere il binding deterministico
 `row_assertion_entity_uuid(row_key, product_uuid, invoice_source_hash)`
@@ -417,7 +420,7 @@ decisione umana append-only.
   centrale a supporto (`unarchive`/`undo`), altrimenti restano i
   conflitti storici `*_suspended_until_c4`. Le azioni confermanti non
   possono referenziare prodotti non attivi (`archive_vs_confirm`).
-  Asserzioni riga restano sospese fino a C6.
+  Asserzioni riga: sospese in C4, riattivate in C6 (sezione C6).
 - Locale: coda `identity_conflicts_local` alimentata da inbox `conflict`
   (in `on` il change in conflitto si materializza come voce aperta),
   esiti outbox in conflitto/dead-letter con `conflict_id` centrale e
@@ -538,6 +541,79 @@ il caricamento usa il push C2 esistente.
   frontend fail-closed e pannello accessibile con regioni `aria-live`:
   inventario, backup, ripresa caricamento e proposte con anteprima
   obbligatoria prima di approvare/rifiutare.
+
+## Righe centrali con identità C6
+
+- **Chiave e impronta**: ogni riga centrale ha `row_key` stabile
+  `source_hash:indice` (posizione per id locale, stessa formula
+  dell'asserzione) e `row_fingerprint` (hash di descrizione originale
+  normalizzata + quantità + totale riga, calcolato dal gateway sui
+  valori salvati): un re-import con righe riordinate o modificate si
+  riconosce senza perdere la storia.
+- **Sorgente unica**: `row_key`/fingerprint e le asserzioni nascono
+  all'import XML dell'**amministrazione** (roadmap rielaborata D10);
+  gli altri PC non producono righe né asserzioni proprie, le ricevono
+  via pull e le applicano ai match locali in consultazione.
+- **Upsert senza delete cieco**: l'azione gateway `upsert_invoice`
+  aggiorna/inserisce per `row_key` sulle righe `current`; le righe
+  sparite diventano `superseded` (mai cancellate: possono avere
+  asserzioni), quelle che tornano vengono riattivate sulla stessa riga
+  fisica. Le righe legacy senza `row_key` vengono agganciate per
+  posizione (id crescente) **prima** dell'upsert keyed, riusando le
+  righe fisiche: le prime N ricevono la `row_key` posizionale e sono
+  aggiornate in place; le eccedenti rispetto al nuovo import (o quelle
+  la cui posizione è già occupata da una riga keyed `current`)
+  diventano `superseded`, mai cancellate. Agganciarle dopo l'upsert
+  violerebbe l'indice univoco parziale C1 (conteggio uguale) o
+  lascerebbe duplicati `current` (conteggio minore). Esito
+  dichiarato: `rows`, `rows_superseded`, `rows_with_identity`,
+  `rows_identity_suspended`, `legacy_rows_keyed`,
+  `legacy_rows_superseded`, `legacy_rows_unkeyed` (sempre 0 con
+  l'aggancio anticipato: ogni legacy è agganciata o superseded).
+- **Identità da contratto validato**: le colonne identità della riga
+  vengono scritte solo da un `product_identity` (`product-identity-v1`)
+  valido fail-closed — mode `on`, reliable/applied, banda/stato
+  `confirmed`/`auto_high` coerenti, prodotto attivo e
+  `identity_state=confirmed` — **e** presente nel registro centrale
+  attivo/confermato; in caso contrario l'asserzione resta sospesa
+  (riga senza identità affidabile, mai prodotti canonici impliciti da
+  una riga). Un re-import senza contratto valido non azzera mai
+  un'identità affidabile già presente. Il gateway non legge mai
+  `supplier_id_local`: l'autorità fornitore è la chiave centrale
+  (partita IVA/codice fiscale). Descrizioni originali immutate.
+- **Asserzioni riattivate**: l'evento `row_assertion` non è più sospeso
+  (il codice storico `row_assertion_suspended_until_c6` resta nel
+  vocabolario solo per i replay degli esiti C2–C5). Locale: cattura
+  transazionale su match affidabili (before_flush, hook bulk matcher
+  `capture_row_assertions`, snapshot di attivazione per ultimi dopo
+  prodotti/decisioni) e dipendenza push dal prodotto. Gateway: prodotto
+  non centrale, riga centrale assente/senza `row_key` o identità
+  affidabile divergente a parità di `row_key` = conflitto
+  `row_assertion_divergent` verso la coda C4 (mai LWW); stessa identità
+  = `duplicate_row_assertion`/replay `duplicate_event` (coerenza replay:
+  l'esistenza centrale di un'asserzione è il suo change nel log).
+  Pull: prodotto mancante = `dependency_missing`, prodotto
+  archiviato/provvisorio/legacy = `row_assertion_identity_invalid`,
+  fattura/riga assente = `row_assertion_row_not_central`, match locale
+  affidabile divergente = `row_assertion_divergent` senza
+  sovrascrittura; shadow classifica con la stessa risoluzione
+  (would_apply/conflict), nessuna scrittura.
+- **Interazione normalizzazione C5**: le asserzioni portano solo
+  identità di riga; i valori di normalizzazione (pezzi/contenuto) non
+  viaggiano nelle righe ma come config condivisa C2/C5, e una config
+  divergente resta conflitto `config_divergent` C4 — un completamento
+  di normalizzazione non cambia mai l'identità di una riga né la sua
+  descrizione originale.
+- **Diagnostica**: la chiave storica `row_assertions_suspended_until_c6`
+  resta nel contratto diagnostico ma da C6 conta le asserzioni riga
+  affidabili sincronizzabili (base dichiarata in
+  `row_assertions_basis`); lo stato di viaggio vive nell'outbox per
+  entità. Etichetta UI aggiornata («Asserzioni riga affidabili (C6)»).
+- **Limiti dichiarati**: le superfici legacy di consultazione centrale
+  (RPC dettaglio e vista di ricerca) non filtrano ancora
+  `row_status='current'`: le righe `superseded` restano conservate e
+  riferibili, il loro consumo economico è C7. Nessun test su Supabase
+  produzione, gateway deployato o PC reali.
 
 ## Test C1/C2
 
