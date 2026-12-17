@@ -384,7 +384,10 @@ def test_row_assertion_uuid_non_legato_bloccante(db):
     assert get_pull_cursor(db) == 0
 
 
-def test_row_assertion_uuid_legato_sospesa_c6(db):
+def test_row_assertion_uuid_legato_senza_prodotto_locale_conflitto_c6(db):
+    # C6: l'asserzione non è più sospesa a priori; senza prodotto locale
+    # resta conflitto fail-closed per dipendenza mancante (inbox, cursore
+    # avanza, nessuna applicazione inventata).
     _enable(db, "on")
     product_uuid = _uuid()
     payload = _row_assertion_payload(product_uuid)
@@ -399,7 +402,7 @@ def test_row_assertion_uuid_legato_sospesa_c6(db):
     assert result.get("blocked") is not True
     assert result["conflict"] == 1 and result["cursor"] == 1
     inbox = db.scalars(select(IdentityInbox)).first()
-    assert inbox.error_code == "row_assertion_suspended_until_c6"
+    assert inbox.error_code == "dependency_missing"
 
 
 # --- last_pull validato -----------------------------------------------------

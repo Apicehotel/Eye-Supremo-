@@ -677,7 +677,7 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
               <div><dt>Counter spedizione invalidi</dt><dd>{number(syncOutbox?.invalid_shipping_counter_events || 0)}</dd></div>
               <div><dt>Counter spedizione duplicati</dt><dd>{number(syncOutbox?.duplicate_shipping_counter_events || 0)}</dd></div>
               <div><dt>Decisioni confermate mancanti in locale</dt><dd>{number(syncStatus?.acked_decisions_missing_local || 0)}</dd></div>
-              <div><dt>Asserzioni riga sospese fino a C6</dt><dd>{number(syncStatus?.row_assertions_suspended_until_c6 || 0)}</dd></div>
+              <div><dt>Asserzioni riga affidabili (C6)</dt><dd>{number(syncStatus?.row_assertions_suspended_until_c6 || 0)}</dd></div>
               <div><dt>Ultimo push</dt><dd>{syncStatus?.last_push
                 ? `${identitySyncDateLabel(syncStatus.last_push.at) || "data non dichiarata"} · ${syncStatus.last_push.ok ? "riuscito" : "non riuscito"}${syncStatus.last_push.code ? ` (${syncStatus.last_push.code})` : ""}`
                 : "Mai rilevato"}</dd></div>

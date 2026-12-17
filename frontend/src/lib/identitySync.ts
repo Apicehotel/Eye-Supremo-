@@ -1367,7 +1367,7 @@ export function identitySyncSummaryText(status?: IdentitySyncStatus | null): str
       ? ` Conflitti recuperabili: ${o.recoverable_conflict} ` +
         `(cap tentativi ${o.recoverable_cap}, in backoff ${o.recoverable_backoff}).` : "") +
     ((status.row_assertions_suspended_until_c6 ?? 0) > 0
-      ? ` Asserzioni riga sospese fino a C6: ${status.row_assertions_suspended_until_c6}.` : "") +
+      ? ` Asserzioni riga affidabili sincronizzabili (C6): ${status.row_assertions_suspended_until_c6}.` : "") +
     (status.last_push ? ` Ultimo push ${status.last_push.ok ? "riuscito" : "non riuscito"}${status.last_push.code ? ` (${status.last_push.code})` : ""}.` : "") +
     (shadow ? ` Ultimo controllo shadow${shadowAt ? ` del ${shadowAt}` : ""}: ` +
       `${identitySyncLastShadowLabel(shadow)}, controllati ` +

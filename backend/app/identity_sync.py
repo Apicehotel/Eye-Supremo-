@@ -9,10 +9,13 @@ Semantica flag ``central_identity_sync_mode`` (default ``off``):
   mutazioni stabili Fase 1 scrivono un evento in ``identity_outbox`` nella
   stessa transazione e il push batch raccoglie ack/duplicate/conflict/
   rejected per evento. Il pull è C3: ``on`` qui non applica nulla dal
-  centrale e non cambia numeri economici locali. C2 era preparatorio:
-  asserzioni riga restano sospese fino a C6; da C4 resolve/merge/undo/
+  centrale e non cambia numeri economici locali. Da C4 resolve/merge/undo/
   archive/unarchive sono riattivati in modo fail-closed (barriera effetti
-  fino ad ack della decisione, risoluzione solo umana da coda conflitti).
+  fino ad ack della decisione, risoluzione solo umana da coda conflitti);
+  da C6 anche le asserzioni riga sono riattivate: nascono solo
+  all'import dell'amministrazione (sorgente unica delle fatture XML),
+  solo per identità applicate affidabili, e il gateway le applica sulle
+  righe centrali per ``row_key`` o le accoda come conflitto.
 
 Mai sincronizzati: candidati ``suggested``, snooze/coda, id SQLite,
 evidenze grezze/testo libero. Nessuna fusione automatica, nessun LWW:
@@ -1875,8 +1878,11 @@ def _suspension_code(entity_type: str, payload: dict[str, Any]) -> str | None:
     invalid = _local_invalid_code(entity_type, payload)
     if invalid:
         return invalid
-    if entity_type == "row_assertion":
-        return "row_assertion_suspended_until_c6"
+    # C6: le asserzioni riga non sono più sospese a priori. Il payload è
+    # già validato fail-closed sopra (solo identità applicata affidabile
+    # in ``on``, prodotto attivo/confermato, binding deterministico
+    # row_key/fattura/prodotto); il gateway ricontrolla prodotto e riga
+    # centrali e trasforma le divergenze in conflitto, mai in LWW.
     # C4: decisioni undo/resolve_conflict/merge/archive/unarchive e prodotti
     # merged non sono più sospesi a priori. Restano fail-closed: gli effetti
     # restano barriera finché la decisione non è ackata
@@ -3391,15 +3397,40 @@ def _invalidate_row_assertions(db: Session, *, invoice_row_ids: set[int] | None 
 
 
 def capture_matcher_bulk(db: Session, invoice_row_ids: list[int]) -> int:
-    """Hook bulk matcher: le asserzioni riga restano sospese fino a C6.
+    """Hook bulk matcher, prima delle scritture Core del blocco.
 
-    Il matcher scrive match con insert/update Core (niente before_flush ORM):
-    qui si invalidano eventuali asserzioni legacy delle righe toccate nella
-    stessa transazione del blocco. Lo snapshot C6 catturerà lo stato finale.
+    Il matcher scrive match con insert/update Core (niente before_flush
+    ORM): qui si invalidano eventuali asserzioni pendenti delle righe
+    toccate, perché stanno per cambiare. Dopo i chunk di scrittura il
+    matcher chiama ``capture_row_assertions`` per accodare lo stato
+    finale (C6).
     """
     if not invoice_row_ids or get_sync_mode(db) != "on":
         return 0
     return _invalidate_row_assertions(db, invoice_row_ids=set(invoice_row_ids))
+
+
+def capture_row_assertions(db: Session, invoice_row_ids: list[int]) -> int:
+    """C6: accoda le asserzioni riga correnti per le righe indicate.
+
+    Solo payload affidabili (``row_assertion_payload`` fail-closed);
+    un match non più affidabile invalida l'eventuale asserzione
+    pendente invece di lasciarla partire stantia. Ritorna quante
+    asserzioni sono state accodate/coalesce.
+    """
+    if not invoice_row_ids or get_sync_mode(db) != "on":
+        return 0
+    enqueued = 0
+    for row_id in invoice_row_ids:
+        match = db.scalars(select(InvoiceRowMatch).where(
+            InvoiceRowMatch.invoice_row_id == row_id),
+            execution_options={"autoflush": False}).first()
+        payload = row_assertion_payload(db, match) if match is not None else None
+        if payload and enqueue_event(db, "row_assertion", payload) is not None:
+            enqueued += 1
+        elif match is not None:
+            _invalidate_row_assertions(db, invoice_row_ids={row_id})
+    return enqueued
 
 
 def capture_before_flush(session: Session) -> None:
@@ -3547,8 +3578,18 @@ def capture_before_flush(session: Session) -> None:
                 _enqueue_product_ref(session, obj.product_id, actor=actor, suspension_override=effect_suspension)
                 enqueue_event(session, "tracking", tracking_payload(session, obj), actor=actor, suspension_override=effect_suspension)
             elif isinstance(obj, InvoiceRowMatch):
-                # C6: nessuna asserzione in outbox; invalida legacy della riga.
-                if obj.invoice_row_id:
+                # C6: un match affidabile applicato genera l'asserzione
+                # riga in outbox (payload fail-closed: solo confirmed/
+                # auto_high in `on`, prodotto attivo/confermato, hash
+                # fattura presente). Le asserzioni nascono qui, cioè
+                # all'import/matching dell'amministrazione: gli altri PC
+                # non importano e le ricevono solo via pull. Se il match
+                # non è (più) affidabile, l'eventuale asserzione pendente
+                # per la riga viene invalidata, mai spedita stantia.
+                payload = row_assertion_payload(session, obj)
+                if payload:
+                    enqueue_event(session, "row_assertion", payload, actor=actor)
+                elif obj.invoice_row_id:
                     _invalidate_row_assertions(session, invoice_row_ids={obj.invoice_row_id})
         for obj in deleted:
             if isinstance(obj, Supplier) and obj.id:
@@ -3655,7 +3696,9 @@ def snapshot_events(db: Session, *, actor: str | None) -> list[tuple[str, dict[s
 
     Include tombstone/downgrade di entità già ackate e cancellate o
     declassate mentre la sync era off, terminali ackati e cancellazioni
-    config/tracking; esclude suggeriti mai ackati e asserzioni riga (C6).
+    config/tracking; esclude i suggeriti mai ackati. Da C6 include anche
+    le asserzioni riga affidabili correnti (``row_assertion_payload``
+    fail-closed), emesse dopo prodotti e decisioni.
     Gli effetti di decisioni undo/resolve/merge non ancora ackate sono
     marcati ``_suspension_code`` nel payload interno snapshot (rimosso
     prima dell'envelope) e restano sospesi fino C4.
@@ -3900,6 +3943,14 @@ def snapshot_events(db: Session, *, actor: str | None) -> list[tuple[str, dict[s
             emit(entity_type, {**tombstone, **suspension})
         for _decision, payload in decision_payloads:
             emit("decision", payload)
+        # C6: asserzioni riga affidabili correnti, per ultime dopo
+        # prodotti/decisioni da cui dipendono (payload fail-closed:
+        # suggested/shadow/mode non `on` mai inclusi).
+        for match in db.scalars(select(InvoiceRowMatch).order_by(InvoiceRowMatch.id),
+                                execution_options={"autoflush": False}):
+            payload = row_assertion_payload(db, match)
+            if payload:
+                emit("row_assertion", payload)
         # Tombstone dipendenti prima di archive prodotto; decisioni ultime.
         events.sort(key=lambda item: (
             2 if item[0] == "product" and _enum_ok(item[1].get("status"), {"archived", "merged"})
@@ -4903,7 +4954,7 @@ def _dependencies(event: IdentityOutbox, payload: dict[str, Any]) -> set[tuple[s
     def add(dep_type: str, value: Any) -> None:
         if _valid_uuid(value):
             deps.add((dep_type, value))
-    if event.entity_type in {"alias", "config", "tracking"}:
+    if event.entity_type in {"alias", "config", "tracking", "row_assertion"}:
         add("product", payload.get("product_uuid"))
     elif event.entity_type == "relationship":
         for field in ("source_uuid", "target_uuid"):
@@ -6608,6 +6659,12 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
     invalid_timestamp = {"pending": 0, "pushing": 0, "suspended": 0}
     acked_conflicts = int(db.scalar(select(func.count()).select_from(IdentityOutbox).where(
         IdentityOutbox.status == "acked", IdentityOutbox.conflict_id.is_not(None))) or 0)
+    # C6: conteggio delle asserzioni riga affidabili sincronizzabili
+    # (match confirmed/auto_high su prodotto attivo/confermato con hash
+    # fattura). La chiave JSON storica ``row_assertions_suspended_until_c6``
+    # resta per compatibilità del contratto diagnostico, ma da C6 il
+    # conteggio non indica più sospensioni: le asserzioni viaggiano in
+    # outbox e il loro stato vive in ``outbox`` per entità.
     row_assertions_suspended = 0
     if mode == "on" and get_product_identity_mode(db) == "on":
         row_assertions_suspended = int(db.scalar(select(func.count()).select_from(InvoiceRowMatch)
@@ -6976,6 +7033,8 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
                 "product_groups": "gruppi legacy totali dichiarati, base diversa",
             },
             "row_assertions_basis": (
+                "asserzioni riga affidabili sincronizzabili C6 (match "
+                "confirmed/auto_high su prodotto attivo/confermato), "
                 "conteggiate solo con sync on e identità prodotti on"
                 if mode == "on" and get_product_identity_mode(db) == "on"
                 else "non conteggiate: sync o identità prodotti non on"),
