@@ -81,6 +81,22 @@ const status = (over: Partial<IdentitySyncStatus> = {}): IdentitySyncStatus => (
   pull: { cursor: 0, inbox: { applied: 0, duplicate: 0, skipped_own: 0, conflict: 0 },
     uuid_map_entries: 0, last_pull: null },
   conflicts: { open: 0, proposed: 0, resolved: 0, dismissed: 0, by_type: {}, last_fetch: null },
+  bootstrap: {
+    wizard_steps: ["inventory", "shadow_report", "primary_choice", "backup",
+      "primary_load", "reconciliation"],
+    last_step: null, primary_selected: false, primary_choice_automatic: false,
+    backup: { verified: false, fresh: false, at: null, bytes: null, sha256: null },
+    load: { status: "not_started", total_events: 0, acked: 0, pending: 0,
+      blocked: 0, conflict: 0, dead_letter: 0, resumable: false,
+      resume_action: "push C2 idempotente: gli eventi ackati non vengono " +
+        "rispediti, i pendenti riprendono dal checkpoint" },
+    proposals: { proposed: 0, applied: 0, rejected: 0, conflict: 0 },
+    uuid_map_entries: 0,
+    pc_role: { role: null, designated: false, import_allowed: true,
+      consultation_only: false, import_authority: "administration",
+      import_format: "XML FatturaPA" },
+    gates: { g2_primary_load: "future_gate", g3_shadow_other_pcs: "future_gate" },
+  },
   ...over,
 });
 const onConfirmed = (over: Partial<IdentitySyncStatus> = {}) => status({

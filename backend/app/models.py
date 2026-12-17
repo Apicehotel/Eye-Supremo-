@@ -389,6 +389,50 @@ class IdentityConflictItem(Base):
     resolved_by: Mapped[str | None] = mapped_column(String(120))
 
 
+class IdentityBootstrapRun(Base):
+    """Run di bootstrap guidato C5: checkpoint riprendibile del wizard.
+
+    Una riga per run (inventario/shadow/caricamento primario): lo stato
+    operativo e i checkpoint stanno qui; la conoscenza identità resta
+    nelle tabelle C2–C4. Nessuna riga di questa tabella è fonte di verità
+    per fusioni o decisioni: le mappe approvate vivono in
+    ``identity_bootstrap_map_proposals`` + ``identity_uuid_map``.
+    """
+    __tablename__ = "identity_bootstrap_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_key: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
+    kind: Mapped[str] = mapped_column(String(30), index=True)
+    status: Mapped[str] = mapped_column(String(24), default="started", index=True)
+    actor: Mapped[str | None] = mapped_column(String(120))
+    checkpoint_json: Mapped[str | None] = mapped_column(Text)
+    summary_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class IdentityBootstrapMapProposal(Base):
+    """Proposta di mappa UUID locale->centrale (C5, riconciliazione).
+
+    Nasce solo da evidenze dichiarate (alias confermato/codice fornitore/
+    nome+attributi), mai da una fusione automatica: diventa mappa solo
+    con anteprima + approvazione umana esplicita (D1/D2). Una proposta
+    rifiutata per la stessa coppia non viene riproposta.
+    """
+    __tablename__ = "identity_bootstrap_map_proposals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    proposal_key: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    local_uuid: Mapped[str] = mapped_column(String(36), index=True)
+    central_uuid: Mapped[str] = mapped_column(String(36), index=True)
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    strength: Mapped[str] = mapped_column(String(20), default="candidate", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="proposed", index=True)
+    decided_by: Mapped[str | None] = mapped_column(String(120))
+    decision_uuid: Mapped[str | None] = mapped_column(String(36), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 @event.listens_for(Session, "before_flush")
 def _identity_sync_capture(session, _flush_context, _instances):
     # Import pigro: identity_sync importa i modelli; a flush avvenuto il

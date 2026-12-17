@@ -52,8 +52,27 @@ from ..identity_conflicts import (
     preview_resolution,
     resolve_conflict,
 )
+from ..identity_bootstrap import (
+    approve_map_proposal,
+    bootstrap_diagnostics,
+    bootstrap_dry_run,
+    build_inventory,
+    build_light_inventory,
+    complete_normalization,
+    create_verified_backup,
+    generate_map_proposals,
+    get_pc_role,
+    list_map_proposals,
+    load_checkpoint,
+    preview_map_proposal,
+    record_inventory,
+    record_load_push_result,
+    reject_map_proposal,
+    set_pc_role,
+    start_primary_load,
+)
 from ..identity_pull import pull_identity_sync
-from ..models import IdentityConflictItem
+from ..models import IdentityBootstrapMapProposal, IdentityConflictItem
 from ..identity_sync import deactivate_primary_local, get_device_id, get_device_secret, get_sync_mode, push_identity_sync, retry_dead_letters, set_sync_mode, sync_diagnostics
 from ..security import current_role
 
@@ -762,6 +781,254 @@ def product_identity_sync_conflict_resolve(
         db.rollback()
         raise HTTPException(422, {"code": str(error),
                                   "message": "Risoluzione conflitto non valida."}) from error
+
+
+@router.get("/sync/bootstrap")
+def product_identity_bootstrap_status(
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    """Wizard bootstrap C5: stato diagnostico, sola lettura locale."""
+    _require_role(role)
+    return bootstrap_diagnostics(db)
+
+
+@router.get("/sync/bootstrap/inventory")
+def product_identity_bootstrap_inventory(
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    """Inventario sola lettura confrontabile (D1, nessuna scelta)."""
+    _require_role(role)
+    return build_inventory(db)
+
+
+@router.get("/sync/bootstrap/light-inventory")
+def product_identity_bootstrap_light_inventory(
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    """Inventario leggero altri PC: config normalizzazione + proposte."""
+    _require_role(role)
+    return build_light_inventory(db)
+
+
+@router.get("/sync/bootstrap/pc-role")
+def product_identity_bootstrap_pc_role(
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    """Ruolo fatture del PC (D10): designato o non ancora designato."""
+    _require_role(role)
+    return get_pc_role(db)
+
+
+@router.post("/sync/bootstrap/pc-role")
+def product_identity_bootstrap_pc_role_set(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Designazione esplicita: administration importa XML, consultation no."""
+    _require_payload_fields(payload, {"role"})
+    try:
+        return set_pc_role(db, payload.get("role"), actor=actor)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Ruolo PC non valido."}) from error
+
+
+@router.post("/sync/bootstrap/normalization")
+def product_identity_bootstrap_normalization(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Unica scrittura altri PC: completa normalizzazione mancante.
+
+    Valore esistente diverso = conflitto C4, mai sovrascrittura.
+    """
+    _require_payload_fields(payload, {"product_uuid", "pieces_per_pack",
+                                      "content_quantity", "content_unit",
+                                      "normalization_unit"})
+    try:
+        return complete_normalization(
+            db, product_uuid=payload.get("product_uuid"),
+            pieces_per_pack=payload.get("pieces_per_pack"),
+            content_quantity=payload.get("content_quantity"),
+            content_unit=payload.get("content_unit"),
+            normalization_unit=payload.get("normalization_unit"),
+            actor=actor)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Completamento normalizzazione non valido."}) from error
+
+
+@router.post("/sync/bootstrap/inventory/run")
+def product_identity_bootstrap_inventory_run(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Esegue l'inventario e ne registra il riepilogo nel wizard."""
+    try:
+        return record_inventory(db, actor=actor)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Inventario bootstrap non valido."}) from error
+
+
+@router.post("/sync/bootstrap/backup")
+def product_identity_bootstrap_backup(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Backup SQLite verificato (integrità + hash) prima dei passi C5."""
+    result = create_verified_backup(db, actor=actor)
+    if result.get("blocked"):
+        raise HTTPException(409, {"code": result.get("error_code"),
+                                  "message": "Backup bootstrap non riuscito."})
+    return result
+
+
+@router.post("/sync/bootstrap/dry-run")
+def product_identity_bootstrap_dry_run(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Dry-run shadow: report e proposte in memoria, zero scritture."""
+    _require_payload_fields(payload, {"central_products"})
+    try:
+        return bootstrap_dry_run(db, payload.get("central_products"), actor=actor)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Dry-run bootstrap non valido."}) from error
+
+
+@router.post("/sync/bootstrap/proposals/generate")
+def product_identity_bootstrap_proposals_generate(
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Persiste le proposte mappa (coda locale): nessuna applicazione."""
+    _require_payload_fields(payload, {"central_products"})
+    try:
+        return generate_map_proposals(db, payload.get("central_products"), actor=actor)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Generazione proposte bootstrap non valida."}) from error
+
+
+@router.get("/sync/bootstrap/proposals")
+def product_identity_bootstrap_proposals(
+    status: str = Query(default="proposed"),
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    _require_role(role)
+    if status not in {"proposed", "applied", "rejected", "conflict", "all"}:
+        raise HTTPException(422, {"code": "invalid_proposal_status"})
+    return list_map_proposals(db, status=status)
+
+
+def _proposal_or_404(db: Session, item_id: int) -> IdentityBootstrapMapProposal:
+    item = db.get(IdentityBootstrapMapProposal, item_id)
+    if item is None:
+        raise HTTPException(404, {"code": "bootstrap_proposal_not_found"})
+    return item
+
+
+@router.post("/sync/bootstrap/proposals/{item_id}/preview")
+def product_identity_bootstrap_proposal_preview(
+    item_id: int,
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Anteprima obbligatoria prima di approvare/rifiutare una mappa."""
+    return preview_map_proposal(db, _proposal_or_404(db, item_id))
+
+
+@router.post("/sync/bootstrap/proposals/{item_id}/approve")
+def product_identity_bootstrap_proposal_approve(
+    item_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Approvazione umana mappa UUID: mai automatica, backup richiesto."""
+    _require_payload_fields(payload, {"preview_token"})
+    try:
+        return approve_map_proposal(
+            db, _proposal_or_404(db, item_id), actor=actor,
+            preview_token=str(payload.get("preview_token") or ""))
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Approvazione mappa bootstrap non valida."}) from error
+
+
+@router.post("/sync/bootstrap/proposals/{item_id}/reject")
+def product_identity_bootstrap_proposal_reject(
+    item_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    _require_payload_fields(payload, {"preview_token"})
+    try:
+        return reject_map_proposal(
+            db, _proposal_or_404(db, item_id), actor=actor,
+            preview_token=str(payload.get("preview_token") or ""))
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Rifiuto mappa bootstrap non valido."}) from error
+
+
+@router.post("/sync/bootstrap/load/start")
+def product_identity_bootstrap_load_start(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Apre/riprende il run di caricamento primario (checkpoint, G2 futuro)."""
+    try:
+        return start_primary_load(db, actor=actor)
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error),
+                                  "message": "Caricamento primario non avviabile."}) from error
+
+
+@router.get("/sync/bootstrap/load")
+def product_identity_bootstrap_load_status(
+    role: str = Depends(current_role), db: Session = Depends(get_db),
+):
+    _require_role(role)
+    return load_checkpoint(db)
+
+
+@router.post("/sync/bootstrap/load/resume")
+async def product_identity_bootstrap_load_resume(
+    actor: str = Depends(current_actor),
+    db: Session = Depends(get_db),
+):
+    """Ripresa caricamento: push C2 idempotente + checkpoint aggiornato."""
+    try:
+        start_primary_load(db, actor=actor)
+        result = await push_identity_sync(
+            db, actor=actor, transport=central_identity_gateway_action)
+        return {"push": result, **record_load_push_result(db, result)}
+    except ValueError as error:
+        db.rollback()
+        raise HTTPException(422, {"code": str(error), "message": "Ripresa caricamento non valida."}) from error
+    except RuntimeError as error:
+        db.rollback()
+        raw_code = str(error)
+        code = raw_code if re.fullmatch(r"[a-z0-9_:-]{1,120}", raw_code) \
+            else "gateway_unavailable"
+        raise HTTPException(503, {"code": code,
+                                  "message": "Centrale identità non disponibile: checkpoint invariato, ripresa possibile."}) from error
 
 
 @router.post("/sync/retry-dead-letter")

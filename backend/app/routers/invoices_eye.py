@@ -21,6 +21,26 @@ from ..schemas import InvoiceIn
 from ..services import audit, create_invoice, duplicate_candidates
 
 router = APIRouter(prefix="/api/eye/invoices", tags=["Eye Supremo invoices"])
+
+
+def _require_import_allowed(db: Session) -> None:
+    """D10 (roadmap rielaborata): import fatture solo amministrazione.
+
+    Un PC designato ``consultation`` nel wizard bootstrap C5 può solo
+    consultare le fatture: anteprima, lotto e conferma rispondono 403
+    con codice dichiarato. Senza designazione vale il comportamento
+    storico (PC non ancora classificato nel bootstrap).
+    """
+    from ..identity_bootstrap import require_invoice_import_allowed
+    try:
+        require_invoice_import_allowed(db)
+    except ValueError as error:
+        raise HTTPException(403, {
+            "code": str(error),
+            "message": ("Importazione fatture riservata al PC "
+                        "amministrazione; questo PC è in sola "
+                        "consultazione."),
+        }) from error
 ALLOWED = {".xml", ".txt", ".pdf"}
 MAX_BATCH_FILES = 100
 MAX_BATCH_ZIP_BYTES = 120 * 1024 * 1024
@@ -110,6 +130,7 @@ async def _collect_uploads(files: list[UploadFile]) -> tuple[list[tuple[str, byt
 
 @router.post("/import/preview")
 async def import_preview(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    _require_import_allowed(db)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED:
         raise HTTPException(415, "Formato fattura supportato: XML, TXT o PDF")
@@ -125,6 +146,7 @@ async def import_preview(file: UploadFile = File(...), db: Session = Depends(get
 
 @router.post("/import/preview-batch")
 async def import_preview_batch(files: list[UploadFile] = File(...), db: Session = Depends(get_db)):
+    _require_import_allowed(db)
     if not files:
         raise HTTPException(400, "Seleziona almeno un file")
     documents, rejected = await _collect_uploads(files)
@@ -143,6 +165,7 @@ async def import_preview_batch(files: list[UploadFile] = File(...), db: Session 
 
 @router.post("/import/{job_id}/confirm")
 async def import_confirm(job_id: int, payload: dict | None = None, force: bool = False, db: Session = Depends(get_db)):
+    _require_import_allowed(db)
     job = db.get(ImportJob, job_id)
     if not job or not job.payload_json:
         raise HTTPException(404, "Anteprima non trovata")

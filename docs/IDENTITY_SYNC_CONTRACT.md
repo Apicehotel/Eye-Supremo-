@@ -1,10 +1,11 @@
 # Contratto sincronizzazione centrale identità (`identity-sync-v1`)
 
-Stato C2: **schema C1, outbox locale e push persistente preparati nel
-repository, non applicati a Supabase produzione e gateway non deployato**.
-L'applicazione dello schema e il deploy con azioni abilitate richiedono il
-gate G1 con approvazione esplicita. Pull/applicazione locale (C3) e coda di
-risoluzione conflitti (C4) non sono ancora implementati.
+Stato: **schema C1, outbox/push C2, pull/applicazione C3, conflitti e
+risoluzione C4 e bootstrap guidato C5 preparati nel repository, non
+applicati a Supabase produzione e gateway non deployato**.
+L'applicazione dello schema e il deploy con azioni abilitate richiedono i
+gate G1–G5 con approvazione esplicita. Restano C6 (righe centrali con
+identità) e C7 (catalogo online per UUID).
 
 ## Principi
 
@@ -394,8 +395,8 @@ CSV con righe `pull_cursor`, `pull_inbox`, `uuid_map_entries`.
 
 ## Conflitti e risoluzione C4
 
-C4 è **codice preparatorio**, non attivazione operativa: gate G1–G5,
-bootstrap guidato C5 e catalogo UUID C7 restano separati. Nessun
+C4 è **codice preparatorio**, non attivazione operativa: gate G1–G5 e
+catalogo UUID C7 restano separati. Nessun
 automatismo e nessun ultimo-scrittore-vince: ogni risoluzione è una
 decisione umana append-only.
 
@@ -465,6 +466,78 @@ decisione umana append-only.
   proposte, ultima lettura centrale) in JSON/CSV/UI stessa shape.
   Test DOM/accessibilità D7: validatore fail-closed della coda e
   contratto sul componente (etichette, live region, anteprima).
+
+## Bootstrap guidato C5
+
+C5 è **codice preparatorio**, non attivazione operativa: i gate G2
+(caricamento primario) e G3 (shadow altri PC) restano passi futuri su
+PC reali con approvazione esplicita; qui solo strumenti locali, test e
+simulazioni su gateway/Postgres locale. Il gateway TypeScript non
+cambia in C5: inventario, backup, proposte e checkpoint sono locali;
+il caricamento usa il push C2 esistente.
+
+- Ruoli fatture (regola dichiarata, distinta dalle identità):
+  le fatture le carica **solo l'amministrazione**, in formato
+  **XML (FatturaPA)**, ed è la sorgente delle fatture; gli altri PC
+  **consultano le fatture in sola lettura** e non importano nulla.
+  Questo ruolo non coincide col primario identità D2 (che decide sulle
+  identità prodotti) e la consultazione fatture è distinta dalle
+  proposte identità D2 dei PC non primari. L'inventario dichiara il
+  ruolo nel blocco `invoice_source` e **non assume import distribuito**:
+  la copertura righe conta le righe presenti localmente, da qualunque
+  canale legittimo arrivino.
+- Inventario (`backend/app/identity_bootstrap.py`): sola lettura, soli
+  conteggi (prodotti per stato/stato identità, alias confermati e
+  rifiutati, decisioni umane, relazioni, config, tracking, fornitori,
+  copertura righe con base dichiarata) più impronta SHA-256 degli
+  UUID/stato: confrontabile tra PC senza nomi né dati personali.
+  Registrato come run dichiarata (`identity_bootstrap_runs`). D1: lo
+  strumento serve a **scegliere** il PC primario; la scelta non è mai
+  automatica (`primary_choice.automatic: false` dichiarato ovunque).
+- Report shadow/bootstrap dry-run (`POST /sync/bootstrap/dry-run`):
+  in `off` è bloccato e dichiarato, senza scritture; in `shadow`/`on`
+  calcola inventario e conteggio proposte in memoria
+  (`dry_run: true`, `persisted: false`), senza persistere proposte,
+  mappe o run oltre l'inventario dichiarato.
+- Backup verificato: prima di applicazioni bootstrap (approvazione
+  mappa, avvio caricamento) serve un backup SQLite creato con la
+  backup API, `PRAGMA integrity_check` = `ok`, hash SHA-256 e
+  dimensione registrati; validità dichiarata 24 ore
+  (`bootstrap_backup_required` altrimenti). Il percorso del file non
+  è esposto in diagnostica; DB in memoria = backup non disponibile,
+  dichiarato. L'esito è nel blocco diagnostico `bootstrap`.
+- Caricamento primario riprendibile: lo snapshot C2 alimenta l'outbox;
+  il checkpoint è **derivato** dallo stato reale dell'outbox
+  (totali/confermati/in attesa/bloccati, `resumable` e azione di
+  ripresa dichiarati), mai un contatore separato che può divergere.
+  `start` richiede sync `on`, primario confermato e backup fresco e
+  registra/riprende la stessa run (idempotente); `resume` rilancia il
+  push C2 esistente: eventi già confermati non vengono rispediti,
+  duplicati centrali restano `duplicate` (verificato nella
+  simulazione Deno/Postgres: batch, interruzione, replay, ripresa).
+- Riconciliazione mappe UUID: proposte locali
+  (`identity_bootstrap_map_proposals`) da evidenze conservative —
+  alias confermato condiviso (+ codice fornitore = `evident`), alias
+  solo o nome+codice = `candidate`, solo nome = `weak` — con
+  attributi in conflitto esplicito (marca/gusto/unità/quantità) che
+  escludono la proposta; coppie già mappate o con proposta chiusa non
+  vengono riproposte. Generazione idempotente; in `off` rifiutata.
+  Anteprima obbligatoria con token legato a stato/proposta
+  (`preview_token` stantio = rifiuto) che dichiara blocchi e conflitto
+  bersaglio. Approvazione umana: richiede sync `on`, primario
+  confermato e backup fresco; registra la mappa con ragione
+  `bootstrap_match` e la applica con la stessa macchina C3
+  (`_apply_map_for`): bersaglio già presente come prodotto distinto =
+  proposta `conflict`, nessun ripuntamento parziale, risoluzione
+  demandata alla coda C4. Rifiuto = decisione append-only e proposta
+  chiusa. Mai fusione automatica.
+- Wizard Salute dati: blocco diagnostico `bootstrap` (passi wizard,
+  ultimo passo, primario selezionato mai automatico, backup, checkpoint
+  caricamento, conteggi proposte, voci mappa, gate dichiarati
+  `future_gate`) in JSON/CSV/UI stessa shape reale, validatore
+  frontend fail-closed e pannello accessibile con regioni `aria-live`:
+  inventario, backup, ripresa caricamento e proposte con anteprima
+  obbligatoria prima di approvare/rifiutare.
 
 ## Test C1/C2
 

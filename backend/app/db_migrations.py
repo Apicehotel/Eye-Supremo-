@@ -38,6 +38,8 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-16-01", "CENTRAL_IDENTITY_SYNC_C3"),
     # C4: coda conflitti locale (additivo, nessuna risoluzione automatica).
     ("2026-12-16-02", "CENTRAL_IDENTITY_SYNC_C4"),
+    # C5: run bootstrap + proposte mappa UUID (additivo, solo proposte).
+    ("2026-12-16-03", "CENTRAL_IDENTITY_SYNC_C5"),
 )
 
 _NORMALIZED_PRICE_COLUMNS = {
@@ -613,6 +615,54 @@ def _central_identity_sync_c4(connection: sqlite3.Connection) -> dict[str, int]:
     return {"identity_conflicts_local": 1}
 
 
+def _central_identity_sync_c5(connection: sqlite3.Connection) -> dict[str, int]:
+    """Tabelle bootstrap guidato C5; ripetibile, solo additivo."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_bootstrap_runs (
+            id INTEGER PRIMARY KEY,
+            run_key VARCHAR(36) NOT NULL UNIQUE,
+            kind VARCHAR(30) NOT NULL,
+            status VARCHAR(24) NOT NULL DEFAULT 'started',
+            actor VARCHAR(120),
+            checkpoint_json TEXT,
+            summary_json TEXT,
+            created_at DATETIME,
+            updated_at DATETIME
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS identity_bootstrap_map_proposals (
+            id INTEGER PRIMARY KEY,
+            proposal_key VARCHAR(200) NOT NULL UNIQUE,
+            local_uuid VARCHAR(36) NOT NULL,
+            central_uuid VARCHAR(36) NOT NULL,
+            evidence_json TEXT,
+            strength VARCHAR(20) NOT NULL DEFAULT 'candidate',
+            status VARCHAR(24) NOT NULL DEFAULT 'proposed',
+            decided_by VARCHAR(120),
+            decision_uuid VARCHAR(36),
+            created_at DATETIME,
+            updated_at DATETIME,
+            decided_at DATETIME
+        )
+        """
+    )
+    for name, table, columns, unique in (
+        ("ix_identity_bootstrap_runs_key", "identity_bootstrap_runs", ("run_key",), True),
+        ("ix_identity_bootstrap_runs_kind", "identity_bootstrap_runs", ("kind",), False),
+        ("ix_identity_bootstrap_runs_status", "identity_bootstrap_runs", ("status",), False),
+        ("ix_identity_bootstrap_map_proposals_key", "identity_bootstrap_map_proposals", ("proposal_key",), True),
+        ("ix_identity_bootstrap_map_proposals_local", "identity_bootstrap_map_proposals", ("local_uuid",), False),
+        ("ix_identity_bootstrap_map_proposals_central", "identity_bootstrap_map_proposals", ("central_uuid",), False),
+        ("ix_identity_bootstrap_map_proposals_status", "identity_bootstrap_map_proposals", ("status",), False),
+    ):
+        _create_index(connection, name, table, columns, unique)
+    return {"identity_bootstrap_runs": 1, "identity_bootstrap_map_proposals": 1}
+
+
 def _central_identity_sync_c2(connection: sqlite3.Connection) -> dict[str, int]:
     """Tabelle outbox/stato C2 e flag sync default off; ripetibile."""
     connection.execute(
@@ -774,6 +824,9 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
             elif version == "2026-12-16-02":
                 counts = _central_identity_sync_c4(connection)
                 log.info("Migrazione %s: coda conflitti sync identità C4 %s", version, counts)
+            elif version == "2026-12-16-03":
+                counts = _central_identity_sync_c5(connection)
+                log.info("Migrazione %s: bootstrap sync identità C5 %s", version, counts)
             elif version in {"2026-12-15-01", "2026-12-15-02", "2026-12-15-03"}:
                 fk_before = set(connection.execute("PRAGMA foreign_key_check").fetchall())
                 counts = _central_identity_sync_c2(connection)

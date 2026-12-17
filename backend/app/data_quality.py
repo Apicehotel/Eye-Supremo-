@@ -911,7 +911,10 @@ def build_data_quality_report(db: Session) -> dict[str, Any]:
             "central_identity_sync": (
                 "Sincronizzazione centrale identità C2: modo off/shadow/on, "
                 "outbox pendenti/ack/conflitti/dead-letter. Off legacy, "
-                "shadow dry-run senza scritture, on solo push (pull C3)."
+                "shadow dry-run senza scritture, on solo push (pull C3). "
+                "Bootstrap guidato C5: inventario sola lettura, backup "
+                "verificato, caricamento primario riprendibile e mappe "
+                "UUID solo con approvazione umana; gate G2/G3 futuri."
             ),
             "product_identity_coverage": (
                 "Fase 1 PR 4: off=comportamento legacy; shadow=affidabilità ed esclusioni "
@@ -1391,6 +1394,28 @@ def data_quality_csv(report: dict[str, Any]) -> str:
             _csv_count(conflicts_block.get(metric)) if isinstance(conflicts_block, dict) else None,
             note="coda conflitti C4: risoluzione solo umana con anteprima, mai automatica"
             if metric == "open" else None)
+    bootstrap_block = sync_identity.get("bootstrap")
+    bootstrap_load = bootstrap_block.get("load") if isinstance(bootstrap_block, dict) else None
+    bootstrap_backup = bootstrap_block.get("backup") if isinstance(bootstrap_block, dict) else None
+    bootstrap_proposals = bootstrap_block.get("proposals") if isinstance(bootstrap_block, dict) else None
+    add("central_identity_sync", "bootstrap_primary_selected", "",
+        bootstrap_block.get("primary_selected") if isinstance(bootstrap_block, dict) else None,
+        note="bootstrap C5: scelta primario mai automatica (D1)")
+    add("central_identity_sync", "bootstrap_backup_verified", "",
+        bootstrap_backup.get("verified") if isinstance(bootstrap_backup, dict) else None,
+        note="backup SQLite verificato (integrità) richiesto prima di caricamento/mappe C5")
+    add("central_identity_sync", "bootstrap_load_status", "",
+        _csv_bounded_text(bootstrap_load.get("status"), 40)
+        if isinstance(bootstrap_load, dict) else None,
+        note="caricamento primario riprendibile da checkpoint outbox C2; gate G2 futuro")
+    for metric in ("total_events", "acked", "pending", "blocked"):
+        add("central_identity_sync", "bootstrap_load", metric,
+            _csv_count(bootstrap_load.get(metric)) if isinstance(bootstrap_load, dict) else None)
+    for metric in ("proposed", "applied", "rejected", "conflict"):
+        add("central_identity_sync", "bootstrap_proposals", metric,
+            _csv_count(bootstrap_proposals.get(metric)) if isinstance(bootstrap_proposals, dict) else None,
+            note="mappe UUID C5: solo proposte con anteprima e approvazione umana, mai fusioni automatiche"
+            if metric == "proposed" else None)
     add("central_identity_sync", "note", "",
         _csv_bounded_text(sync_identity.get("note"), 500))
     for metric in outbox_metrics:

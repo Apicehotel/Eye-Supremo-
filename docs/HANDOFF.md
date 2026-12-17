@@ -4,6 +4,7 @@ Aggiorna questo file a inizio e fine di ogni compito (una riga per voce, più re
 Non scrivere segreti o dati personali.
 
 ## In corso
+- [Randagio] C5 bootstrap guidato su `feat/central-identity-sync-c5` (solo locale): inventario sola lettura, dry-run shadow, caricamento primario riprendibile, mappe UUID con anteprima/approvazione, backup verificati, wizard Salute dati. Nessun push/PR/merge/release/deploy/Supabase produzione o PC reali; gate G2/G3 separati.
 
 ## Fatto di recente
 - [Randagio] Correzione residuo UI C4 `66f5297` su `feat/central-identity-sync-c4` (solo locale): il pannello conflitti ora fa scegliere e invia i parametri legati al token di anteprima — `survivor_uuid` per la fusione, `product_uuid` per archive/unarchive (router allineato: il campo non è più rifiutato come ignoto), `decision_uuid` + `confirm_conscious` per l'undo, con anteprima backend che dichiara target undo, decisioni successive e obbligo di conferma consapevole e prodotto bersaglio/stato per archive; cambio parametro = anteprima stantia da rifare, conferma vincolata ai parametri anteprima. Helper puri testati in `identitySync.ts`, contratto DOM/accessibilità D7 esteso, regressioni backend C4 (anteprima undo/archive, router product_uuid). Nessun push/PR/merge/release/deploy/Supabase produzione; gate G1-G5, bootstrap C5, righe C6 e catalogo C7 separati, consigliata verifica indipendente.
