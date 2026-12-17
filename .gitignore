@@ -1,6 +1,7 @@
 .venv/
 .venv312/
 frontend/node_modules/
+supabase/node_modules/
 frontend/dist/
 build/
 dist/

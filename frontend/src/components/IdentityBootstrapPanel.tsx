@@ -150,6 +150,9 @@ export function IdentityBootstrapPanel({ status }: { status: IdentitySyncStatus 
             ? "Sola consultazione: import XML bloccato nel backend, unica scrittura il completamento normalizzazione mancante"
             : "Amministrazione: import XML (FatturaPA) consentito"
           : "Non designato: import consentito come oggi; la designazione nel wizard attiva il blocco sugli altri PC"}</dd></div>
+        <div><dt>Catalogo online (C7)</dt><dd>{status.catalog.gate_g5_approved
+          ? "UUID v2 attivo (gate G5 approvato)"
+          : "Per nome v1 (default): il catalogo UUID v2 è disponibile solo in confronto shadow; lo switch richiede il gate G5"}</dd></div>
       </dl>
       <div className="button-row">
         <button type="button" className="secondary-btn" disabled={busy}

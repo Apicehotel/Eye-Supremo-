@@ -6636,6 +6636,20 @@ def _bootstrap_diagnostics_block(db: Session) -> dict[str, Any]:
                           "g3_shadow_other_pcs": "future_gate"}}
 
 
+def _catalog_diagnostics_block(db: Session) -> dict[str, Any]:
+    """Blocco catalogo online C7: default v1 per nome; lo switch a UUID
+    avviene solo col setting 'uuid' (gate G5, approvazione Domenico)."""
+    try:
+        from .central_service import get_central_catalog_uuid_mode
+        mode = get_central_catalog_uuid_mode(db)
+    except Exception:  # noqa: BLE001 - diagnostica mai crasha
+        mode = "name"
+    return {"mode": mode, "default": "name",
+            "gate_g5_approved": mode == "uuid",
+            "active_catalog": "uuid-v2" if mode == "uuid" else "name-v1",
+            "shadow_compare_available": True}
+
+
 def sync_diagnostics(db: Session) -> dict[str, Any]:
     """Diagnostica Salute dati: sola lettura, nessun device creato."""
     mode = get_sync_mode(db)
@@ -7100,6 +7114,7 @@ def sync_diagnostics(db: Session) -> dict[str, Any]:
             "pull": _pull_diagnostics_block(db),
             "conflicts": _conflicts_diagnostics_block(db),
             "bootstrap": _bootstrap_diagnostics_block(db),
+            "catalog": _catalog_diagnostics_block(db),
             "note": ("Off: legacy, nessuna cattura/invio. Shadow: dry-run senza "
                      "scritture centrali/outbox (solo riepiloghi diagnostici locali). "
                      "On: PC primario confermato per push; pull C3 applica i "

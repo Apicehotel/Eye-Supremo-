@@ -200,6 +200,62 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
     const data = await r.json();
     return data?.product ? reply(data) : reply({ detail: "Prodotto non trovato" }, 404);
   }
+  // C7: catalogo v2 per UUID, superficie affiancata e mai predefinita.
+  // La UI usa la v1 per nome finché il gate G5 non approva lo switch;
+  // queste rotte servono al confronto shadow e alla consultazione per
+  // UUID quando il gate sarà approvato. Shape validata fail-closed:
+  // totale incoerente con la pagina = risposta rifiutata.
+  if (route === "/central/catalog-v2/products") {
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 200, 1), 500);
+    const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
+    const r = await rpc("eye_identity_product_page", {
+      p_query: url.searchParams.get("q") || "", p_limit: limit, p_offset: offset,
+    });
+    if (!r.ok) return r;
+    const data = await r.json();
+    const items = Array.isArray(data?.items) ? data.items : null;
+    const total = typeof data?.total === "number" ? data.total : null;
+    if (!items || total === null || total < 0 || items.length > limit ||
+        offset + items.length > total ||
+        items.some((item: any) => typeof item?.product_uuid !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(item.product_uuid))) {
+      return reply({ detail: "Catalogo UUID non disponibile o incoerente" }, 502);
+    }
+    return reply({
+      items, total, limit, offset, rpc_limit: 500,
+      has_more: offset + items.length < total,
+      truncated: offset + items.length < total,
+      catalog_version: "uuid-v2", serving: "shadow_preview",
+    });
+  }
+  if (route === "/central/catalog-v2/coverage") {
+    const r = await rpc("eye_identity_coverage", {});
+    if (!r.ok) return r;
+    const data = await r.json();
+    return data?.catalog_version === "uuid-v2"
+      ? reply({ ...data, serving: "shadow_preview" })
+      : reply({ detail: "Coverage UUID non disponibile" }, 502);
+  }
+  if (route === "/central/catalog-v2/compare") {
+    const r = await rpc("eye_identity_catalog_compare", { p_query: url.searchParams.get("q") || "" });
+    if (!r.ok) return r;
+    const data = await r.json();
+    return typeof data?.v1?.total === "number" && typeof data?.v2?.total === "number" &&
+        Array.isArray(data?.divergences)
+      ? reply({ ...data, serving: "shadow_preview" })
+      : reply({ detail: "Confronto catalogo non disponibile" }, 502);
+  }
+  const productUuid = detail("/central/catalog-v2/products/");
+  if (productUuid) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(productUuid)) {
+      return reply({ detail: "UUID prodotto non valido" }, 400);
+    }
+    const r = await rpc("eye_identity_product_detail", { p_product_uuid: productUuid });
+    if (!r.ok) return r;
+    const data = await r.json();
+    return data?.product ? reply({ ...data, serving: "shadow_preview" })
+      : reply({ detail: "Prodotto non trovato" }, 404);
+  }
 
   if (route === "/central/invoices") {
     const q = (url.searchParams.get("q") || "").trim();

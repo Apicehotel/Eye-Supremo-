@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 from ..ai_service import eye_ai_answer
 from ..config import settings
-from ..central_service import central_invoice_detail, central_invoice_search, central_product_detail, central_supplier_detail, central_supplier_page, configured as central_configured
+from ..central_service import central_identity_catalog_compare, central_identity_coverage, central_identity_product_detail, central_identity_product_page, central_invoice_detail, central_invoice_search, central_product_detail, central_supplier_detail, central_supplier_page, configured as central_configured, get_central_catalog_uuid_mode
 from ..central_cache import cache_status, cached_row_search, cached_search, refresh_central_cache
 from ..central_service import central_review_upsert
 from ..local_cache_bootstrap import bootstrap_status, run_local_cache_bootstrap, schedule_bootstrap
@@ -1111,6 +1111,70 @@ def _validated_history_stats(rows: list[dict]) -> dict:
         "avg_price": round(sum(prices) / len(prices), 4) if prices else None,
         "stats_source": "validated_history",
     }
+
+
+# C7: catalogo online v2 per UUID. Rotte affiancate alla v1 per nome:
+# servono confronto shadow e, solo se il setting locale è 'uuid' (gate
+# G5 approvato da Domenico), la consultazione per UUID come superficie
+# attiva. Con il default 'name' la risposta dichiara `serving:
+# 'shadow_preview'` e la UI continua a usare la v1.
+def _catalog_v2_envelope(db: Session) -> dict:
+    mode = get_central_catalog_uuid_mode(db)
+    return {
+        "catalog_version": "uuid-v2",
+        "catalog_mode": mode,
+        "gate_g5_approved": mode == "uuid",
+        "serving": "uuid" if mode == "uuid" else "shadow_preview",
+    }
+
+
+@router.get("/central/catalog-v2/products")
+async def central_catalog_v2_products_route(
+    q: str = "",
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    role: str = Depends(current_role),
+    db: Session = Depends(get_db),
+):
+    if role not in {"developer", "supremo"}:
+        raise HTTPException(403, "Permesso insufficiente")
+    page = await central_identity_product_page(q, limit, offset)
+    return {**_catalog_v2_envelope(db), **page}
+
+
+@router.get("/central/catalog-v2/coverage")
+async def central_catalog_v2_coverage_route(
+    role: str = Depends(current_role),
+    db: Session = Depends(get_db),
+):
+    if role not in {"developer", "supremo"}:
+        raise HTTPException(403, "Permesso insufficiente")
+    coverage = await central_identity_coverage()
+    return {**_catalog_v2_envelope(db), **coverage}
+
+
+@router.get("/central/catalog-v2/compare")
+async def central_catalog_v2_compare_route(
+    q: str = "",
+    role: str = Depends(current_role),
+    db: Session = Depends(get_db),
+):
+    if role not in {"developer", "supremo"}:
+        raise HTTPException(403, "Permesso insufficiente")
+    compare = await central_identity_catalog_compare(q)
+    return {**_catalog_v2_envelope(db), **compare}
+
+
+@router.get("/central/catalog-v2/products/{product_uuid}")
+async def central_catalog_v2_product_detail_route(
+    product_uuid: str,
+    role: str = Depends(current_role),
+    db: Session = Depends(get_db),
+):
+    if role not in {"developer", "supremo"}:
+        raise HTTPException(403, "Permesso insufficiente")
+    detail = await central_identity_product_detail(product_uuid)
+    return {**_catalog_v2_envelope(db), **detail}
 
 
 @router.get("/central/products/{canonical_name:path}")
