@@ -255,6 +255,56 @@ class ProductTracking(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
 
 
+class ProductEntryClassification(Base):
+    """Tipo voce governato di un prodotto (slice 2 «Nomi e valori»).
+
+    Vive in una tabella dedicata e NON dentro ``product_configs``: la
+    configurazione prodotto (nome mostrato, categoria merceologica,
+    normalizzazione) è un dato distinto dall'esito del classificatore, che
+    ha un ciclo di vita proprio (ricalcolo automatico versionato + override
+    umano attribuito). Qui stanno fianco a fianco la classe automatica —
+    riproducibile da nome + versione pattern e aggiornabile dai ricalcoli —
+    e l'eventuale decisione umana, che prevale sempre e non viene mai
+    toccata dai ricalcoli.
+    """
+
+    __tablename__ = "product_entry_classifications"
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), primary_key=True)
+    auto_entry_type: Mapped[str] = mapped_column(String(30), index=True)
+    auto_rule_id: Mapped[str] = mapped_column(String(80))
+    auto_matched_pattern: Mapped[str | None] = mapped_column(String(300))
+    pattern_version: Mapped[str] = mapped_column(String(40))
+    source_name: Mapped[str] = mapped_column(String(300))
+    computed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    override_entry_type: Mapped[str | None] = mapped_column(String(30), index=True)
+    override_by: Mapped[str | None] = mapped_column(String(80))
+    override_reason: Mapped[str | None] = mapped_column(Text)
+    override_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class ProductEntryClassificationDecision(Base):
+    """Registro append-only delle decisioni umane sul tipo voce.
+
+    Ogni impostazione o rimozione di override lascia una riga con attore,
+    motivo e valori prima/dopo: la decisione è attribuita e reversibile
+    (rimuovere l'override ripristina la classe automatica corrente).
+    """
+
+    __tablename__ = "product_entry_classification_decisions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    uuid: Mapped[str] = mapped_column(String(36), unique=True, index=True, default=lambda: str(uuid.uuid4()))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    action: Mapped[str] = mapped_column(String(30), index=True)
+    actor: Mapped[str] = mapped_column(String(80))
+    reason: Mapped[str | None] = mapped_column(Text)
+    before_override: Mapped[str | None] = mapped_column(String(30))
+    after_override: Mapped[str | None] = mapped_column(String(30))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 class IdentityOutbox(Base):
     """Evento identity-sync-v1 in attesa di ack centrale (C2).
 
