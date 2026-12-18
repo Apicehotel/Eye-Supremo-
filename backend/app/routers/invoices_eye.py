@@ -236,8 +236,18 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
                 mode=identity_mode, row=r, match=match, product=product, supplier=supplier
             ),
         })
+    # Destinazione dall'InvoiceMeta locale: all'import e' in genere non
+    # ancora assegnata (None) e viene scelta dopo da /invoice-destinations;
+    # a ogni (re-)upsert il valore corrente viene inviato e il gateway
+    # aggiorna la riga centrale esistente (on conflict su source_hash).
+    destination_hotel = (
+        invoice.meta.hotel.code
+        if invoice.meta is not None and invoice.meta.hotel is not None
+        else None
+    )
     central = await central_invoice_upsert(source_hash=job.file_hash, source_filename=job.filename,
         supplier={"ragione_sociale": supplier.ragione_sociale, "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale},
         invoice={"numero": invoice.numero, "data": invoice.data.isoformat(), "imponibile": str(invoice.imponibile), "iva": str(invoice.iva), "totale": str(invoice.totale), "valuta": invoice.valuta},
-        rows=central_rows)
+        rows=central_rows,
+        destination_hotel=destination_hotel)
     return {"ok": True, "invoice_id": invoice.id, "alerts_created": len(alerts), "central_sync": central}

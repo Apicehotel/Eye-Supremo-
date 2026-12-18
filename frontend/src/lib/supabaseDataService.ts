@@ -295,6 +295,28 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
   const url = new URL(path, "http://x");
   const route = url.pathname.replace(/\/+$/, "");
   if ((options?.method || "GET").toUpperCase() !== "GET") return unavailable();
+  if (route === "/products/top-purchases") {
+    // Classifica completa dei prodotti piu' comprati: la RPC ordina per
+    // purchases sull'intero catalogo centrale (la page alfabetica cap 500
+    // non basta per una Top 5 reale). Shape validata fail-closed; se la
+    // RPC non e' ancora applicata sul centrale la rotta propaga l'errore
+    // e la Home dichiara la classifica non attiva, senza numeri parziali.
+    const rawLimit = Number(url.searchParams.get("limit"));
+    const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 5;
+    const r = await rpc("eye_central_product_top_purchases", { p_limit: limit });
+    if (!r.ok) return r;
+    const data = await r.json();
+    const items = Array.isArray(data?.items) ? data.items : null;
+    const total = typeof data?.total === "number" ? data.total : null;
+    const ranked = typeof data?.ranked === "number" ? data.ranked : null;
+    if (!items || total === null || ranked === null || total < 0 || ranked < 0 ||
+        ranked > total || items.length > limit ||
+        items.some((item: any) => typeof item?.nome_canonico !== "string" ||
+          typeof item?.purchases !== "number")) {
+      return reply({ detail: "Classifica prodotti non disponibile o incoerente" }, 502);
+    }
+    return reply({ items, total, ranked, limit });
+  }
   if (route === "/products") {
     const rawLimit = Number(url.searchParams.get("limit"));
     const limit = Number.isInteger(rawLimit) && rawLimit > 0
