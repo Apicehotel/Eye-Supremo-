@@ -5504,7 +5504,7 @@ async def push_identity_sync(
     try:
         register = await transport("identity_register_device", {
             "contract_version": CONTRACT, "device_id": device_id, "device_secret": device_secret,
-            "display_name": get_device_name(db), "app_version": "2.0.53",
+            "display_name": get_device_name(db), "app_version": "2.1.0",
             "primary_claim": _setting(db, PRIMARY_CLAIM_PENDING_KEY) == "1",
         })
     except Exception as exc:  # noqa: BLE001 - 409/422 register = bloccato, mai push
