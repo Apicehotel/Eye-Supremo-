@@ -63,6 +63,13 @@ from .product_identity import (
     record_decision,
     set_alias_status,
 )
+from .product_name_proposals import (
+    CanonicalNameProposal,
+    PackFormat,
+    build_canonical_name_proposal,
+    extract_pack_format,
+    gtin_evidence,
+)
 from .product_recognition import name_signature, recognize
 from .product_variants import flavors
 
@@ -242,6 +249,12 @@ class ProductAttributes:
     ean: str | None = None
     discriminants: frozenset[str] = frozenset()
     generic: bool = False
+    # Slice «Nomi e valori»: formato con evidenza testuale, evidenza GTIN
+    # forte e nome canonico PROPOSTO (mai applicato in automatico). Sono
+    # evidenze aggiuntive: non cambiano score, soglie o decisioni del matcher.
+    pack_format: PackFormat | None = None
+    ean_evidence: tuple[dict, ...] = ()
+    canonical_name_proposal: CanonicalNameProposal | None = None
 
     def evidence(self) -> dict[str, Any]:
         return {
@@ -258,6 +271,15 @@ class ProductAttributes:
             "ean": self.ean,
             "discriminants": sorted(self.discriminants),
             "generic": self.generic,
+            "pack_format": (
+                self.pack_format.as_dict() if self.pack_format is not None else None
+            ),
+            "ean_evidence": list(self.ean_evidence),
+            "canonical_name_proposal": (
+                self.canonical_name_proposal.as_dict()
+                if self.canonical_name_proposal is not None
+                else None
+            ),
         }
 
 
@@ -372,12 +394,26 @@ def extract_attributes(
     generic = not meaningful or (
         len(meaningful) < 2 and not (brand or recognized_brand or code or ean)
     )
+    final_brand = normalize_text(brand or recognized_brand or "") or None
+    # Evidenze «Nomi e valori»: formato dal nome con porzione di testo,
+    # GTIN valido come evidenza forte e nome canonico solo PROPOSTO.
+    # Nessuna di queste tre cose modifica attributi, score o decisioni.
+    name_pack_format = extract_pack_format(text, pack=pack)
+    name_gtin = gtin_evidence(
+        text, product_code=product_code, supplier_code=supplier_code
+    )
+    name_proposal = build_canonical_name_proposal(
+        text,
+        brand=final_brand,
+        pack_format=name_pack_format,
+        gtin=name_gtin,
+    )
     return ProductAttributes(
         description=text,
         normalized=normalized,
         signature=signature,
         tokens=tokens,
-        brand=normalize_text(brand or recognized_brand or "") or None,
+        brand=final_brand,
         category=normalize_text(category or recognized_category or "") or None,
         subcategory=normalize_text(subcategory or recognized_subcategory or "") or None,
         flavors=tuple(flavor_values),
@@ -389,6 +425,9 @@ def extract_attributes(
         ean=ean,
         discriminants=frozenset(discriminants),
         generic=generic,
+        pack_format=name_pack_format,
+        ean_evidence=name_gtin,
+        canonical_name_proposal=name_proposal,
     )
 
 
