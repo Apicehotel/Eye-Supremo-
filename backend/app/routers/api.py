@@ -32,6 +32,10 @@ from ..product_identity_integration import (
     sanitize_canonical_names,
     tracking_payload,
 )
+from ..product_entry_classification import (
+    entry_type_surfaces_meta,
+    surface_excluded_product_ids,
+)
 from ..product_taxonomy import (
     FAMILY_EXCLUDED_TOKENS, MATERIALS, PRODUCT_FAMILY_ALIASES,
     exact_phrases, is_catalog_product, is_non_product_query,
@@ -1041,6 +1045,11 @@ async def products(
     skip = max(0, int(skip or 0))
     limit = max(1, int(limit or 50))
     mode = get_product_identity_mode(db)
+    # Slice 3 «Nomi e valori»: filtro tipo voce sulle superfici prodotto.
+    # Vuoto con flag off (default) = equivalenza legacy; con flag on
+    # contiene gli id prodotto la cui classe effettiva non è «prodotto».
+    entry_exclusions = surface_excluded_product_ids(db)
+    entry_filter_meta = entry_type_surfaces_meta(db)
 
     fetch_limit_requested = min(2000, max(skip + limit, 200))
     # RPC catalogo repo cappata a 500/termine: pool raggiungibile e
@@ -1092,6 +1101,9 @@ async def products(
             "pool_consumed": consumed,
             "offset_beyond_pool": bool(skip >= total and (total or skip)),
             "mode": mode,
+            # Filtro tipo voce (slice 3): attivo/esclusi dichiarati, così
+            # un totale ridotto non sembra mai un dato perso.
+            "entry_type_filter": entry_filter_meta,
             "source": source,
             # Il centrale non ha offset remoto: pool cappato per termine,
             # più candidati alias locali cappati a parte (pool misto).
@@ -1335,6 +1347,16 @@ async def products(
                         item["canonical_name_ambiguous"] = True
                 pool = [*pool, *alias_items]
             pool = _dedupe_catalog_pool(db, pool)
+            if entry_exclusions:
+                # Voci centrali agganciate a un prodotto locale governato
+                # come non-prodotto: fuori dal catalogo. Le voci senza
+                # prodotto locale restano (superficie centrale, non
+                # governata dal filtro locale: limite dichiarato).
+                local_products = _batch_local_products(db, pool)
+                pool = [
+                    item for item, product in zip(pool, local_products)
+                    if product is None or product.id not in entry_exclusions
+                ]
             query_normalized = normalize_text(q)
             pool.sort(key=lambda item: _catalog_sort_key(item, q, query_normalized=query_normalized))
             page_items = pool[skip:skip + limit]
@@ -1436,6 +1458,8 @@ async def products(
             ]
         candidates = matched
     candidates = [p for p in candidates if is_catalog_product(p.nome_canonico)]
+    if entry_exclusions:
+        candidates = [p for p in candidates if p.id not in entry_exclusions]
     query_normalized = normalize_text(q)
     candidates.sort(key=lambda p: (
         0 if p.id in alias_candidate_ids else 1,
@@ -1528,6 +1552,12 @@ async def products(
                 and not (product is not None and product.status == "archived")
             ]
         pool = _dedupe_catalog_pool(db, pool)
+        if entry_exclusions:
+            local_products = _batch_local_products(db, pool)
+            pool = [
+                item for item, product in zip(pool, local_products)
+                if product is None or product.id not in entry_exclusions
+            ]
         pool.sort(key=lambda item: _catalog_sort_key(item, q, query_normalized=normalize_text(q)))
         shaped = _shape(pool[skip:skip + limit], q, db, add_alias_candidates=False)
         return wrap(
