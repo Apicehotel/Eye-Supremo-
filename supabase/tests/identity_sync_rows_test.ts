@@ -235,6 +235,51 @@ Deno.test({
       assert(afterFourth[0].product_uuid === product && afterFourth[1].product_uuid === null,
              JSON.stringify(afterFourth));
 
+      // --- Destinazione hotel: il gateway salva solo i tre codici
+      // ammessi (gio/choco/brigantino), normalizzati trim/lowercase;
+      // qualsiasi altro valore (sconosciuto, non stringa, assente)
+      // diventa NULL dichiarato, mai un dato sporco e mai un errore
+      // che blocchi l'upsert. Un re-import aggiorna la destinazione.
+      const destOf = (h: string) => sql`
+        select destination_hotel from eye_supremo.eye_central_invoices
+        where source_hash = ${h}`;
+      const upsertDest = (h: string, destination: unknown, include = true) => request({
+        action: "upsert_invoice", source_hash: h,
+        source_filename: "fattura-inventata-dest.xml",
+        supplier: { ragione_sociale: "Fornitore Inventato C6 Srl",
+                    partita_iva: "01234567897", codice_fiscale: null },
+        invoice: { numero: "DEST-1", data: "2026-12-02", imponibile: 10, iva: 2.2, totale: 12.2 },
+        ...(include ? { destination_hotel: destination } : {}),
+        rows: [row("RIGA DESTINAZIONE INVENTATA", 1, 5)],
+      });
+      const destCases: [string, unknown, boolean, string | null][] = [
+        ["gio-spazi", " GIO ", true, "gio"],
+        ["choco-misto", "Choco", true, "choco"],
+        ["brigantino-ok", "brigantino", true, "brigantino"],
+        ["sconosciuto", "hotel-sconosciuto", true, null],
+        ["non-stringa", 42, true, null],
+        ["assente", undefined, false, null],
+      ];
+      for (const [label, value, include, expected] of destCases) {
+        const h = `hash-inventato-dest-${label}-${hash().slice(0, 16)}`;
+        const res = await upsertDest(h, value, include);
+        assert(res.status === 200 && res.body.ok === true,
+               `Destinazione ${label}: ${JSON.stringify(res.body)}`);
+        const saved = await destOf(h);
+        assert(saved.length === 1 && saved[0].destination_hotel === expected,
+               `Destinazione ${label}: atteso ${expected}, salvato ${JSON.stringify(saved)}`);
+      }
+      // Re-import della stessa fattura: la destinazione si aggiorna;
+      // un re-import senza destinazione la riporta a NULL (la colonna
+      // segue l'ultimo upsert, come le altre colonne della testata).
+      const reHash = `hash-inventato-dest-reimport-${hash().slice(0, 16)}`;
+      await upsertDest(reHash, "gio");
+      assert((await destOf(reHash))[0].destination_hotel === "gio");
+      await upsertDest(reHash, "brigantino");
+      assert((await destOf(reHash))[0].destination_hotel === "brigantino");
+      await upsertDest(reHash, undefined, false);
+      assert((await destOf(reHash))[0].destination_hotel === null);
+
       // --- Righe legacy pre-C6 (row_key NULL) con indice univoco
       // parziale C1 attivo: l'aggancio per posizione deve avvenire
       // PRIMA dell'upsert keyed, riusando gli id fisici. Regressione:

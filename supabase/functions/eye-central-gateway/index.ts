@@ -15,6 +15,17 @@ const retryHeaders = (seconds: number) => ({
   "Retry-After": String(Math.max(1, Math.ceil(seconds))),
 });
 const cleanText = (v: unknown, max = 1000) => String(v ?? "").trim().slice(0, max);
+// Destinazione hotel ammessa sul centrale: solo i tre codici degli hotel
+// (stesso insieme validato dal backend in central_service). Un valore
+// diverso (codice sconosciuto, tipo non stringa, testo sporco) diventa
+// null — fattura senza destinazione attribuita — mai un dato sporco in
+// colonna e mai un errore che blocchi l'intero upsert della fattura.
+const DESTINATION_HOTELS = new Set(["gio", "choco", "brigantino"]);
+const validatedDestinationHotel = (v: unknown): string | null => {
+  if (typeof v !== "string") return null;
+  const code = v.trim().toLowerCase();
+  return DESTINATION_HOTELS.has(code) ? code : null;
+};
 // Username/actor: lunghezza e slice in code point (61 emoji valide).
 const sliceCodePoints = (v: string, max: number) => [...v].slice(0, max).join("");
 // Cap raw prima del parsing: generoso per gli import legacy (fino a 500
@@ -284,7 +295,7 @@ async function upsertInvoice(body: any) {
         ${cleanText(p.numero,120) || "N/D"},
         ${p.data || null},
         ${Number(p.imponibile || 0)},${Number(p.iva || 0)},${Number(p.totale || 0)},
-        ${cleanText(p.valuta,8) || "EUR"},${body.destination_hotel || null},${body.extracted_text || null}
+        ${cleanText(p.valuta,8) || "EUR"},${validatedDestinationHotel(body.destination_hotel)},${body.extracted_text || null}
       )
       on conflict(source_hash) do update set
         source_filename=excluded.source_filename,supplier_id=excluded.supplier_id,

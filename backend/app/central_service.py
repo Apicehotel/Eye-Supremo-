@@ -26,6 +26,26 @@ log = logging.getLogger(__name__)
 # Contratto repo della RPC catalogo: limit least(greatest(p_limit,1),500).
 CENTRAL_CATALOG_RPC_LIMIT = 500
 
+# Codici destinazione hotel ammessi sul centrale (colonna
+# eye_central_invoices.destination_hotel, etichette nella Home online).
+# Sono i codici degli hotel seed in eye_services.HOTELS: la destinazione
+# locale (InvoiceMeta.hotel.code) viene inviata solo se e' uno di questi;
+# qualsiasi altro valore diventa None, mai un dato sporco sul centrale.
+CENTRAL_DESTINATION_HOTELS = frozenset({"gio", "choco", "brigantino"})
+
+
+def validated_destination_hotel(code: object) -> str | None:
+    """Normalizza un codice destinazione per l'upsert centrale.
+
+    Accetta solo i tre codici ammessi (case/whitespace tollerati); None,
+    stringhe vuote e codici sconosciuti diventano None (fattura senza
+    destinazione attribuita), mai un valore inventato.
+    """
+    if not isinstance(code, str):
+        return None
+    normalized = code.strip().lower()
+    return normalized if normalized in CENTRAL_DESTINATION_HOTELS else None
+
 
 def _credentials() -> tuple[str, str]:
     if settings.central_identity_enabled:
@@ -704,12 +724,20 @@ async def central_review_page(offset: int = 0, limit: int = 500, since: str | No
         return response.json()
 
 
-async def central_invoice_upsert(*, source_hash: str, source_filename: str, supplier: dict, invoice: dict, rows: list[dict]) -> dict:
+async def central_invoice_upsert(*, source_hash: str, source_filename: str, supplier: dict, invoice: dict, rows: list[dict], destination_hotel: str | None = None) -> dict:
     if not configured():
         return {"enabled": False, "synced": False, "message": "Supabase centrale non configurato"}
     url = settings.supabase_url.rstrip("/") + f"/functions/v1/{settings.central_function}"
+    # destination_hotel: campo top-level letto dal gateway (body.destination_hotel).
+    # I gateway precedenti lo ignoravano senza validare i campi del body
+    # (nessun rifiuto per campi extra): lo leggevano gia' ma il backend non
+    # lo inviava mai, e la colonna centrale restava NULL. Ora viene sempre
+    # inviato, validato sui tre codici ammessi; i gateway aggiornati lo
+    # rivalidano lato server, quelli vecchi lo salvano cosi' com'e' (gia'
+    # normalizzato qui) o lo ignorano se antecedenti alla colonna.
     payload = {"action": "upsert_invoice", "username": _credentials()[0], "pin": _credentials()[1],
-               "source_hash": source_hash, "source_filename": source_filename, "supplier": supplier, "invoice": invoice, "rows": rows}
+               "source_hash": source_hash, "source_filename": source_filename, "supplier": supplier, "invoice": invoice, "rows": rows,
+               "destination_hotel": validated_destination_hotel(destination_hotel)}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0, read=20.0, write=10.0, pool=5.0)) as client:
             response = await client.post(url, json=payload, headers={"apikey": settings.supabase_publishable_key or "", "Content-Type": "application/json"})
