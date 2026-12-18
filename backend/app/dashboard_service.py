@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from .models import AppSetting, CentralInvoiceCache, Invoice, Product, Supplier
+from .product_entry_classification import surface_excluded_product_ids
 from .product_identity import visible_products_clause
 
 
@@ -72,10 +73,20 @@ def dashboard_snapshot(db: Session) -> dict:
     # che potrebbe bloccare la dashboard per il timeout di rete.
     visible = visible_products_clause(db)
     products = db.scalar(select(func.count(Product.id)).where(visible) if visible is not None else select(func.count(Product.id))) or 0
-    cached_count = db.get(AppSetting, 'dashboard_product_count')
-    if cached_count:
-        try: products = max(products, int(cached_count.value))
-        except (TypeError, ValueError): pass
+    # Slice 3 «Nomi e valori»: con il filtro superfici attivo il conteggio
+    # copre solo i prodotti la cui classe effettiva è «prodotto» e il
+    # conteggio in cache (perimetro legacy/centrale) non può reinflarlo.
+    entry_exclusions = surface_excluded_product_ids(db)
+    if entry_exclusions:
+        count_stmt = select(func.count(Product.id)).where(Product.id.notin_(list(entry_exclusions)))
+        if visible is not None:
+            count_stmt = count_stmt.where(visible)
+        products = db.scalar(count_stmt) or 0
+    else:
+        cached_count = db.get(AppSetting, 'dashboard_product_count')
+        if cached_count:
+            try: products = max(products, int(cached_count.value))
+            except (TypeError, ValueError): pass
     return {"kpis": {"invoices": len(positive), "total_spent": float(sum((r['total'] for r in positive), Decimal(0))),
                      "month_spent": float(monthly.get(date.today().strftime('%Y-%m'), 0)),
                      "suppliers": len({r['supplier'].strip().casefold() for r in positive}), "products": products},

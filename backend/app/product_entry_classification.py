@@ -15,6 +15,24 @@ governato, senza collegarlo ancora a catalogo, ricerca, report o UI:
 - rimuovere l'override ripristina la classe automatica corrente;
 - la classe **effettiva** è l'override se presente, altrimenti l'automatica.
 
+Slice 3 — superfici prodotto. Questo modulo espone anche il filtro con cui
+le superfici *prodotto* locali (catalogo ``/products`` e conteggio prodotti
+della dashboard) escludono le voci la cui classe effettiva non è
+``prodotto``:
+
+- il filtro è dietro il flag ``product_entry_surfaces_mode`` (AppSetting,
+  default ``off`` = equivalenza legacy completa: nessuna superficie cambia);
+  con ``on`` le superfici collegate escludono utenze, servizi, fiscali,
+  spese accessorie e dubbi secondo la classe effettiva governata qui;
+- i prodotti senza riga persistita vengono classificati **al volo** con lo
+  stesso classificatore deterministico (esito identico alla classe
+  automatica che verrebbe persistita, ma senza scrivere nulla): la lettura
+  delle superfici non persiste classificazioni;
+- le superfici fornitore/fattura (scheda fornitore, costi extra, righe
+  fattura, ricerca righe) **non** sono filtrate: le voci non-prodotto
+  restano lì visibili e distinte, come da piano. Il filtro cambia solo
+  *dove* una voce compare, non cancella né nasconde dati.
+
 Scelta di contenitore: tabella dedicata ``product_entry_classifications``
 (non un'estensione di ``product_configs``), perché la configurazione
 prodotto — nome mostrato, categoria merceologica, normalizzazione — è un
@@ -33,6 +51,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .models import (
+    AppSetting,
     Product,
     ProductEntryClassification,
     ProductEntryClassificationDecision,
@@ -46,13 +65,21 @@ from .product_entry_classifier import (
 
 __all__ = [
     "EffectiveEntryClassification",
+    "SURFACES_MODE_KEY",
+    "SURFACES_MODES",
     "classification_summary",
     "effective_entry_type",
+    "effective_entry_types",
+    "entry_type_surfaces_enabled",
+    "entry_type_surfaces_meta",
     "get_entry_classification",
+    "get_entry_type_surfaces_mode",
     "refresh_all_classifications",
     "refresh_classification",
     "remove_entry_type_override",
     "set_entry_type_override",
+    "set_entry_type_surfaces_mode",
+    "surface_excluded_product_ids",
 ]
 
 
@@ -358,4 +385,112 @@ def classification_summary(db: Session) -> dict[str, Any]:
         "effective_counts": effective,
         "overrides": overrides,
         "pattern_version": ENTRY_TYPE_PATTERN_VERSION,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: filtro delle superfici prodotto locali.
+# ---------------------------------------------------------------------------
+
+SURFACES_MODE_KEY = "product_entry_surfaces_mode"
+SURFACES_MODES = ("off", "on")
+
+
+def get_entry_type_surfaces_mode(db: Session) -> str:
+    """Modalità del filtro superfici: ``off`` (default, legacy) oppure ``on``."""
+    setting = db.get(AppSetting, SURFACES_MODE_KEY)
+    mode = str(setting.value if setting else "off").strip().lower()
+    return mode if mode in SURFACES_MODES else "off"
+
+
+def set_entry_type_surfaces_mode(db: Session, mode: str) -> str:
+    normalized = str(mode or "").strip().lower()
+    if normalized not in SURFACES_MODES:
+        raise ValueError(f"Modalità superfici tipo voce non valida: {mode!r}")
+    setting = db.get(AppSetting, SURFACES_MODE_KEY)
+    if setting is None:
+        db.add(AppSetting(key=SURFACES_MODE_KEY, value=normalized))
+    else:
+        setting.value = normalized
+    db.flush()
+    return normalized
+
+
+def entry_type_surfaces_enabled(db: Session) -> bool:
+    return get_entry_type_surfaces_mode(db) == "on"
+
+
+def effective_entry_types(db: Session) -> dict[int, EntryType]:
+    """Classe effettiva di tutti i prodotti attivi, in blocco.
+
+    Per ogni prodotto attivo: override persistito se presente, altrimenti
+    classe automatica persistita, altrimenti classificatore deterministico
+    applicato al volo sul nome canonico (**senza persistere nulla**).
+    L'esito al volo coincide con la classe automatica che
+    :func:`refresh_classification` persisterebbe per lo stesso nome.
+    """
+    products = db.execute(
+        select(Product.id, Product.nome_canonico).where(Product.status == "active")
+    ).all()
+    rows = {
+        row.product_id: row
+        for row in db.scalars(select(ProductEntryClassification)).all()
+    }
+    result: dict[int, EntryType] = {}
+    for product_id, name in products:
+        row = rows.get(product_id)
+        if row is not None:
+            override = _parse_entry_type(row.override_entry_type)
+            if override is not None:
+                result[product_id] = override
+                continue
+            automatic = _parse_entry_type(row.auto_entry_type)
+            if automatic is not None:
+                result[product_id] = automatic
+                continue
+        result[product_id] = classify_entry_name(name or "").entry_type
+    return result
+
+
+def surface_excluded_product_ids(db: Session) -> dict[int, EntryType]:
+    """Prodotti esclusi dalle superfici prodotto: ``{id: classe effettiva}``.
+
+    Insieme vuoto quando il filtro è ``off`` (equivalenza legacy). Con il
+    filtro ``on`` contiene ogni prodotto attivo la cui classe effettiva non
+    è ``prodotto`` — incluse le voci ``dubbio``, che non sono classificate
+    in modo affidabile come prodotti e quindi non entrano nelle superfici
+    prodotto finché una decisione umana o un pattern migliore non le
+    riclassifica.
+    """
+    if not entry_type_surfaces_enabled(db):
+        return {}
+    return {
+        product_id: entry_type
+        for product_id, entry_type in effective_entry_types(db).items()
+        if entry_type is not EntryType.PRODUCT
+    }
+
+
+def entry_type_surfaces_meta(db: Session) -> dict[str, Any]:
+    """Metadati dichiarati del filtro per le risposte delle superfici.
+
+    Dice se il filtro è attivo, quanti prodotti esclude e per classe, così
+    un conteggio o un elenco ridotto non sembra mai un dato perso.
+    """
+    enabled = entry_type_surfaces_enabled(db)
+    excluded = surface_excluded_product_ids(db) if enabled else {}
+    by_type: dict[str, int] = {entry_type.value: 0 for entry_type in EntryType}
+    for entry_type in excluded.values():
+        by_type[entry_type.value] += 1
+    return {
+        "enabled": enabled,
+        "mode": get_entry_type_surfaces_mode(db),
+        "excluded_total": len(excluded),
+        "excluded_by_type": by_type,
+        "pattern_version": ENTRY_TYPE_PATTERN_VERSION,
+        "basis": (
+            "effective_entry_type_not_product"
+            if enabled
+            else "filter_off_legacy_equivalence"
+        ),
     }
