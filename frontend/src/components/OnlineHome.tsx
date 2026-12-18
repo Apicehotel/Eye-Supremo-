@@ -1,13 +1,25 @@
 import {useEffect, useState} from 'react';
+import {Building2, FileText, MessageSquareText, Package, Star, TrendingDown, Trophy, Users} from 'lucide-react';
 import {eyeApi} from '../lib/api';
 import {normalizedReviewRating} from '../lib/reviewRating';
+import {homeTiles, type HomeIconName} from '../lib/homeTiles';
 import type {Page} from './Shell';
 
-type Tile = {key: string; label: string; value: string; hint: string; shape: string; go: () => void};
 type Listing = {total?: number; count?: number; items?: unknown[]};
 type Rev = {rating: number | null; source: string | null};
 
 const fmt = (n: number | null | undefined) => (n === null || n === undefined ? '–' : n.toLocaleString('it-IT'));
+
+const ICONS: Record<HomeIconName, typeof FileText> = {
+  invoices: FileText,
+  suppliers: Building2,
+  products: Package,
+  users: Users,
+  reviews: MessageSquareText,
+  average: Star,
+  best: Trophy,
+  worst: TrendingDown,
+};
 
 export function OnlineHome({area, go, openReviews}: {area: 'invoices' | 'reviews'; go: (p: Page) => void; openReviews: (view: string) => void}) {
   const [data, setData] = useState<{invoices: number | null; suppliers: number | null; products: number | null; reviews: number | null; avg: number | null; rooms: number | null; best: string; worst: string}>({invoices: null, suppliers: null, products: null, reviews: null, avg: null, rooms: null, best: '–', worst: '–'});
@@ -28,20 +40,34 @@ export function OnlineHome({area, go, openReviews}: {area: 'invoices' | 'reviews
     }
     return () => {alive = false;};
   }, [area]);
-  const tiles: Tile[] = area === 'invoices' ? [
-    {key: 'a', label: 'Fatture', value: fmt(data.invoices), hint: 'archivio centrale', shape: 'blob-a', go: () => go('invoices')},
-    {key: 'b', label: 'Fornitori', value: fmt(data.suppliers), hint: 'in anagrafica', shape: 'blob-b', go: () => go('suppliers')},
-    {key: 'c', label: 'Prodotti', value: fmt(data.products), hint: 'nel catalogo', shape: 'blob-c', go: () => go('products')},
-    {key: 'd', label: 'Utenti', value: '', hint: 'profili e PIN', shape: 'blob-d', go: () => go('users')},
-  ] : [
-    {key: 'a', label: 'Recensioni', value: fmt(data.reviews), hint: 'valide', shape: 'blob-a', go: () => openReviews('reviews')},
-    {key: 'b', label: 'Voto medio', value: data.avg === null ? '–' : data.avg.toFixed(2).replace('.', ','), hint: 'su 10', shape: 'blob-b', go: () => openReviews('overview')},
-    {key: 'c', label: 'Camera top', value: data.best, hint: 'ranking', shape: 'blob-c', go: () => openReviews('ranking')},
-    {key: 'd', label: 'Da migliorare', value: data.worst, hint: 'camera critica', shape: 'blob-d', go: () => openReviews('ranking')},
-  ];
-  return <section className="home-grid" aria-label={area === 'invoices' ? 'Home fatture' : 'Home recensioni'}>
-    {tiles.map(t => <button key={t.key} className={`home-tile ${t.shape}`} onClick={t.go}>
-      <small>{t.label}</small><strong>{t.value || '→'}</strong><em>{t.hint}</em>
-    </button>)}
+  const tiles = homeTiles(area, {
+    invoices: fmt(data.invoices),
+    suppliers: fmt(data.suppliers),
+    products: fmt(data.products),
+    reviews: fmt(data.reviews),
+    avg: data.avg === null ? '–' : data.avg.toFixed(2).replace('.', ','),
+    best: data.best,
+    worst: data.worst,
+  });
+  const title = area === 'invoices' ? 'Panoramica fatture' : 'Panoramica recensioni';
+  const subtitle = area === 'invoices' ? 'I numeri chiave dell’archivio centrale' : 'I numeri chiave delle recensioni';
+  return <section className="home" aria-label={area === 'invoices' ? 'Home fatture' : 'Home recensioni'}>
+    <header className="home-head">
+      <h2>{title}</h2>
+      <p>{subtitle}</p>
+    </header>
+    <div className="home-grid">
+      {tiles.map(t => {
+        const Icon = ICONS[t.icon];
+        return <button key={t.key} className={`home-tile accent-${t.accent}`} onClick={() => (t.page ? go(t.page as Page) : openReviews(t.reviewView ?? 'reviews'))}>
+          <span className="home-tile-top">
+            <span className="home-tile-icon"><Icon size={19} strokeWidth={2} /></span>
+            <small>{t.label}</small>
+          </span>
+          <strong>{t.value || '→'}</strong>
+          <em>{t.hint}</em>
+        </button>;
+      })}
+    </div>
   </section>;
 }
