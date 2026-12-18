@@ -40,6 +40,9 @@ MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("2026-12-16-02", "CENTRAL_IDENTITY_SYNC_C4"),
     # C5: run bootstrap + proposte mappa UUID (additivo, solo proposte).
     ("2026-12-16-03", "CENTRAL_IDENTITY_SYNC_C5"),
+    # Nomi e valori slice 2: persistenza governata del tipo voce (additivo,
+    # nessuna classificazione applicata e nessuna superficie collegata).
+    ("2026-12-18-01", "ENTRY_TYPE_CLASSIFICATIONS"),
 )
 
 _NORMALIZED_PRICE_COLUMNS = {
@@ -668,6 +671,58 @@ def _central_identity_sync_c5(connection: sqlite3.Connection) -> dict[str, int]:
     return {"identity_bootstrap_runs": 1, "identity_bootstrap_map_proposals": 1}
 
 
+def _entry_type_classifications(connection: sqlite3.Connection) -> dict[str, int]:
+    """Tabelle tipo voce governato (slice 2 «Nomi e valori»); ripetibile, solo additivo.
+
+    Crea soltanto il contenitore: nessuna classificazione viene calcolata o
+    applicata dalla migrazione e nessuna descrizione viene toccata.
+    """
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS product_entry_classifications (
+            product_id INTEGER PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+            auto_entry_type VARCHAR(30) NOT NULL,
+            auto_rule_id VARCHAR(80) NOT NULL,
+            auto_matched_pattern VARCHAR(300),
+            pattern_version VARCHAR(40) NOT NULL,
+            source_name VARCHAR(300) NOT NULL,
+            computed_at DATETIME,
+            override_entry_type VARCHAR(30),
+            override_by VARCHAR(80),
+            override_reason TEXT,
+            override_at DATETIME,
+            created_at DATETIME,
+            updated_at DATETIME,
+            version INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS product_entry_classification_decisions (
+            id INTEGER PRIMARY KEY,
+            uuid VARCHAR(36) NOT NULL UNIQUE,
+            product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+            action VARCHAR(30) NOT NULL,
+            actor VARCHAR(80) NOT NULL,
+            reason TEXT,
+            before_override VARCHAR(30),
+            after_override VARCHAR(30),
+            created_at DATETIME
+        )
+        """
+    )
+    for name, table, columns, unique in (
+        ("ix_product_entry_classifications_auto", "product_entry_classifications", ("auto_entry_type",), False),
+        ("ix_product_entry_classifications_override", "product_entry_classifications", ("override_entry_type",), False),
+        ("ix_product_entry_classification_decisions_uuid", "product_entry_classification_decisions", ("uuid",), True),
+        ("ix_product_entry_classification_decisions_product", "product_entry_classification_decisions", ("product_id",), False),
+        ("ix_product_entry_classification_decisions_action", "product_entry_classification_decisions", ("action",), False),
+    ):
+        _create_index(connection, name, table, columns, unique)
+    return {"product_entry_classifications": 1, "product_entry_classification_decisions": 1}
+
+
 def _central_identity_sync_c2(connection: sqlite3.Connection) -> dict[str, int]:
     """Tabelle outbox/stato C2 e flag sync default off; ripetibile."""
     connection.execute(
@@ -823,6 +878,9 @@ def run_safe_migrations(engine: Engine) -> dict[str, object]:
                     connection.execute(sql)
             elif version == "2026-11-09-01":
                 log.info("Migrazione %s: ricalcolate %s righe", version, _recompute_normalized_prices(connection))
+            elif version == "2026-12-18-01":
+                counts = _entry_type_classifications(connection)
+                log.info("Migrazione %s: persistenza tipo voce %s", version, counts)
             elif version == "2026-12-16-01":
                 counts = _central_identity_sync_c3(connection)
                 log.info("Migrazione %s: inbox/mappa sync identità C3 %s", version, counts)
