@@ -36,6 +36,7 @@ from ..product_entry_classification import (
     entry_type_surfaces_meta,
     surface_excluded_product_ids,
 )
+from ..product_economic_card import build_product_economic_card
 from ..product_taxonomy import (
     FAMILY_EXCLUDED_TOKENS, MATERIALS, PRODUCT_FAMILY_ALIASES,
     exact_phrases, is_catalog_product, is_non_product_query,
@@ -2364,6 +2365,21 @@ def product_detail(product_id: int, history_limit: int = Query(500, ge=0, le=200
         "stats_preview": stats_preview,
         "stats_excluded_reason": (stats or {}).get("stats_excluded_reason") if mode == "on" else None,
     }, history_limit, history_offset), history_limit, history_offset)
+
+
+@router.get("/products/{product_id}/economic-card")
+def product_economic_card(product_id: int, db: Session = Depends(get_db)):
+    """Scheda prodotto economica locale (slice 5 «Nomi e valori»).
+
+    Sola lettura: fornitori, ultimo prezzo, copertura del prezzo
+    normalizzato e serie dei soli cambi prezzo, con confronti solo tra
+    gruppi omogenei dichiarati. Per le voci non-prodotto risponde
+    ``available: false`` con il motivo (restano nella scheda fornitore).
+    """
+    card = build_product_economic_card(db, product_id)
+    if card is None:
+        raise HTTPException(404, "Prodotto non trovato")
+    return card
 
 
 @router.get("/invoices")
