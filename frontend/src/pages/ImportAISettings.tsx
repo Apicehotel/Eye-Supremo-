@@ -288,6 +288,19 @@ export function ImportPage() {
               Possibile duplicato: #{preview.duplicate_matches.join(", #")}
             </div>
           )}
+          {preview.document_count > 1 && (
+            <div className="warning">
+              File con {preview.document_count} documenti: l'anteprima mostra il primo,
+              la conferma li importa tutti come fatture distinte.
+            </div>
+          )}
+          {preview.warnings?.length > 0 && (
+            <div className="warning">
+              {preview.warnings.map((warning: string, index: number) => (
+                <div key={index}>{warning}</div>
+              ))}
+            </div>
+          )}
           <h3>{preview.rows.length} righe rilevate</h3>
           <div className="table-wrap">
             <table>

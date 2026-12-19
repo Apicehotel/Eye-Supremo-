@@ -14,7 +14,7 @@ type Health = {
   local_records: Record<string, number>;
   synchronized: { total: number; reviews: number; invoices: number };
   sync: { queued: number; conflicts: number; supabase_configured: boolean };
-  imports: { errors: number; latest_errors: { message: string; created_at: string | null }[] };
+  imports: { errors: number; latest_errors_limit?: number; latest_errors: { message: string; created_at: string | null }[] };
   reviews: { without_room: number; without_rating: number };
   last_sync: { invoices: string | null; reviews: string | null };
   backups: { count: number; latest: { message: string; created_at: string | null }[] };
@@ -921,6 +921,6 @@ export default function DataHealth({go}:{go?:(page:any)=>void}={}) {
       <article className="panel"><div className="panel-title"><h2>Ultimi sync</h2><Status tone={data.sync.supabase_configured ? "ok" : "warn"}>{data.sync.supabase_configured ? "Supabase attivo" : "Solo locale"}</Status></div><div className="health-list"><div><span>Fatture</span><b>{when(data.last_sync.invoices)}</b></div><div><span>Recensioni</span><b>{when(data.last_sync.reviews)}</b></div></div></article>
       <article className="panel"><div className="panel-title"><h2>Ultimi backup</h2><HardDrive size={18} /></div>{data.backups.latest.length ? <div className="health-events">{data.backups.latest.map((item, index) => <div key={`${item.created_at}-${index}`}><b>{when(item.created_at)}</b><span>{item.message}</span></div>)}</div> : <Empty title="Nessun backup registrato" text="Crea il primo backup dalla sezione Impostazioni." />}</article>
     </section>
-    <section className="panel"><div className="panel-title"><h2>Errori import recenti</h2><Status tone={data.imports.errors ? "warn" : "ok"}>{data.imports.errors}</Status></div>{data.imports.latest_errors.length ? <div className="health-events">{data.imports.latest_errors.map((item, index) => <div key={`${item.created_at}-${index}`}><b>{when(item.created_at)}</b><span>{item.message}</span></div>)}</div> : <Empty title="Nessun errore recente" text="Gli import registrati risultano completati." />}</section>
+    <section className="panel"><div className="panel-title"><h2>Errori import recenti{data.imports.errors > data.imports.latest_errors.length ? ` (ultimi ${data.imports.latest_errors.length} di ${data.imports.errors})` : ""}</h2><Status tone={data.imports.errors ? "warn" : "ok"}>{data.imports.errors}</Status></div>{data.imports.latest_errors.length ? <div className="health-events">{data.imports.latest_errors.map((item, index) => <div key={`${item.created_at}-${index}`}><b>{when(item.created_at)}</b><span>{item.message}</span></div>)}</div> : <Empty title="Nessun errore recente" text="Gli import registrati risultano completati." />}</section>
   </>;
 }

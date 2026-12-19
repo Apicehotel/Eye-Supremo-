@@ -24,7 +24,7 @@ from ..eye_services import (
     review_rankings, room_rating_timeline, seed_eye_supremo, classify_review_text,
 )
 from ..models import (
-    Alert, AppSetting, AuditLog, ImportJob, EmergingTheme, Hotel, Invoice, InvoiceMeta, InvoiceRow, Product, Review, ReviewCategory,
+    Alert, AppSetting, AuditLog, ImportJob, EmergingTheme, Hotel, Invoice, InvoiceMeta, InvoiceRow, InvoiceRowPolicy, Product, Review, ReviewCategory,
     ReviewTag, Room, Supplier, CentralInvoiceCache, CentralReviewCache, RoleExclusion, UserProfile,
 )
 from ..normalization import normalize_text
@@ -539,6 +539,9 @@ def data_health(role: str = Depends(current_role), db: Session = Depends(get_db)
     queued = (review_sync["queue_size"] + invoice_sync_counts.get("local", 0) + invoice_sync_counts.get("inviato", 0))
     conflicts = review_sync["counts"].get("conflitto", 0) + invoice_sync_counts.get("conflitto", 0)
     error_logs = db.scalars(select(AuditLog).where(AuditLog.event_type == "import.error").order_by(AuditLog.created_at.desc()).limit(10)).all()
+    # Conteggio REALE degli errori import: prima `errors` era len() degli
+    # ultimi 10 log caricati, presentato come totale nel KPI.
+    import_error_total = db.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.event_type == "import.error")) or 0
     backup_logs = db.scalars(select(AuditLog).where(AuditLog.event_type == "backup.created").order_by(AuditLog.created_at.desc()).limit(5)).all()
     settings_map = {key: db.get(AppSetting, key) for key in ("central_sync_at", "central_review_sync_at")}
     db.commit()
@@ -547,7 +550,7 @@ def data_health(role: str = Depends(current_role), db: Session = Depends(get_db)
         "local_records": {**local, "total": local["invoices"] + local["invoice_rows"] + local["suppliers"] + local["products"] + local["reviews_raw"]},
         "synchronized": {"total": synchronized, "reviews": review_sync["counts"].get("sincronizzato", 0), "invoices": invoice_sync_counts.get("sincronizzato", 0)},
         "sync": {"queued": queued, "conflicts": conflicts, "supabase_configured": central_configured(), "reviews": review_sync, "invoices": invoice_sync_counts},
-        "imports": {"errors": len(error_logs), "latest_errors": [{"message": item.message, "created_at": item.created_at.isoformat() if item.created_at else None} for item in error_logs]},
+        "imports": {"errors": import_error_total, "latest_errors_limit": 10, "latest_errors": [{"message": item.message, "created_at": item.created_at.isoformat() if item.created_at else None} for item in error_logs]},
         "reviews": {"without_room": review_stats["without_room"], "without_rating": review_stats["without_rating"]},
         "last_sync": {"invoices": settings_map["central_sync_at"].value if settings_map["central_sync_at"] else None, "reviews": settings_map["central_review_sync_at"].value if settings_map["central_review_sync_at"] else None},
         "backups": {"count": len(backup_logs), "latest": [{"message": item.message, "created_at": item.created_at.isoformat() if item.created_at else None} for item in backup_logs]},
@@ -1660,11 +1663,21 @@ async def central_suppliers(q: str = "", limit: int = Query(2000, ge=1, le=2000)
             stmt = select(Supplier).order_by(Supplier.ragione_sociale).limit(limit)
             if term:
                 stmt = select(Supplier).where(Supplier.ragione_sociale.ilike(term) | Supplier.partita_iva.ilike(term)).order_by(Supplier.ragione_sociale).limit(limit)
+            # Totale reale dichiarato: gli items restano cappati a `limit`,
+            # ma il totale non deve sembrare il numero di righe caricate.
+            count_stmt = select(func.count()).select_from(Supplier)
+            if term:
+                count_stmt = count_stmt.where(Supplier.ragione_sociale.ilike(term) | Supplier.partita_iva.ilike(term))
+            local_total = db.scalar(count_stmt) or 0
             local_items = []
             for supplier in db.scalars(stmt).all():
                 invoices = db.scalars(select(Invoice).where(Invoice.supplier_id == supplier.id).order_by(Invoice.data.desc())).all()
-                local_items.append({"id": str(supplier.id), "ragione_sociale": supplier.ragione_sociale, "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale, "invoice_count": len(invoices), "total_spent": float(sum((i.totale or 0) for i in invoices)), "last_invoice_date": invoices[0].data.isoformat() if invoices else None})
-            return {"enabled": False, "local": True, "offline": True, "items": local_items, "total": len(local_items), "message": page.get("message") or "Supabase non disponibile"}
+                # Contratto centrale: total_spent = soli totali positivi,
+                # le note di credito stanno in credit_total separato.
+                # Prima il fallback sommava tutto, mostrando numeri diversi
+                # dal centrale per lo stesso fornitore.
+                local_items.append({"id": str(supplier.id), "ragione_sociale": supplier.ragione_sociale, "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale, "invoice_count": len(invoices), "total_spent": float(sum((i.totale or 0) for i in invoices if (i.totale or 0) >= 0)), "credit_total": float(sum((i.totale or 0) for i in invoices if (i.totale or 0) < 0)), "last_invoice_date": invoices[0].data.isoformat() if invoices else None})
+            return {"enabled": False, "local": True, "offline": True, "items": local_items, "total": local_total, "message": page.get("message") or "Supabase non disponibile"}
         finally:
             db.close()
     if not q.strip() or not page.get("enabled"):
@@ -1695,14 +1708,115 @@ async def central_suppliers(q: str = "", limit: int = Query(2000, ge=1, le=2000)
     return page
 
 
+# Tetti della RPC centrale eye_central_supplier_detail (SQL): il dettaglio
+# mostra al massimo le ultime 100 fatture e le prime 30 voci. Vanno
+# DICHIARATI quando l'elenco è al limite, altrimenti il conteggio
+# mostrato sembra il totale reale del fornitore.
+CENTRAL_SUPPLIER_DETAIL_INVOICE_LIMIT = 100
+CENTRAL_SUPPLIER_DETAIL_CATEGORY_LIMIT = 30
+_FUEL_DESCRIPTION_RE = re.compile(r"carburant|benzina|diesel|gasolio|metano|gpl", re.I)
+
+
+def _local_supplier_detail(db: Session, supplier_id: int) -> dict | None:
+    """Dettaglio fornitore dall'archivio locale, stessa shape e stesso
+    contratto totali della RPC centrale (total_spent = soli positivi,
+    credit_total = soli negativi). Serve quando la lista fornitori è
+    andata in fallback locale: prima il dettaglio rispondeva 404
+    «Fornitore centrale non trovato» per fornitori visibili in elenco."""
+    supplier = db.get(Supplier, supplier_id)
+    if supplier is None:
+        return None
+    invoices = db.scalars(
+        select(Invoice).options(selectinload(Invoice.meta))
+        .where(Invoice.supplier_id == supplier.id).order_by(Invoice.data.desc(), Invoice.numero)
+    ).all()
+    rows = db.scalars(
+        select(InvoiceRow).join(Invoice, Invoice.id == InvoiceRow.invoice_id)
+        .where(Invoice.supplier_id == supplier.id)
+    ).all()
+    excluded_row_ids = {
+        row_id for row_id, status in db.execute(
+            select(InvoiceRowPolicy.row_id, InvoiceRowPolicy.analysis_status)
+            .join(InvoiceRow, InvoiceRow.id == InvoiceRowPolicy.row_id)
+            .join(Invoice, Invoice.id == InvoiceRow.invoice_id)
+            .where(Invoice.supplier_id == supplier.id)
+        ).all() if status == "accounting_excluded"
+    }
+    invoice_numbers = {invoice.id: invoice.numero for invoice in invoices}
+    categories: dict[str, dict] = {}
+    fuel_total = Decimal("0")
+    for row in rows:
+        if row.id in excluded_row_ids:
+            continue
+        description = row.descrizione_normalizzata or row.descrizione_originale or ""
+        entry = categories.setdefault(description, {"description": description, "purchases": 0, "total": Decimal("0"), "invoice_numbers": set()})
+        entry["purchases"] += 1
+        entry["total"] += Decimal(str(row.totale_riga or 0))
+        if invoice_numbers.get(row.invoice_id):
+            entry["invoice_numbers"].add(invoice_numbers[row.invoice_id])
+        if _FUEL_DESCRIPTION_RE.search(description):
+            fuel_total += Decimal(str(row.totale_riga or 0))
+    category_items = [
+        {"description": entry["description"], "purchases": entry["purchases"],
+         "total": float(entry["total"]),
+         "invoice_references": ", ".join(sorted(entry["invoice_numbers"]))[:180]}
+        for entry in sorted(categories.values(), key=lambda item: item["total"], reverse=True)
+    ]
+    return {
+        "enabled": False, "local": True, "offline": True,
+        "supplier": {
+            "id": str(supplier.id), "ragione_sociale": supplier.ragione_sociale,
+            "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale,
+            "indirizzo": supplier.indirizzo, "email": supplier.email, "telefono": supplier.telefono,
+            "invoice_count": len(invoices),
+            "total_spent": float(sum((i.totale or 0) for i in invoices if (i.totale or 0) >= 0)),
+            "credit_total": float(sum((i.totale or 0) for i in invoices if (i.totale or 0) < 0)),
+            "last_invoice_date": invoices[0].data.isoformat() if invoices else None,
+        },
+        "invoices": [
+            {"id": invoice.id, "source_hash": invoice.hash_file, "source_filename": invoice.file_originale,
+             "invoice_number": invoice.numero, "invoice_date": invoice.data.isoformat(),
+             "taxable": float(invoice.imponibile or 0), "vat": float(invoice.iva or 0),
+             "total": float(invoice.totale or 0), "currency": invoice.valuta,
+             "destination_hotel": invoice.meta.hotel.code if invoice.meta is not None and invoice.meta.hotel is not None else None}
+            for invoice in invoices
+        ],
+        "categories": category_items,
+        "fuel_total": float(fuel_total),
+        "invoices_limit": None, "invoices_at_limit": False,
+        "categories_limit": None, "categories_at_limit": False,
+    }
+
+
 @router.get("/central/suppliers/{supplier_id}")
 async def central_supplier_detail_route(supplier_id: str, role: str = Depends(current_role)):
     if role not in {"developer", "supremo"}:
         raise HTTPException(403, "Permesso insufficiente")
-    detail = await central_supplier_detail(supplier_id)
-    if not detail.get("supplier"):
-        raise HTTPException(404, "Fornitore centrale non trovato")
-    return detail
+    detail: dict = {}
+    try:
+        detail = await central_supplier_detail(supplier_id)
+    except Exception:
+        detail = {}
+    if detail.get("supplier"):
+        invoices = detail.get("invoices") or []
+        categories = detail.get("categories") or []
+        return {**detail,
+                "invoices_limit": CENTRAL_SUPPLIER_DETAIL_INVOICE_LIMIT,
+                "invoices_at_limit": len(invoices) >= CENTRAL_SUPPLIER_DETAIL_INVOICE_LIMIT,
+                "categories_limit": CENTRAL_SUPPLIER_DETAIL_CATEGORY_LIMIT,
+                "categories_at_limit": len(categories) >= CENTRAL_SUPPLIER_DETAIL_CATEGORY_LIMIT}
+    # Fallback locale coerente con la lista: se l'id è un fornitore locale
+    # (la lista in fallback restituisce id numerici locali), la scheda si
+    # apre dall'archivio del PC invece di un 404 fuorviante.
+    if supplier_id.isdigit():
+        db = SessionLocal()
+        try:
+            local_detail = _local_supplier_detail(db, int(supplier_id))
+        finally:
+            db.close()
+        if local_detail is not None:
+            return local_detail
+    raise HTTPException(404, "Fornitore centrale non trovato")
 
 
 def _utc(value) -> datetime:

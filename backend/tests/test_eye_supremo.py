@@ -43,7 +43,11 @@ def test_supplier_search_finds_supplier_from_invoice_line_text(client, db):
     db.commit()
     response = client.get("/api/suppliers", params={"q": "consegna"})
     assert response.status_code == 200
-    assert any(item["ragione_sociale"] == "Fornitore Consegne Test" for item in response.json())
+    # Envelope con totale dichiarato (fix tetti): gli items stanno in
+    # `items`, `total` è il conteggio reale e non la dimensione della pagina.
+    payload = response.json()
+    assert payload["total"] == 1
+    assert any(item["ragione_sociale"] == "Fornitore Consegne Test" for item in payload["items"])
 
 
 def test_product_taxonomy_respects_word_boundaries():

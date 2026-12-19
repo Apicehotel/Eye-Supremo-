@@ -6,19 +6,23 @@ import { SupplierOrders } from "./SupplierOrders";
 /** Ordini: si cerca il fornitore e i dati si ricavano dalle fatture (nessun caricamento obbligatorio). */
 export function OrdersPage() {
   const [suppliers, setSuppliers] = useState<string[]>([]);
+  const [loadError, setLoadError] = useState(false);
   const [supplier, setSupplier] = useState("");
   const [filter, setFilter] = useState("");
   useEffect(() => {
     const controller = new AbortController();
     (async () => {
       let names: string[] = [];
+      let failed = false;
       try {
         const data = await eyeApi<any>(`/central/suppliers?limit=2000`, { signal: controller.signal });
         names = (data.items || []).map((s: any) => String(s.ragione_sociale || "")).filter(Boolean);
       } catch {
-        try { names = (await api<any[]>(`/suppliers`, { signal: controller.signal })).map((s) => String(s.ragione_sociale || "")).filter(Boolean); } catch { /* elenco vuoto */ }
+        // Fallback locale con limite dichiarato alto: prima il default
+        // dell'endpoint (50) tagliava l'elenco senza dirlo.
+        try { names = ((await api<any>(`/suppliers?limit=200`, { signal: controller.signal })).items || []).map((s: any) => String(s.ragione_sociale || "")).filter(Boolean); } catch { failed = true; }
       }
-      if (!controller.signal.aborted) setSuppliers([...new Set(names)].sort((a, b) => a.localeCompare(b, "it")));
+      if (!controller.signal.aborted) { setSuppliers([...new Set(names)].sort((a, b) => a.localeCompare(b, "it"))); setLoadError(failed); }
     })();
     return () => controller.abort();
   }, []);
@@ -37,7 +41,8 @@ export function OrdersPage() {
           </label>
           {supplier && !filter && <span className="orders-picked"><b>{supplier}</b> <button type="button" className="secondary-btn" onClick={() => setSupplier("")}>Cambia</button></span>}
           {shown.length > 0 && <ul className="orders-suggest" role="listbox">{shown.map((n) => <li key={n}><button type="button" role="option" aria-selected={n === supplier} onClick={() => pick(n)}>{n}</button></li>)}</ul>}
-          {query && !shown.length && <p className="muted">Nessun fornitore corrisponde a «{filter}».</p>}
+          {loadError && <p className="muted">Elenco fornitori non disponibile: backend locale non raggiungibile, non è un elenco vuoto.</p>}
+          {query && !shown.length && !loadError && <p className="muted">Nessun fornitore corrisponde a «{filter}».</p>}
         </div>
         {supplier ? <SupplierOrders key={supplier} supplier={supplier} /> : <p>Scrivi il nome del fornitore e sceglilo dall'elenco.</p>}
       </section>

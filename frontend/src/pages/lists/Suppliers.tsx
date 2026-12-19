@@ -23,6 +23,7 @@ export function Suppliers() {
   const invoiceRequests = useLatestRequest();
   type SupplierSortKey = "ragione_sociale" | "partita_iva" | "codice_fiscale" | "invoice_count" | "total_spent" | "last_invoice_date";
   const [items, setItems] = useState<any[]>(),
+    [localTotal, setLocalTotal] = useState<number | null>(null),
     [q, setQ] = useState(""),
     [detail, setDetail] = useState<any>(),
     [invoiceDetail, setInvoiceDetail] = useState<any>(),
@@ -41,13 +42,16 @@ export function Suppliers() {
     async function load() {
       try {
         const data = await eyeApi<any>(`/central/suppliers?q=${encodeURIComponent(q)}&limit=2000`, {signal:request.signal});
-        if (request.current()) setItems(data.items || []);
+        if (request.current()) { setItems(data.items || []); setLocalTotal(data.local ? (data.total ?? (data.items || []).length) : null); }
       } catch {
         if (!request.current()) return;
         try {
-          const local = await api<any[]>(`/suppliers?q=${encodeURIComponent(q)}`, {signal:request.signal});
-          if (request.current()) setItems(local);
-        } catch {if (request.current()) setItems([]);}
+          // Fallback locale: l'endpoint dichiara il totale reale
+          // nell'envelope; la pagina non presenta più il numero di righe
+          // caricate (prima max 50) come se fosse il totale.
+          const local = await api<any>(`/suppliers?q=${encodeURIComponent(q)}&limit=200`, {signal:request.signal});
+          if (request.current()) { setItems(local.items || []); setLocalTotal(local.total ?? (local.items || []).length); }
+        } catch {if (request.current()) { setItems([]); setLocalTotal(null); }}
       }
     }
     void load();
@@ -129,13 +133,14 @@ export function Suppliers() {
             </select>
           </label>
           </div><div className="pagination header-pagination" aria-label="Paginazione fornitori">
-            <span>{totalItems ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, totalItems)} di ${totalItems}` : "Nessun fornitore"}</span>
+            <span>{totalItems ? `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, totalItems)} di ${localTotal != null && localTotal > totalItems ? `${localTotal} fornitori (elenco locale, ${totalItems} caricati)` : totalItems}` : "Nessun fornitore"}</span>
             <button disabled={page === 0} onClick={() => setPage((value) => value - 1)}>← Precedenti</button>
             <button disabled={(page + 1) * pageSize >= totalItems} onClick={() => setPage((value) => value + 1)}>Successivi →</button>
           </div></div>
       </PageHeader>
       <section className="panel list-panel">
         {items && items.length >= 2000 && <p role="status"><small>Caricati i primi 2000 fornitori (limite backend dichiarato): restringi la ricerca per vedere gli altri; paginazione e ordinamento valgono sulle righe caricate.</small></p>}
+        {items && localTotal != null && localTotal > items.length && <p role="status"><small>Elenco dall'archivio locale (centrale non disponibile): caricati {items.length} di {localTotal} fornitori (limite per richiesta dichiarato); restringi la ricerca per vedere gli altri.</small></p>}
         {!items ? (
           <Loading />
         ) : items.length ? (
@@ -172,6 +177,9 @@ export function Suppliers() {
                           </div>
                           <p><b>Indirizzo:</b> {detail.supplier?.indirizzo || "Non disponibile nei dati centrali"} · <b>Email:</b> {detail.supplier?.email || "Non disponibile"} · <b>Telefono:</b> {detail.supplier?.telefono || "Non disponibile"}</p>
                           <p><b>Sconti:</b> non presenti come campo strutturato nelle fatture importate. Le righe e i totali originali restano consultabili qui sotto.</p>
+                          {detail.local && <p role="status"><small>Dettaglio dall'archivio locale di questo PC (archivio centrale non disponibile).</small></p>}
+                          {detail.invoices_at_limit && <p role="status"><small>Il dettaglio centrale mostra al massimo le ultime {detail.invoices_limit ?? 100} fatture (limite dichiarato): questo fornitore ne ha {detail.supplier?.invoice_count ?? detail.invoices.length} in totale, le più vecchie non sono elencate qui.</small></p>}
+                          {detail.categories_at_limit && <p role="status"><small>Voci acquistate: il dettaglio centrale ne restituisce al massimo {detail.categories_limit ?? 30} per totale (limite dichiarato); potrebbero essercene altre oltre quelle mostrate.</small></p>}
                           <details className="supplier-extras-details" open><summary><b>Costi extra</b> · carburante, accise, trasporto, sconti, resi, servizi, righe a 0 €</summary>{detail.supplier?.ragione_sociale && <SupplierExtras supplier={detail.supplier.ragione_sociale} />}</details>
                           <details className="supplier-orders-details"><summary><b>Ordini</b> · articoli, consegne, prezzi, fatture, verifiche</summary>{detail.supplier?.ragione_sociale && <SupplierOrders supplier={detail.supplier.ragione_sociale} />}</details>
                           {detail.invoices?.length ? <div className="table-wrap"><table><thead><tr><th>Data</th><th>Fattura</th><th>Destinazione</th><th>Imponibile</th><th>Totale</th></tr></thead><tbody>{detail.invoices.slice(0, detailInvoiceLimit).map((i: any) => <tr key={i.id} onClick={() => openInvoiceDetail(i.source_hash)} style={{ cursor: "pointer" }} title="Apri dettaglio fattura"><td>{shortDate(i.invoice_date)}</td><td><button type="button" className="link-button" aria-label={`Apri dettaglio fattura ${i.invoice_number}, fornitore ${detail.supplier?.ragione_sociale || "non dichiarato"}`} onClick={(event) => { event.stopPropagation(); openInvoiceDetail(i.source_hash); }}><b>{i.invoice_number}</b></button></td><td>{i.destination_hotel || "—"}</td><td>{euro(Number(i.taxable || 0))}</td><td>{euro(Number(i.total || 0))}</td></tr>)}</tbody></table></div> : <p>Nessuna fattura collegata.</p>}

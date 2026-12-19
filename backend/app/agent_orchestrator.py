@@ -2570,6 +2570,7 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
         # 3) Se ancora vuoto dopo il filtro prodotto: stessa fonte delle Liste → Supabase.
         sources = {"local", "sqlite-cache"}
         central_error = None
+        central_truncated = False
         filtered = filter_rows(all_rows)
         # Anche con qualche riga locale: se la cache PC non è verificata completa, integra dalla centrale
         # (altrimenti un prodotto presente solo su Supabase risulta con 1 fornitore o nessuno).
@@ -2580,6 +2581,9 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
                 central = {"items": [], "message": str(exc) or exc.__class__.__name__}
             if central.get("message") and not central.get("items"):
                 central_error = str(central["message"])
+            # Perimetro centrale parziale dichiarato dalla ricerca stessa:
+            # va propagato alla verifica, non perso per strada.
+            central_truncated = bool(central.get("fetched_truncated") or central.get("truncated"))
             central_seen: Counter = Counter(_row_key(r) for r in all_rows)
             if identity_mode == "shadow":
                 external_preview_rows.extend(
@@ -2736,7 +2740,9 @@ async def _product_context(question: str, role_name: str) -> dict[str, Any]:
             },
             "cache_total": cache_total,
             "cache_limit": ASK_CACHE_LIMIT,
+            "cache_loaded": len(cached_items or []),
             "cache_truncated": cache_truncated,
+            "central_truncated": central_truncated,
             "match_total": len(reliable_rows) if identity_mode == "on" else len(legacy_rows),
             "match_total_all": len(legacy_rows),
             "suppliers": suppliers,
@@ -2769,6 +2775,22 @@ def _verify(context: dict[str, Any]) -> dict[str, Any]:
             warnings.append("Rilevata possibile collisione bombola/bombolone: risultati da tenere separati.")
     if context.get("central_error"):
         warnings.append(f"Archivio centrale non interrogabile ({context['central_error']}): risultati solo dalla cache del PC.")
+    if context.get("cache_truncated"):
+        # Perimetro parziale: i numeri sono calcolati solo sulle righe
+        # caricate. Senza questo avviso la verifica dava ok e la risposta
+        # usciva con confidenza alta su dati incompleti.
+        cache_total = context.get("cache_total")
+        cache_loaded = context.get("cache_loaded")
+        if isinstance(cache_total, int) and isinstance(cache_loaded, int):
+            warnings.append(
+                f"Perimetro parziale: la cache del PC ha {cache_total} corrispondenze ma ne sono state "
+                f"caricate {cache_loaded} (limite {context.get('cache_limit') or ASK_CACHE_LIMIT}): "
+                "i numeri possono essere incompleti."
+            )
+        else:
+            warnings.append("Perimetro parziale: la cache del PC non è stata caricata per intero, i numeri possono essere incompleti.")
+    if context.get("central_truncated"):
+        warnings.append("Perimetro parziale: la ricerca nell'archivio centrale è stata troncata, i numeri possono essere incompleti.")
     identity = hist.get("identity") or {}
     mode = identity.get("mode") or (context.get("identity_totals") or {}).get("mode")
     excluded_total = hist.get("excluded_points_total") or identity.get("excluded_points_total") or 0
@@ -2817,7 +2839,9 @@ def _deterministic_answer(
                 f"Fornitore {max_invoice['supplier_name']}",
                 f"Totale € {max_invoice['total']:.2f}",
             ],
-            "confidence": "high",
+            # Anche il percorso «fattura più alta» rispetta la verifica:
+            # con avvisi (es. perimetro parziale) la confidenza scende.
+            "confidence": "high" if verification.get("ok", True) else "medium",
         }
 
     summary = context.get("invoice_summary") or {}
@@ -3015,6 +3039,7 @@ def _public_context(context: dict[str, Any]) -> dict[str, Any]:
         "invoice_summary_unverified": context.get("invoice_summary_unverified"),
         "identity_totals": context.get("identity_totals"),
         "cache_truncated": context.get("cache_truncated", False),
+        "central_truncated": context.get("central_truncated", False),
         "invoice_rows": _slim_invoice_rows(
             context.get("invoice_rows") or [], identity_mode=identity_mode
         ),
@@ -3097,7 +3122,9 @@ async def run_orchestrated_query(
             "agents": [{"name": name, "purpose": AGENTS[name].purpose} for name in plan],
             "answer": answer,
             "facts": structured.get("facts", []),
-            "confidence": structured.get("confidence", "medium"),
+            # Il modello non può dichiarare «high» quando la verifica ha
+            # avvisi (es. perimetro parziale): tetto a medium.
+            "confidence": "medium" if structured.get("confidence") == "high" and not verification.get("ok", True) else structured.get("confidence", "medium"),
             "verification": verification,
             "context": _public_context(context),
             "ai_layer": structured.get("_layer"),
