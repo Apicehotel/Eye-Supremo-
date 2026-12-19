@@ -60,13 +60,16 @@ export function roomStatus(average: number, scale: 5 | 10): RoomStatus {
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
 /**
- * Codici camera plausibili nei digest Booking/hotel Apice: 3–4 cifre
- * (es. 217, 4411). Valori come ``10`` sono quasi sempre voti Booking
- * letti da ``Vista dalla camera 10``, non camere reali.
+ * Criterio UNICO di plausibilità del codice camera, usato da ranking,
+ * medie per camera, timeline e motore recensioni (specchio Python:
+ * `is_plausible_room_code` in `backend/app/eye_services.py`).
+ * Le camere degli hotel Apice sono 3–4 cifre con eventuale lettera finale
+ * (es. 217, 4411, 1108A). Valori come ``10`` sono quasi sempre voti Booking
+ * letti da ``Vista dalla camera 10``, non camere reali; i codici non
+ * numerici sono parole, non camere. Tutto il resto è «senza camera».
  */
 export function isPlausibleRoomCode(room: string | null | undefined): boolean {
-  const clean = (room || '').trim();
-  return /^\d{3,4}[A-Za-z]?$/.test(clean) || (/^[A-Za-z0-9-]{2,12}$/.test(clean) && !/^\d{1,2}$/.test(clean));
+  return /^\d{3,4}[A-Za-z]?$/.test((room || '').trim());
 }
 
 /** Medie per camera, tenute separate per fonte: nessun voto di scale diverse viene mescolato. */
@@ -76,12 +79,13 @@ export function roomAverages(items: RoomRatingInput[], category: string | null =
   let invalid = 0;
   for (const item of items) {
     const raw = (item.room || '').trim();
-    const room = /^\d{1,4}[A-Za-z]?$/.test(raw) ? raw : ''; // «pulita», «super»… non sono camere
     const key = sourceKey(item.source);
     // Con un tag scelto vale il voto di quel tag, altrimenti il voto generale.
     const value = category ? (item.scores?.[category] ?? null) : item.rating;
-    if (!room || !key || value === null || !Number.isFinite(value)) continue;
-    if (!isPlausibleRoomCode(room)) { invalid += 1; continue; }
+    if (!raw || !key || value === null || !Number.isFinite(value)) continue;
+    // Criterio unico: «pulita», «super», «10»… non sono camere (contate in `invalid`).
+    if (!isPlausibleRoomCode(raw)) { invalid += 1; continue; }
+    const room = raw;
     const scale = SOURCES.find(s => s.key === key)!.scale;
     if (value < 0 || value > scale) { invalid += 1; continue; }
     const id = `${item.hotel_code}:${room}`;

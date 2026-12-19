@@ -582,6 +582,27 @@ def test_review_ranking_best_and_worst(db):
     assert ranking["worst_rooms"][0]["room"] == "102"
 
 
+def test_review_ranking_normalizes_mixed_source_scales(db):
+    """Booking /10 e Google /5 non si mediano grezzi: ogni voto è portato a /10,
+    con la stessa formula del motore web (niente sentiment nello score)."""
+    hotel = db.scalar(select(Hotel).where(Hotel.code == "choco"))
+    add_review(db, hotel_id=hotel.id, text="Camera inventata accogliente", review_date=date(2026, 8, 1), rating=Decimal("8"), room_code="201", source="Booking")
+    add_review(db, hotel_id=hotel.id, text="Camera inventata accogliente", review_date=date(2026, 8, 2), rating=Decimal("5"), room_code="201", source="Google")
+    add_review(db, hotel_id=hotel.id, text="Camera inventata senza voto", review_date=date(2026, 8, 3), room_code="202", source="Booking")
+    add_review(db, hotel_id=hotel.id, text="Camera inventata codice corto", review_date=date(2026, 8, 4), rating=Decimal("10"), room_code="12", source="Booking")
+    from app.eye_services import review_rankings
+    ranking = review_rankings(db, hotel_id=hotel.id)
+    rooms = {row["room"]: row for row in ranking["best_rooms"]}
+    # (8 + 5×2) / 2 = 9, non (8+5)/2 = 6,5
+    assert rooms["201"]["rating"] == 9.0
+    assert rooms["201"]["score"] == 6.12  # 9 × (0,6 + 0,4 × 2/10)
+    # Camera con solo recensioni senza voto: fuori dal ranking, non «0/10».
+    assert "202" not in rooms
+    assert all(row["room"] != "202" for row in ranking["worst_rooms"])
+    # Codice camera di 1–2 cifre: non plausibile, trattato come senza camera.
+    assert "12" not in rooms
+
+
 def test_room_rating_timeline_keeps_the_good_period_before_a_drop(db):
     hotel = db.scalar(select(Hotel).where(Hotel.code == "choco"))
     add_review(db, hotel_id=hotel.id, text="Camera pulita e letto comodo", review_date=date(2026, 2, 10), rating=Decimal("9.5"), room_code="1101")
