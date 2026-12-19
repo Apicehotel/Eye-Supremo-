@@ -49,13 +49,15 @@ def _supplier_article_code(line) -> str | None:
     return min(candidates)[2] if candidates else None
 
 
-def parse_xml(path: Path) -> dict:
-    root = ET.parse(path).getroot()
-    supplier_node = root.find(".//{*}CedentePrestatore")
-    body = root.find(".//{*}FatturaElettronicaBody")
-    company = tag(supplier_node, "Denominazione") or " ".join(filter(None, [tag(supplier_node, "Nome"), tag(supplier_node, "Cognome")]))
+# Tipi documento FatturaPA di storno/credito: in XML gli importi sono
+# positivi, è il TipoDocumento a dare il segno. Senza questa lettura una
+# nota di credito veniva importata come spesa aggiuntiva.
+CREDIT_DOCUMENT_TYPES = {"TD04", "TD08"}
+
+
+def _xml_rows(scope) -> list[dict]:
     rows = []
-    for line in root.findall(".//{*}DettaglioLinee"):
+    for line in scope.findall(".//{*}DettaglioLinee"):
         desc = tag(line, "Descrizione") or "Riga senza descrizione"
         supplier_code = _supplier_article_code(line)
         rows.append({
@@ -66,16 +68,87 @@ def parse_xml(path: Path) -> dict:
             "prezzo_unitario": str(decimal(tag(line, "PrezzoUnitario"))), "totale_riga": str(decimal(tag(line, "PrezzoTotale"))),
             "aliquota_iva": str(decimal(tag(line, "AliquotaIVA"))), "confidence": 1.0,
         })
-    raw_date = tag(body, "Data") or date.today().isoformat()
-    total = decimal(tag(body, "ImportoTotaleDocumento"), str(sum(decimal(x["totale_riga"]) for x in rows)))
-    summaries = root.findall(".//{*}DatiRiepilogo")
+    return rows
+
+
+def _parse_xml_document(body, supplier: dict, supplier_warnings: list[str]) -> dict:
+    """Un documento = un FatturaElettronicaBody: testata, righe, riepiloghi
+    e totale SOLO di quel body (mai mischiati con gli altri body del file)."""
+    warnings = list(supplier_warnings)
+    confidence = 1.0
+    rows = _xml_rows(body)
+    doc_type = (tag(body, "TipoDocumento") or "").strip().upper() or None
+    raw_date = tag(body, "Data")
+    if not raw_date:
+        raw_date = date.today().isoformat()
+        warnings.append("Data documento assente nell'XML: usata la data odierna come segnaposto, da correggere.")
+        confidence -= 0.2
+    numero = tag(body, "Numero")
+    if not numero:
+        numero = "SENZA-NUMERO"
+        warnings.append("Numero documento assente nell'XML: usato il segnaposto SENZA-NUMERO, da correggere.")
+        confidence -= 0.3
+    total_text = tag(body, "ImportoTotaleDocumento")
+    total = decimal(total_text, str(sum(decimal(x["totale_riga"]) for x in rows)))
+    if not total_text:
+        warnings.append("ImportoTotaleDocumento assente: totale calcolato dalla somma delle righe.")
+        confidence -= 0.1
+    summaries = body.findall(".//{*}DatiRiepilogo")
     if summaries:
         taxable = sum((decimal(tag(summary, "ImponibileImporto")) for summary in summaries), Decimal("0"))
         vat = sum((decimal(tag(summary, "Imposta")) for summary in summaries), Decimal("0"))
     else:
+        # Senza riepilogo l'IVA non è ricavabile in modo affidabile: si
+        # dichiara l'incertezza invece di presentare uno 0 silenzioso.
         taxable = sum(decimal(x["totale_riga"]) for x in rows)
         vat = total - taxable
-    return {"supplier": {"ragione_sociale": company or "Fornitore da verificare", "partita_iva": tag(supplier_node, "IdCodice"), "codice_fiscale": tag(supplier_node, "CodiceFiscale")}, "invoice": {"numero": tag(body, "Numero") or "SENZA-NUMERO", "data": raw_date, "imponibile": str(taxable), "iva": str(vat), "totale": str(total), "valuta": tag(body, "Divisa") or "EUR"}, "rows": rows, "confidence": 1.0, "warnings": []}
+        warnings.append("Riepilogo IVA assente nell'XML: imponibile e IVA stimati dalle righe, IVA da verificare.")
+        confidence -= 0.2
+    is_credit = doc_type in CREDIT_DOCUMENT_TYPES
+    if is_credit and total > 0:
+        # Nota di credito con importi positivi: il segno lo dà il tipo
+        # documento. Si nega tutto (testata e righe), come nelle note di
+        # credito già registrate con importi negativi, così dashboard e
+        # scheda fornitore la contano come accredito e non come spesa.
+        total, taxable, vat = -total, -taxable, -vat
+        for row in rows:
+            row["totale_riga"] = str(-decimal(row["totale_riga"]))
+            row["prezzo_unitario"] = str(-decimal(row["prezzo_unitario"]))
+    invoice = {"numero": numero, "data": raw_date, "imponibile": str(taxable), "iva": str(vat),
+               "totale": str(total), "valuta": tag(body, "Divisa") or "EUR",
+               "tipo_documento": doc_type, "documento_credito": is_credit}
+    return {"supplier": supplier, "invoice": invoice, "rows": rows,
+            "confidence": round(max(0.1, confidence), 2), "warnings": warnings}
+
+
+def parse_xml(path: Path) -> dict:
+    root = ET.parse(path).getroot()
+    supplier_node = root.find(".//{*}CedentePrestatore")
+    company = tag(supplier_node, "Denominazione") or " ".join(filter(None, [tag(supplier_node, "Nome"), tag(supplier_node, "Cognome")]))
+    supplier_warnings: list[str] = []
+    if not company:
+        supplier_warnings.append("Fornitore assente nell'XML: usato il segnaposto «Fornitore da verificare», da correggere.")
+    supplier = {"ragione_sociale": company or "Fornitore da verificare", "partita_iva": tag(supplier_node, "IdCodice"), "codice_fiscale": tag(supplier_node, "CodiceFiscale")}
+    # Un file FatturaPA può contenere più documenti (più Body, testata
+    # condivisa): ognuno è una fattura distinta. La pipeline importa TUTTI
+    # i documenti dichiarati in `documents`; i campi top-level restano il
+    # primo documento per compatibilità con anteprima e chiamanti storici.
+    bodies = root.findall(".//{*}FatturaElettronicaBody") or [root]
+    documents = []
+    for body in bodies:
+        document = _parse_xml_document(body, supplier, supplier_warnings)
+        if supplier_warnings:
+            document["confidence"] = round(max(0.1, document["confidence"] - 0.3), 2)
+        documents.append(document)
+    first = documents[0]
+    warnings = list(first["warnings"])
+    if len(documents) > 1:
+        warnings.append(
+            f"File con {len(documents)} documenti FatturaPA: verranno importati tutti come fatture distinte."
+        )
+    return {"supplier": supplier, "invoice": first["invoice"], "rows": first["rows"],
+            "confidence": first["confidence"], "warnings": warnings,
+            "documents": documents, "document_count": len(documents)}
 
 
 def _parse_invoice_date(text: str) -> str:

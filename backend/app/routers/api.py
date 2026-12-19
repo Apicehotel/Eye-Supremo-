@@ -90,7 +90,13 @@ def suppliers(q: str = "", skip: int = 0, limit: int = Query(50, le=200), db: Se
             Supplier.partita_iva.ilike(term),
             Supplier.id.in_(matching_supplier_ids),
         ))
-    return db.scalars(stmt.order_by(Supplier.ragione_sociale).offset(skip).limit(limit)).all()
+    # Envelope con totale reale dichiarato (stessa shape di
+    # /central/suppliers): prima la risposta era la sola pagina e il
+    # chiamante presentava `limit` (50) come se fosse il totale.
+    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    items = db.scalars(stmt.order_by(Supplier.ragione_sociale).offset(skip).limit(limit)).all()
+    return {"items": [SupplierOut.model_validate(item).model_dump() for item in items],
+            "total": total, "skip": skip, "limit": limit}
 
 
 @router.post("/suppliers", response_model=SupplierOut)
@@ -2460,12 +2466,29 @@ def import_confirm(job_id: int, payload: dict | None = None, force: bool = False
         supplier = db.scalar(select(Supplier).where(Supplier.ragione_sociale == supplier_data["ragione_sociale"]))
     if not supplier:
         supplier = Supplier(**{k:v for k,v in supplier_data.items() if k in {"ragione_sociale","partita_iva","codice_fiscale","indirizzo","email","telefono","note"}}); db.add(supplier); db.flush()
-    invoice_data = preview["invoice"]
-    invoice_payload = InvoiceIn(supplier_id=supplier.id, numero=invoice_data["numero"], data=invoice_data["data"], imponibile=invoice_data["imponibile"], iva=invoice_data["iva"], totale=invoice_data["totale"], valuta=invoice_data.get("valuta", "EUR"), file_originale=job.filename, hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"), rows=preview.get("rows", []))
-    matches = duplicate_candidates(db, job.file_hash, invoice_payload.numero, invoice_payload.data, supplier.id, invoice_payload.totale)
-    if matches and not force: raise HTTPException(409, {"message":"Possibile duplicato","matches":[x.id for x in matches]})
-    invoice = create_invoice(db, invoice_payload); job.status = "completed"; audit(db, "import.completed", f"Importata fattura {invoice.numero}", entity_type="invoice", entity_id=invoice.id); db.commit()
-    return {"ok": True, "invoice_id": invoice.id}
+    # File multi-documento FatturaPA: la preview dichiara tutti i documenti
+    # in `documents` e la conferma li importa tutti come fatture distinte
+    # (le modifiche da payload valgono per il primo, quello in anteprima).
+    documents = preview.get("documents") or [{"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}]
+    if payload:
+        documents[0] = {"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}
+    invoice_payloads = []
+    for document in documents:
+        doc_invoice = document["invoice"]
+        invoice_payloads.append(InvoiceIn(supplier_id=supplier.id, numero=doc_invoice["numero"], data=doc_invoice["data"], imponibile=doc_invoice["imponibile"], iva=doc_invoice["iva"], totale=doc_invoice["totale"], valuta=doc_invoice.get("valuta", "EUR"), file_originale=job.filename, hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"), rows=document.get("rows", [])))
+    if not force:
+        # Duplicati controllati PRIMA di creare qualsiasi fattura.
+        hash_matches = duplicate_candidates(db, file_hash=job.file_hash)
+        if hash_matches: raise HTTPException(409, {"message":"Possibile duplicato","matches":[x.id for x in hash_matches]})
+        for candidate in invoice_payloads:
+            identity_matches = duplicate_candidates(db, numero=candidate.numero, data=candidate.data, supplier_id=supplier.id, totale=candidate.totale)
+            if identity_matches: raise HTTPException(409, {"message":"Possibile duplicato","matches":[x.id for x in identity_matches]})
+    invoice_ids = []
+    for candidate in invoice_payloads:
+        invoice = create_invoice(db, candidate); invoice_ids.append(invoice.id)
+        audit(db, "import.completed", f"Importata fattura {invoice.numero}", entity_type="invoice", entity_id=invoice.id)
+    job.status = "completed"; db.commit()
+    return {"ok": True, "invoice_id": invoice_ids[0], "invoice_ids": invoice_ids, "documents_imported": len(invoice_ids)}
 
 
 @router.get("/search")

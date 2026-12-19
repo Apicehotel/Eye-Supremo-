@@ -179,7 +179,7 @@ export function Invoices() {
       const offset = page * pageSize;
       const local = q.trim()
         ? eyeApi<any>(`/search/live?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}&identity_preview_offset=${previewOffset}`, options)
-        : api<any[]>(`/invoices`, options);
+        : api<any[]>(`/invoices?skip=${offset}&limit=${pageSize}`, options);
       const central = eyeApi<any>(`/central/invoices?q=${encodeURIComponent(q)}&limit=${pageSize}&offset=${offset}&identity_preview_offset=${previewOffset}`, options);
       void Promise.allSettled([local, central]).then(([localResult, centralResult]) => {
         if (!request.current()) return;

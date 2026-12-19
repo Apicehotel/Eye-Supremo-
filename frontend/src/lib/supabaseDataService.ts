@@ -191,7 +191,9 @@ async function eyeRequest(path: string, options?: RequestInit): Promise<Response
     const r = await rpc("eye_central_supplier_detail", { p_supplier_id: supplierId });
     if (!r.ok) return r;
     const data = await r.json();
-    return data?.supplier ? reply(data) : reply({ detail: "Fornitore non trovato" }, 404);
+    // Tetti della RPC dichiarati: max 100 fatture e 30 voci; la UI li
+    // segnala quando l'elenco è al limite, invece di presentarli come totali.
+    return data?.supplier ? reply({ ...data, invoices_limit: 100, invoices_at_limit: (data.invoices || []).length >= 100, categories_limit: 30, categories_at_limit: (data.categories || []).length >= 30 }) : reply({ detail: "Fornitore non trovato" }, 404);
   }
   const productName = detail("/central/products/");
   if (productName) {
@@ -315,16 +317,7 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
           typeof item?.purchases !== "number")) {
       return reply({ detail: "Classifica prodotti non disponibile o incoerente" }, 502);
     }
-    // Filtro tipo voce centrale (migrazione 20261219120000): se la RPC lo
-    // dichiara, lo si propaga alla Home che lo mostra come classificazione
-    // calcolata sul centrale; se assente (RPC precedente) resta null e la
-    // Home non dichiara nessun filtro.
-    const etf = (data as any)?.entry_type_filter;
-    const entryTypeFilter = etf && typeof etf === 'object' &&
-      etf.enabled === true && etf.basis === 'central_calculated' &&
-      typeof etf.excluded_total === 'number' && etf.excluded_total >= 0
-      ? etf : null;
-    return reply({ items, total, ranked, limit, entry_type_filter: entryTypeFilter });
+    return reply({ items, total, ranked, limit });
   }
   if (route === "/products") {
     const rawLimit = Number(url.searchParams.get("limit"));

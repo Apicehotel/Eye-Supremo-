@@ -185,69 +185,98 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
         supplier = Supplier(**{k: v for k, v in supplier_data.items() if k in {"ragione_sociale", "partita_iva", "codice_fiscale", "indirizzo", "email", "telefono", "note"}})
         db.add(supplier)
         db.flush()
-    invoice_data = preview["invoice"]
-    invoice_payload = InvoiceIn(supplier_id=supplier.id, numero=invoice_data["numero"], data=invoice_data["data"], imponibile=invoice_data["imponibile"], iva=invoice_data["iva"], totale=invoice_data["totale"], valuta=invoice_data.get("valuta", "EUR"), file_originale=job.filename, hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"), rows=preview.get("rows", []))
-    matches = duplicate_candidates(db, job.file_hash, invoice_payload.numero, invoice_payload.data, supplier.id, invoice_payload.totale)
-    if matches and not force:
-        raise HTTPException(409, {"message": "Possibile duplicato", "matches": [x.id for x in matches]})
-    invoice = create_invoice(db, invoice_payload)
-    invoice = db.scalar(select(Invoice).options(selectinload(Invoice.rows)).where(Invoice.id == invoice.id))
-    ensure_invoice_metadata(db, invoice, None)
-    apply_row_policies(db, invoice)
-    job.status = "completed"
-    db.commit()
-    invoice = db.scalar(select(Invoice).options(selectinload(Invoice.rows).selectinload(InvoiceRow.policy)).where(Invoice.id == invoice.id))
-    alerts = create_price_alerts(db, invoice)
-    audit(db, "import.completed", f"Importata fattura {invoice.numero} nell'archivio centrale Apice", entity_type="invoice", entity_id=invoice.id)
-    db.commit()
-    identity_mode = get_product_identity_mode(db)
-    row_identities = load_row_identities(db, [r.id for r in invoice.rows])
-    central_rows = []
-    # Ordine deterministico per id locale: lo stesso usato da
-    # row_assertion_payload per row_index/row_key.
-    for row_index, r in enumerate(sorted(invoice.rows, key=lambda item: item.id)):
-        match, product = row_identities.get(r.id, (None, None))
-        central_rows.append({
-            # C6: chiave stabile della riga centrale, stessa formula
-            # dell'asserzione riga (source_hash:posizione per id locale).
-            # Questo è l'unico punto di import XML (amministrazione):
-            # gli altri PC non producono righe né asserzioni proprie.
-            "row_key": f"{job.file_hash}:{row_index}",
-            "row_index": row_index,
-            "descrizione_originale": r.descrizione_originale,
-            "descrizione_normalizzata": r.descrizione_normalizzata,
-            "quantita": str(r.quantita),
-            "unita_originale": r.unita_originale,
-            "unita_normalizzata": r.unita_normalizzata,
-            "prezzo_unitario": str(r.prezzo_unitario),
-            "totale_riga": str(r.totale_riga),
-            "aliquota_iva": str(r.aliquota_iva) if r.aliquota_iva is not None else None,
-            "prezzo_normalizzato": str(r.prezzo_normalizzato) if r.prezzo_normalizzato is not None else None,
-            "confidence": float(r.confidence),
-            "codice_articolo_fornitore": r.codice_articolo_fornitore,
-            "codice_articolo_normalizzato": r.codice_articolo_normalizzato,
-            # Contratto product-identity-v1: da C6 il gateway valida il
-            # contratto fail-closed e persiste UUID/stato sulle colonne
-            # identità della riga centrale (solo identità applicata
-            # affidabile in `on` e prodotto presente nel registro
-            # centrale); in caso contrario la riga resta senza identità
-            # affidabile e l'asserzione viaggia come evento separato.
-            "product_identity": central_identity_contract(
-                mode=identity_mode, row=r, match=match, product=product, supplier=supplier
-            ),
-        })
-    # Destinazione dall'InvoiceMeta locale: all'import e' in genere non
-    # ancora assegnata (None) e viene scelta dopo da /invoice-destinations;
-    # a ogni (re-)upsert il valore corrente viene inviato e il gateway
-    # aggiorna la riga centrale esistente (on conflict su source_hash).
-    destination_hotel = (
-        invoice.meta.hotel.code
-        if invoice.meta is not None and invoice.meta.hotel is not None
-        else None
-    )
-    central = await central_invoice_upsert(source_hash=job.file_hash, source_filename=job.filename,
-        supplier={"ragione_sociale": supplier.ragione_sociale, "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale},
-        invoice={"numero": invoice.numero, "data": invoice.data.isoformat(), "imponibile": str(invoice.imponibile), "iva": str(invoice.iva), "totale": str(invoice.totale), "valuta": invoice.valuta},
-        rows=central_rows,
-        destination_hotel=destination_hotel)
-    return {"ok": True, "invoice_id": invoice.id, "alerts_created": len(alerts), "central_sync": central}
+    # Un file può contenere più documenti FatturaPA (più Body, testata
+    # condivisa): la preview li dichiara in `documents` e la conferma li
+    # importa TUTTI come fatture distinte. Preview senza `documents`
+    # (PDF/TXT/legacy) = un solo documento dai campi top-level. Le
+    # modifiche da payload valgono per il primo documento (quello in
+    # anteprima). source_hash centrale: il primo documento usa l'hash del
+    # file (comportamento storico), i successivi un suffisso `#docN`,
+    # così gli upsert centrali non si sovrascrivono e le row_key restano
+    # uniche (stessa formula source_hash:posizione).
+    documents = preview.get("documents") or [
+        {"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}
+    ]
+    if payload:
+        documents[0] = {"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}
+    invoice_payloads = []
+    for document in documents:
+        doc_invoice = document["invoice"]
+        invoice_payloads.append(InvoiceIn(supplier_id=supplier.id, numero=doc_invoice["numero"], data=doc_invoice["data"], imponibile=doc_invoice["imponibile"], iva=doc_invoice["iva"], totale=doc_invoice["totale"], valuta=doc_invoice.get("valuta", "EUR"), file_originale=job.filename, hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"), rows=document.get("rows", [])))
+    if not force:
+        # Controlli duplicato PRIMA di creare qualsiasi fattura: hash del
+        # file già importato oppure identità (numero/data/fornitore/
+        # totale) di un documento già presente in archivio.
+        hash_matches = duplicate_candidates(db, file_hash=job.file_hash)
+        if hash_matches:
+            raise HTTPException(409, {"message": "Possibile duplicato", "matches": [x.id for x in hash_matches]})
+        for candidate in invoice_payloads:
+            identity_matches = duplicate_candidates(db, numero=candidate.numero, data=candidate.data, supplier_id=supplier.id, totale=candidate.totale)
+            if identity_matches:
+                raise HTTPException(409, {"message": "Possibile duplicato", "matches": [x.id for x in identity_matches]})
+    results = []
+    for doc_index, invoice_payload in enumerate(invoice_payloads):
+        doc_source_hash = job.file_hash if doc_index == 0 else f"{job.file_hash}#doc{doc_index + 1}"
+        invoice = create_invoice(db, invoice_payload)
+        invoice = db.scalar(select(Invoice).options(selectinload(Invoice.rows)).where(Invoice.id == invoice.id))
+        ensure_invoice_metadata(db, invoice, None)
+        apply_row_policies(db, invoice)
+        job.status = "completed"
+        db.commit()
+        invoice = db.scalar(select(Invoice).options(selectinload(Invoice.rows).selectinload(InvoiceRow.policy)).where(Invoice.id == invoice.id))
+        alerts = create_price_alerts(db, invoice)
+        audit(db, "import.completed", f"Importata fattura {invoice.numero} nell'archivio centrale Apice", entity_type="invoice", entity_id=invoice.id)
+        db.commit()
+        identity_mode = get_product_identity_mode(db)
+        row_identities = load_row_identities(db, [r.id for r in invoice.rows])
+        central_rows = []
+        # Ordine deterministico per id locale: lo stesso usato da
+        # row_assertion_payload per row_index/row_key.
+        for row_index, r in enumerate(sorted(invoice.rows, key=lambda item: item.id)):
+            match, product = row_identities.get(r.id, (None, None))
+            central_rows.append({
+                # C6: chiave stabile della riga centrale, stessa formula
+                # dell'asserzione riga (source_hash:posizione per id locale).
+                # Questo è l'unico punto di import XML (amministrazione):
+                # gli altri PC non producono righe né asserzioni proprie.
+                "row_key": f"{doc_source_hash}:{row_index}",
+                "row_index": row_index,
+                "descrizione_originale": r.descrizione_originale,
+                "descrizione_normalizzata": r.descrizione_normalizzata,
+                "quantita": str(r.quantita),
+                "unita_originale": r.unita_originale,
+                "unita_normalizzata": r.unita_normalizzata,
+                "prezzo_unitario": str(r.prezzo_unitario),
+                "totale_riga": str(r.totale_riga),
+                "aliquota_iva": str(r.aliquota_iva) if r.aliquota_iva is not None else None,
+                "prezzo_normalizzato": str(r.prezzo_normalizzato) if r.prezzo_normalizzato is not None else None,
+                "confidence": float(r.confidence),
+                "codice_articolo_fornitore": r.codice_articolo_fornitore,
+                "codice_articolo_normalizzato": r.codice_articolo_normalizzato,
+                # Contratto product-identity-v1: da C6 il gateway valida il
+                # contratto fail-closed e persiste UUID/stato sulle colonne
+                # identità della riga centrale (solo identità applicata
+                # affidabile in `on` e prodotto presente nel registro
+                # centrale); in caso contrario la riga resta senza identità
+                # affidabile e l'asserzione viaggia come evento separato.
+                "product_identity": central_identity_contract(
+                    mode=identity_mode, row=r, match=match, product=product, supplier=supplier
+                ),
+            })
+        # Destinazione dall'InvoiceMeta locale: all'import e' in genere non
+        # ancora assegnata (None) e viene scelta dopo da /invoice-destinations;
+        # a ogni (re-)upsert il valore corrente viene inviato e il gateway
+        # aggiorna la riga centrale esistente (on conflict su source_hash).
+        destination_hotel = (
+            invoice.meta.hotel.code
+            if invoice.meta is not None and invoice.meta.hotel is not None
+            else None
+        )
+        central = await central_invoice_upsert(source_hash=doc_source_hash, source_filename=job.filename,
+            supplier={"ragione_sociale": supplier.ragione_sociale, "partita_iva": supplier.partita_iva, "codice_fiscale": supplier.codice_fiscale},
+            invoice={"numero": invoice.numero, "data": invoice.data.isoformat(), "imponibile": str(invoice.imponibile), "iva": str(invoice.iva), "totale": str(invoice.totale), "valuta": invoice.valuta},
+            rows=central_rows,
+            destination_hotel=destination_hotel)
+        results.append({"invoice_id": invoice.id, "alerts_created": len(alerts), "central_sync": central})
+    first = results[0]
+    return {"ok": True, "invoice_id": first["invoice_id"], "invoice_ids": [r["invoice_id"] for r in results], "documents_imported": len(results), "alerts_created": sum(r["alerts_created"] for r in results), "central_sync": first["central_sync"]}
