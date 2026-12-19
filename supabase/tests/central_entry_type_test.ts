@@ -402,7 +402,14 @@ Deno.test({
           id text, canonical_name text primary key,
           category text, brand text, purchases bigint not null default 0,
           min_price numeric(14,4), avg_price numeric(14,4), max_price numeric(14,4),
-          price_unit text, updated_at timestamptz not null default now());`);
+          price_unit text, updated_at timestamptz not null default now());
+        -- Nella suite condivisa la tabella puo' gia' esistere creata dai
+        -- test precedenti (catalogo C7 / top purchases) SENZA la colonna
+        -- id: la shape reale di produzione ce l'ha (eye_refresh_product_
+        -- catalog la inserisce come md5(canonical_name) e la RPC product
+        -- page la seleziona), quindi va aggiunta in modo ripetibile.
+        alter table eye_supremo.eye_central_product_catalog
+          add column if not exists id text;`);
       await sql.unsafe(`
         create or replace function eye_supremo.eye_credentials_valid(p_username text, p_credential text)
         returns boolean language plpgsql stable security invoker set search_path='' as $$
