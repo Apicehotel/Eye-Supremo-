@@ -2236,6 +2236,11 @@ export function shapeOnlineCatalogPage(data: any, options: { limit: unknown; ski
     pagination_capped: paginationCapped,
     max_reachable: paginationCapped ? ONLINE_CATALOG_FETCH_CAP : null,
     metadata_incoherent: metadataIncoherent || undefined,
+    // Filtro tipo voce calcolato sul centrale (migrazione
+    // 20261219120000): propagato cosi' com'e' dichiarato dalla RPC, o
+    // null quando la RPC centrale e' precedente e non lo dichiara.
+    entry_type_filter: (data?.entry_type_filter && typeof data.entry_type_filter === "object")
+      ? data.entry_type_filter : null,
   };
 }
 

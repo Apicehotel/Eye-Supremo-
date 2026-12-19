@@ -315,7 +315,16 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
           typeof item?.purchases !== "number")) {
       return reply({ detail: "Classifica prodotti non disponibile o incoerente" }, 502);
     }
-    return reply({ items, total, ranked, limit });
+    // Filtro tipo voce centrale (migrazione 20261219120000): se la RPC lo
+    // dichiara, lo si propaga alla Home che lo mostra come classificazione
+    // calcolata sul centrale; se assente (RPC precedente) resta null e la
+    // Home non dichiara nessun filtro.
+    const etf = (data as any)?.entry_type_filter;
+    const entryTypeFilter = etf && typeof etf === 'object' &&
+      etf.enabled === true && etf.basis === 'central_calculated' &&
+      typeof etf.excluded_total === 'number' && etf.excluded_total >= 0
+      ? etf : null;
+    return reply({ items, total, ranked, limit, entry_type_filter: entryTypeFilter });
   }
   if (route === "/products") {
     const rawLimit = Number(url.searchParams.get("limit"));

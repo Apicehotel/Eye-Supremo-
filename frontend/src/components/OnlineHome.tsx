@@ -3,14 +3,14 @@ import {Building2, FileText, MessageSquareText, Package, Star, TrendingDown, Tro
 import {api, euro, eyeApi} from '../lib/api';
 import {normalizedReviewRating} from '../lib/reviewRating';
 import {homeTiles, type HomeIconName} from '../lib/homeTiles';
-import {hotelSpendRanking, topProductsByPurchases, type HotelSpendSummary, type TopProduct} from '../lib/homeRankings';
+import {entryTypeFilterSummary, hotelSpendRanking, topProductsByPurchases, type EntryTypeFilterLike, type HotelSpendSummary, type TopProduct} from '../lib/homeRankings';
 import type {Page} from './Shell';
 
 type Listing = {total?: number; count?: number; items?: unknown[]};
 type CatalogPage = {central_total?: number | null; items?: {nome_canonico?: unknown; purchases?: unknown}[]};
-type TopPurchasesPage = {items?: {nome_canonico?: unknown; purchases?: unknown}[]; total?: number | null; ranked?: number | null};
+type TopPurchasesPage = {items?: {nome_canonico?: unknown; purchases?: unknown}[]; total?: number | null; ranked?: number | null; entry_type_filter?: EntryTypeFilterLike | null};
 type TopState =
-  | {status: 'ready'; products: TopProduct[]; catalogTotal: number | null; ranked: number | null}
+  | {status: 'ready'; products: TopProduct[]; catalogTotal: number | null; ranked: number | null; entryTypeSummary: string | null}
   | {status: 'unavailable'};
 type InvoicePage = {total?: number; items?: {total?: unknown; destination_hotel?: unknown}[]};
 // Tetto dichiarato della scansione fatture per la spesa per hotel: pagine
@@ -56,7 +56,7 @@ export function OnlineHome({area, go, openReviews}: {area: 'invoices' | 'reviews
       api<TopPurchasesPage>('/products/top-purchases?limit=5')
         .then(r => {
           const items = Array.isArray(r?.items) ? r.items : [];
-          if (alive) setTop({status: 'ready', products: topProductsByPurchases(items, 5), catalogTotal: typeof r?.total === 'number' ? r.total : null, ranked: typeof r?.ranked === 'number' ? r.ranked : null});
+          if (alive) setTop({status: 'ready', products: topProductsByPurchases(items, 5), catalogTotal: typeof r?.total === 'number' ? r.total : null, ranked: typeof r?.ranked === 'number' ? r.ranked : null, entryTypeSummary: entryTypeFilterSummary(r?.entry_type_filter)});
         })
         .catch(() => { if (alive) setTop({status: 'unavailable'}); });
       // Spesa per hotel: pagine gateway complete fino al totale dichiarato
@@ -123,7 +123,8 @@ export function OnlineHome({area, go, openReviews}: {area: 'invoices' | 'reviews
         {top === null ? <p className="home-section-note">Caricamento…</p>
           : top.status === 'unavailable' ? <p className="home-section-note">La classifica completa non è ancora attiva sul centrale: verrà mostrata appena la nuova funzione centrale sarà applicata. Nessuna classifica parziale viene presentata come completa.</p>
           : top.products.length === 0 ? <p className="home-section-note">Nessun dato di acquisto disponibile nella versione online.</p>
-          : <ol className="home-rank">
+          : <>{top.entryTypeSummary ? <p className="home-section-note">{top.entryTypeSummary}</p> : null}
+            <ol className="home-rank">
               {top.products.map((p, i) => <li key={p.name}>
                 <button type="button" className="home-rank-row" onClick={() => go('products')}>
                   <span className="home-rank-pos">{i + 1}</span>
@@ -131,7 +132,7 @@ export function OnlineHome({area, go, openReviews}: {area: 'invoices' | 'reviews
                   <strong>{fmt(p.purchases)} acquisti</strong>
                 </button>
               </li>)}
-            </ol>}
+            </ol></>}
       </section>
       <section className="home-section" aria-label="Spesa per hotel">
         <header className="home-section-head">
