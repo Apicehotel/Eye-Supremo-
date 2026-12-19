@@ -62,14 +62,22 @@ async function loadReviews(): Promise<reviewsEngine.Processed | Response> {
   if (!reviewsCache) {
     reviewsCache = (async () => {
       const all: reviewsEngine.CentralReview[] = [];
+      let centralTotal = 0;
+      // Limite di lettura dichiarato: al massimo 20.000 recensioni per sessione.
+      // Se il centrale ne ha di più, le statistiche lo dichiarano (`truncated`)
+      // invece di perdere in silenzio le più vecchie.
       for (let offset = 0; offset < 20000; offset += 500) {
         const r = await rpc("eye_central_review_page", { p_offset: offset, p_limit: 500, p_since: null });
         if (!r.ok) throw r;
         const data = await r.json();
+        centralTotal = Number(data.total ?? 0);
         all.push(...(data.items || []));
-        if (!(data.items || []).length || all.length >= Number(data.total ?? 0)) break;
+        if (!(data.items || []).length || all.length >= centralTotal) break;
       }
-      return reviewsEngine.process(all);
+      const processed = reviewsEngine.process(all);
+      processed.stats.truncated = centralTotal > all.length ? 1 : 0;
+      if (centralTotal) processed.stats.central_total = centralTotal;
+      return processed;
     })();
   }
   try { return await reviewsCache; } catch (e) { reviewsCache = null; return e instanceof Response ? e : reply({ detail: "Recensioni non disponibili" }, 503); }
@@ -91,7 +99,7 @@ async function reviewsRequest(route: string, url: URL): Promise<Response> {
     if (!hotel) return reply(loaded.stats);
     const raw = reviewsEngine.forHotel(loaded.all, hotel);
     const valid = reviewsEngine.forHotel(loaded.valid, hotel);
-    return reply({ raw: raw.length, expanded: raw.length, normalized: valid.length, valid: valid.length, excluded: raw.filter((r) => !r.valid).length, valid_votes: valid.filter((r) => r.rating !== null).length, without_room: valid.filter((r) => !r.room).length, without_rating: valid.filter((r) => r.rating === null).length, duplicates: raw.filter((r) => r.valid).length - valid.length });
+    return reply({ raw: raw.length, expanded: raw.length, normalized: valid.length, valid: valid.length, excluded: raw.filter((r) => !r.valid).length, valid_votes: valid.filter((r) => r.rating !== null).length, without_room: valid.filter((r) => !r.room).length, without_rating: valid.filter((r) => r.rating === null).length, duplicates: raw.filter((r) => r.valid).length - valid.length, truncated: loaded.stats.truncated || 0, central_total: loaded.stats.central_total || raw.length });
   }
   if (route === "/rankings") return reply(reviewsEngine.rankings(scoped, Number(url.searchParams.get("limit")) || 5));
   if (route === "/rankings/timeline") return reply({ rooms: reviewsEngine.roomTimeline(scoped) });
@@ -317,7 +325,16 @@ async function coreRequest(path: string, options?: RequestInit): Promise<Respons
           typeof item?.purchases !== "number")) {
       return reply({ detail: "Classifica prodotti non disponibile o incoerente" }, 502);
     }
-    return reply({ items, total, ranked, limit });
+    // Filtro tipo voce centrale (migrazione 20261219120000): se la RPC lo
+    // dichiara, lo si propaga alla Home che lo mostra come classificazione
+    // calcolata sul centrale; se assente (RPC precedente) resta null e la
+    // Home non dichiara nessun filtro.
+    const etf = (data as any)?.entry_type_filter;
+    const entryTypeFilter = etf && typeof etf === 'object' &&
+      etf.enabled === true && etf.basis === 'central_calculated' &&
+      typeof etf.excluded_total === 'number' && etf.excluded_total >= 0
+      ? etf : null;
+    return reply({ items, total, ranked, limit, entry_type_filter: entryTypeFilter });
   }
   if (route === "/products") {
     const rawLimit = Number(url.searchParams.get("limit"));

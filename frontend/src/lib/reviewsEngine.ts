@@ -2,6 +2,8 @@
 // (review_importers.py: pulizia/identita'; eye_services.py: classificazione, ranking, andamento camere).
 // Le recensioni centrali sono poche migliaia: si scaricano una volta per sessione e si calcola nel browser.
 import { CATEGORY_KEYWORDS, HOTELS, NEGATIONS, NEGATION_WINDOW, NEGATIVE_WORDS, POSITIVE_WORDS } from "./reviewLexicon.ts";
+import { isPlausibleRoomCode } from "./roomAverages.ts";
+import { normalizedReviewRating } from "./reviewRating.ts";
 
 export type CentralReview = {
   sync_uuid: string; hotel_code: string; review_date: string; source: string | null;
@@ -72,9 +74,11 @@ export function normalizedRating(value: unknown, source: string | null | undefin
   const scale = SCALES[normalizedSource(source) || ""] ?? 10;
   return Number.isFinite(n) && n >= 0 && n <= scale ? n : null;
 }
+// Criterio unico di plausibilità camera (`isPlausibleRoomCode`, roomAverages.ts):
+// 3–4 cifre con eventuale lettera finale; il resto è «senza camera».
 const validRoom = (code: string | null | undefined) => {
   const v = (code || "").trim();
-  return /^\d{1,4}[A-Za-z]?$/.test(v) ? v : null;
+  return isPlausibleRoomCode(v) ? v : null;
 };
 
 // ---- voti per categoria nei digest (extract_category_scores) ----
@@ -193,6 +197,12 @@ export function process(raw: CentralReview[]): Processed {
 export const forHotel = (items: ReviewPayload[], hotelCode?: string | null) => (hotelCode ? items.filter((r) => r.hotel_code === hotelCode) : items);
 
 // ---- ranking (review_rankings) ----
+// Formula unica del ranking camere (identica nel backend `review_rankings`):
+// rating = media dei voti NORMALIZZATI /10 (Google/TripAdvisor ×2, Booking
+// invariato, via `normalizedReviewRating`) delle recensioni con voto;
+// score = rating × (0,6 + 0,4 × min(1, recensioni/10)). Nessun sentiment.
+// Le camere senza nemmeno un voto NON entrano nel ranking (rating assente):
+// restano conteggiate nelle recensioni e nelle statistiche, non sono «0/10».
 export function rankings(items: ReviewPayload[], limit = 5) {
   const rooms = new Map<string, { room: string; hotel: string; n: number; sum: number; rated: number }>();
   for (const r of items) {
@@ -200,11 +210,12 @@ export function rankings(items: ReviewPayload[], limit = 5) {
     const key = `${r.hotel_code}|${r.room}`;
     const it = rooms.get(key) || { room: r.room, hotel: r.hotel, n: 0, sum: 0, rated: 0 };
     it.n++;
-    if (r.rating !== null) { it.sum += r.rating; it.rated++; }
+    const normalized = normalizedReviewRating(r);
+    if (normalized !== null) { it.sum += normalized; it.rated++; }
     rooms.set(key, it);
   }
-  const scoredRooms = [...rooms.values()].map((x) => {
-    const rating = x.rated ? x.sum / x.rated : 0;
+  const scoredRooms = [...rooms.values()].filter((x) => x.rated > 0).map((x) => {
+    const rating = x.sum / x.rated;
     const confidence = Math.min(1, x.n / 10);
     return { room: x.room, hotel: x.hotel, reviews: x.n, rating: Math.round(rating * 100) / 100, score: Math.round(rating * (0.6 + 0.4 * confidence) * 1000) / 1000 };
   }).sort((a, b) => b.score - a.score);

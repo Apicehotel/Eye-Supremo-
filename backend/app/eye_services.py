@@ -254,19 +254,61 @@ def add_review(db: Session, *, hotel_id: int, text: str, review_date: date, rati
     return review
 
 
+PLAUSIBLE_ROOM_CODE = re.compile(r"\d{3,4}[A-Za-z]?")
+
+
+def is_plausible_room_code(code: str | None) -> bool:
+    """Criterio unico di plausibilità del codice camera (ranking, medie, timeline).
+
+    Le camere degli hotel Apice sono 3–4 cifre con eventuale lettera finale
+    (es. 325, 1108A). Codici di 1–2 cifre sono quasi sempre voti letti per
+    errore dai digest («Vista dalla camera 10») e i codici non numerici sono
+    parole, non camere: entrambi trattati come «senza camera». Specchio di
+    `isPlausibleRoomCode` in `frontend/src/lib/roomAverages.ts`.
+    """
+    return bool(PLAUSIBLE_ROOM_CODE.fullmatch((code or "").strip()))
+
+
+def normalized_review_rating(rating, source: str | None) -> float | None:
+    """Voto riportato sulla scala /10: Google e TripAdvisor (scala /5) valgono ×2,
+    Booking e le altre fonti sono già /10. Specchio di `normalizedReviewRating`
+    in `frontend/src/lib/reviewRating.ts`."""
+    if rating is None:
+        return None
+    scale = 2 if (source or "").strip().casefold() in {"google", "tripadvisor"} else 1
+    return float(rating) * scale
+
+
 def review_rankings(db: Session, hotel_id: int | None = None, limit: int = 5) -> dict:
+    # Formula unica del ranking camere (identica nel motore web `rankings`):
+    # rating = media dei voti normalizzati /10 delle recensioni con voto;
+    # score = rating × (0,6 + 0,4 × min(1, recensioni/10)).
+    # Nessun termine di sentiment: il `sentiment_score` non entra nel ranking.
+    # Le camere senza nemmeno un voto NON entrano nel ranking (rating assente,
+    # dichiarato `rating: None`): restano conteggiate nelle recensioni.
     room_rows = db.execute(
-        select(Room.code, Hotel.name, func.count(Review.id), func.avg(Review.rating), func.avg(Review.sentiment_score))
+        select(Room.code, Hotel.name, Review.rating, Review.source)
         .select_from(Review).join(Hotel, Review.hotel_id == Hotel.id).join(Room, Review.room_id == Room.id)
         .where(*( [Review.hotel_id == hotel_id] if hotel_id else [] ))
-        .group_by(Room.id, Room.code, Hotel.name)
     ).all()
+    rooms: dict[tuple[str, str], dict] = {}
+    for code, hotel, raw_rating, source in room_rows:
+        if not is_plausible_room_code(code):
+            continue
+        entry = rooms.setdefault((hotel, code.strip()), {"room": code.strip(), "hotel": hotel, "n": 0, "rated": 0, "sum": 0.0})
+        entry["n"] += 1
+        normalized = normalized_review_rating(raw_rating, source)
+        if normalized is not None:
+            entry["rated"] += 1
+            entry["sum"] += normalized
     scored_rooms = []
-    for code, hotel, count, avg_rating, sentiment in room_rows:
-        rating = float(avg_rating or 0)
-        confidence = min(1.0, (count or 0) / 10)
-        score = rating * (0.6 + 0.4 * confidence) + float(sentiment or 0) * .5
-        scored_rooms.append({"room": code, "hotel": hotel, "reviews": count, "rating": round(rating, 2), "score": round(score, 3)})
+    for entry in rooms.values():
+        if not entry["rated"]:
+            continue
+        rating = entry["sum"] / entry["rated"]
+        confidence = min(1.0, entry["n"] / 10)
+        score = rating * (0.6 + 0.4 * confidence)
+        scored_rooms.append({"room": entry["room"], "hotel": entry["hotel"], "reviews": entry["n"], "rating": round(rating, 2), "score": round(score, 3)})
     scored_rooms.sort(key=lambda x: x["score"], reverse=True)
 
     service_rows = db.execute(
