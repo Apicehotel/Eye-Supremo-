@@ -20,7 +20,7 @@ from ..review_sheet_sync import sync_review_defects
 from ..review_sync import review_sync_summary, set_review_state
 from ..database import SessionLocal, get_db
 from ..eye_services import (
-    add_review, ensure_invoice_metadata,
+    add_review, ensure_invoice_metadata, is_plausible_room_code,
     review_rankings, room_rating_timeline, seed_eye_supremo, classify_review_text,
 )
 from ..models import (
@@ -50,9 +50,12 @@ router = APIRouter(prefix="/api/eye", tags=["Eye Supremo"])
 
 
 def _valid_room(code: str | None) -> str | None:
-    """Un numero camera è fatto di cifre (es. 325, 4407, 1108A): parole come «pulita» o «super» non lo sono."""
+    """Criterio unico di plausibilità camera (`is_plausible_room_code`): 3–4 cifre
+    con eventuale lettera finale (es. 325, 4407, 1108A). Parole come «pulita» o
+    «super» e codici di 1–2 cifre (voti letti per errore) non sono camere:
+    la recensione risulta senza camera, come nel motore web."""
     value = (code or "").strip()
-    return value if re.fullmatch(r"\d{1,4}[A-Za-z]?", value) else None
+    return value if is_plausible_room_code(value) else None
 
 
 def _review_payload(review: Review, *, review_id=None, text: str | None = None, date_value: str | None = None,
