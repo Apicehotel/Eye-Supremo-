@@ -36,9 +36,11 @@ Deno.test({
         create table if not exists eye_supremo.eye_central_users(
           username text primary key, pin_hash text not null, role text not null,
           active boolean not null default true);
-        -- Shape reale del catalogo centrale (niente colonna id: la
-        -- chiave e' canonical_name); nella suite condivisa la tabella
-        -- esiste gia' con queste colonne dai test catalogo precedenti.
+        -- Shape del catalogo centrale usata da questa RPC (la chiave e'
+        -- canonical_name); la tabella reale di produzione ha anche la
+        -- colonna id text (md5 del nome, da eye_refresh_product_catalog),
+        -- che questa RPC non usa. Nella suite condivisa la tabella puo'
+        -- esistere gia' con queste colonne dai test precedenti.
         create table if not exists eye_supremo.eye_central_product_catalog(
           canonical_name text primary key,
           category text, brand text, purchases bigint not null default 0,

@@ -11,6 +11,7 @@ import "./identity_sync_rows_test.ts";
 import "./identity_sync_catalog_test.ts";
 import "./identity_sync_catalog_view_shape_test.ts";
 import "./product_top_purchases_test.ts";
+import "./central_entry_type_test.ts";
 import postgres from "npm:postgres@3.4.7";
 import bcrypt from "npm:bcryptjs@2.4.3";
 

@@ -21,6 +21,46 @@
 //   in quel caso la UI mostra il totale non attribuito invece di una
 //   classifica inventata.
 
+// Filtro «tipo voce» calcolato sul centrale (contratto centrale,
+// migrazione 20261219120000): le RPC catalogo e Top acquisti escludono
+// dalle superfici prodotto i nomi la cui classe calcolata non e'
+// `prodotto` e dichiarano gli esclusi. La UI deve dichiarare che e' una
+// classificazione CALCOLATA sul centrale (stesse regole deterministiche
+// v3 del classificatore locale), NON le decisioni locali dei PC.
+export type EntryTypeFilterLike = {
+  enabled?: unknown;
+  basis?: unknown;
+  pattern_version?: unknown;
+  excluded_total?: unknown;
+  excluded_by_type?: unknown;
+};
+
+const ENTRY_TYPE_LABELS: Record<string, string> = {
+  utenza: 'utenze',
+  servizio: 'servizi',
+  fiscale: 'voci fiscali',
+  spesa_accessoria: 'spese accessorie',
+  dubbio: 'voci dubbie',
+};
+
+/** Testo dichiarativo del filtro tipo voce centrale, o null se assente/non attivo. */
+export function entryTypeFilterSummary(filter: EntryTypeFilterLike | null | undefined): string | null {
+  if (!filter || typeof filter !== 'object') return null;
+  if (filter.enabled !== true || filter.basis !== 'central_calculated') return null;
+  const excluded = finiteNumber(filter.excluded_total);
+  if (excluded === null || excluded < 0) return null;
+  const version = typeof filter.pattern_version === 'string' && filter.pattern_version
+    ? filter.pattern_version : 'entry-type-patterns-v3';
+  const byType = filter.excluded_by_type && typeof filter.excluded_by_type === 'object'
+    ? (filter.excluded_by_type as Record<string, unknown>) : {};
+  const parts = Object.keys(ENTRY_TYPE_LABELS)
+    .map(key => ({label: ENTRY_TYPE_LABELS[key], n: finiteNumber(byType[key])}))
+    .filter(x => x.n !== null && x.n > 0)
+    .map(x => `${x.label}: ${x.n}`);
+  const detail = parts.length ? ` (${parts.join(', ')})` : '';
+  return `Classificazione calcolata sul centrale (${version}): ${excluded} voci non-prodotto escluse da questa superficie${detail}. Non sono le decisioni locali dei PC: le voci restano visibili nella scheda fornitore e nel dettaglio.`;
+}
+
 export type CatalogItemLike = {
   nome_canonico?: unknown;
   canonical_name?: unknown;

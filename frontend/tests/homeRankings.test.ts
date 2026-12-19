@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {hotelSpendRanking, topProductsByPurchases} from '../src/lib/homeRankings.ts';
+import {entryTypeFilterSummary, hotelSpendRanking, topProductsByPurchases} from '../src/lib/homeRankings.ts';
 
 test('top 5 prodotti: ordina per acquisti (righe fattura) decrescenti, pari merito per nome', () => {
   const items = [
@@ -101,4 +101,28 @@ test('home: la top 5 usa la rotta core /products/top-purchases verso la RPC dedi
   const service = readFileSync(new URL('../src/lib/supabaseDataService.ts', import.meta.url), 'utf8');
   assert.match(service, /route === "\/products\/top-purchases"/);
   assert.match(service, /rpc\("eye_central_product_top_purchases", \{ p_limit: limit \}\)/);
+});
+
+test('filtro tipo voce centrale: riassunto dichiarativo con esclusi per classe', () => {
+  const summary = entryTypeFilterSummary({
+    enabled: true, basis: 'central_calculated', pattern_version: 'entry-type-patterns-v3',
+    excluded_total: 4, excluded_by_type: {fiscale: 1, utenza: 2, spesa_accessoria: 1, prodotto: 9},
+  });
+  assert.ok(summary);
+  assert.match(summary!, /Classificazione calcolata sul centrale \(entry-type-patterns-v3\)/);
+  assert.match(summary!, /4 voci non-prodotto escluse/);
+  assert.match(summary!, /voci fiscali: 1/);
+  assert.match(summary!, /utenze: 2/);
+  assert.match(summary!, /spese accessorie: 1/);
+  assert.doesNotMatch(summary!, /prodotto: 9/);
+  assert.match(summary!, /Non sono le decisioni locali dei PC/);
+});
+
+test('filtro tipo voce centrale: assente, disattivo o di altra basis = nessun riassunto', () => {
+  assert.equal(entryTypeFilterSummary(null), null);
+  assert.equal(entryTypeFilterSummary(undefined), null);
+  assert.equal(entryTypeFilterSummary({enabled: false, basis: 'central_calculated', excluded_total: 3}), null);
+  assert.equal(entryTypeFilterSummary({enabled: true, basis: 'local_decisions', excluded_total: 3}), null);
+  assert.equal(entryTypeFilterSummary({enabled: true, basis: 'central_calculated', excluded_total: -1}), null);
+  assert.equal(entryTypeFilterSummary({enabled: true, basis: 'central_calculated'}), null);
 });
