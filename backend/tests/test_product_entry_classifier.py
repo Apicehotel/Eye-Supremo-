@@ -119,6 +119,60 @@ def test_ancillary_expense_entries(name):
 @pytest.mark.parametrize(
     "name",
     [
+        # Voci autonome di rettifica del prezzo (pattern v3): sono valori
+        # che restano in scheda fornitore, non prodotti da catalogo.
+        "Sconto 5%",
+        "Sconto",
+        "Sconti",
+        "Sconto in fattura",
+        "Sconto su fattura elettronica dimostrativa",
+        "Sconto commerciale dimostrativo",
+        "Sconto cassa dimostrativo",
+        "Abbuono",
+        "Abbuoni commerciali",
+        "Abbuono in fattura",
+        "Abbuono commerciale dimostrativo",
+        "Storno fattura",
+        "Storno addebito dimostrativo",
+        "Storni su operazione dimostrativa",
+        "Arrotondamento",
+        "Arrotondamento attivo",
+        "Arrotondamento passivo in fattura",
+    ],
+)
+def test_price_adjustment_entries_are_ancillary_expenses(name):
+    result = classify_entry_name(name)
+    assert result.entry_type is EntryType.ANCILLARY_EXPENSE
+    assert result.rule_id in {
+        "ancillary_price_adjustment",
+        "ancillary_price_adjustment_head",
+    }
+    assert result.pattern_version == "entry-type-patterns-v3"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # La parola «sconto» come aggettivo («scontato») o nel mezzo di un
+        # nome di bene non basta: serve la voce autonoma o la forma
+        # qualificata, come per le guardie benzina/trasporto.
+        "Pomodori pelati scontati 400 g",
+        "Detersivo liquido scontato 1 L",
+        "Prodotto scontato dimostrativo",
+        "Carta igienica in promozione scontata",
+        "Buono sconto regalo dimostrativo",
+        "Confezione regalo con buono sconto dimostrativo",
+    ],
+)
+def test_discount_words_inside_product_names_stay_products(name):
+    result = classify_entry_name(name)
+    assert result.entry_type is EntryType.PRODUCT
+    assert result.is_catalog_product
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
         "Servizi a richiesta",
         "Prestazioni varie",
         "Addebiti vari",

@@ -26,7 +26,7 @@ from enum import Enum
 from .normalization import normalize_text
 
 
-ENTRY_TYPE_PATTERN_VERSION = "entry-type-patterns-v2"
+ENTRY_TYPE_PATTERN_VERSION = "entry-type-patterns-v3"
 
 
 class EntryType(str, Enum):
@@ -233,6 +233,50 @@ _ANCILLARY_RULES = (
             "pedaggi",
         ),
     ),
+    # Sconti, abbuoni, storni e arrotondamenti come VOCI autonome di fattura
+    # sono rettifiche commerciali del prezzo: valori (spesso negativi) che
+    # devono restare nella scheda fornitore, non prodotti da catalogo.
+    # La classe è «spesa_accessoria» e non «fiscale»: non sono imposte,
+    # bolli o documenti fiscali (autofatture/documenti integrativi restano
+    # «fiscale»), ma aggiustamenti di valore della stessa famiglia degli
+    # oneri accessori. Qui stanno solo le forme qualificate («sconto in
+    # fattura», «storno addebito»…): la parola nuda è gestita dalla regola
+    # ancorata all'inizio del nome (_PRICE_ADJUSTMENT_HEADS), così un bene
+    # che contiene «sconto» nel mezzo («buono sconto», promozioni) o
+    # l'aggettivo «scontato» non viene escluso per errore.
+    _PhraseRule(
+        "ancillary_price_adjustment",
+        EntryType.ANCILLARY_EXPENSE,
+        (
+            "sconto in fattura",
+            "sconto su fattura",
+            "sconto incondizionato",
+            "sconto commerciale",
+            "sconto cassa",
+            "sconto merce",
+            "sconto cliente",
+            "sconto fornitore",
+            "sconto applicato",
+            "sconti in fattura",
+            "sconti su fattura",
+            "sconti commerciali",
+            "abbuono in fattura",
+            "abbuono su fattura",
+            "abbuono commerciale",
+            "abbuono cliente",
+            "abbuono fornitore",
+            "storno fattura",
+            "storno su fattura",
+            "storno addebito",
+            "storno spese",
+            "storno operazione",
+            "arrotondamento attivo",
+            "arrotondamento passivo",
+            "arrotondamento in fattura",
+            "arrotondamento su fattura",
+            "arrotondamento sconto",
+        ),
+    ),
 )
 
 _UTILITY_PHRASE_RULES = (
@@ -395,6 +439,21 @@ _SERVICE_PHRASE_RULES = (
     ),
 )
 
+# Voci di rettifica del prezzo ancorate all'inizio del nome: una riga che
+# INIZIA con «sconto»/«abbuono»/«storno»/«arrotondamento» è la rettifica
+# stessa («Sconto 5%», «Abbuono», «Storno fattura»), non un bene. La forma
+# aggettivale («prodotto scontato») e la parola nel mezzo del nome non
+# bastano: restano prodotto, come per le guardie carburante/trasporto.
+_PRICE_ADJUSTMENT_HEADS = {
+    "abbuoni",
+    "abbuono",
+    "arrotondamenti",
+    "arrotondamento",
+    "sconti",
+    "sconto",
+    "storni",
+    "storno",
+}
 _UTILITY_NETWORK_HEADS = {"acquedotto", "depurazione", "fognatura"}
 _UTILITY_CONTEXT_TOKENS = {
     "acquedotto",
@@ -511,6 +570,18 @@ def classify_entry_name(name: str | None) -> EntryClassification:
     result = _apply_phrase_rules(original, text, _ANCILLARY_RULES)
     if result is not None:
         return result
+
+    # Rettifiche di prezzo come voce autonoma, ancorate all'inizio del nome
+    # (stessa guardia dei carburanti): «Sconto 5%» è una rettifica, mentre
+    # «Detersivo scontato 1 L» resta un prodotto fisico.
+    if tokens and tokens[0] in _PRICE_ADJUSTMENT_HEADS:
+        return EntryClassification(
+            original_name=original,
+            normalized_name=text,
+            entry_type=EntryType.ANCILLARY_EXPENSE,
+            rule_id="ancillary_price_adjustment_head",
+            matched_pattern=tokens[0],
+        )
 
     # I codici specifici precedono le frasi generiche di bolletta: spiegano
     # meglio la voce e restano visibili nel risultato.
