@@ -4,14 +4,14 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from rapidfuzz import fuzz
-from sqlalchemy import or_, select, func
+from sqlalchemy import false, or_, select, func
 from sqlalchemy.orm import Session
 
 from .central_service import central_invoice_page
 from .database import SessionLocal
 from .models import AppSetting, CentralInvoiceCache
 from .db_migrations import normalize_supplier_code
-from .normalization import fill_normalized_price, normalize_text
+from .normalization import MIN_SEARCH_QUERY_LENGTH, fill_normalized_price, like_contains_pattern, normalize_text
 from .product_identity import get_product_identity_mode
 from .product_identity_integration import (
     central_identity_badge,
@@ -44,34 +44,47 @@ def cached_search(db: Session, query: str, limit: int | None, offset: int = 0,
     stmt = select(CentralInvoiceCache).order_by(CentralInvoiceCache.invoice_date.desc()).offset(offset)
     if not unlimited:
         stmt = stmt.limit(max(1, int(limit)))
-    if query:
+    # Query «vuota di fatto» (spazi soli/singola lettera): perimetro vuoto
+    # dichiarato, mai l'intero archivio presentato come esito di ricerca.
+    query_too_short = bool(query and query.strip()) and "%" not in query and "_" not in query and len(
+        (extract_product_query(query) or query.strip().lower()).strip()
+    ) < MIN_SEARCH_QUERY_LENGTH
+    if query_too_short:
+        stmt = stmt.where(false())
+    if query and not query_too_short:
         needle = extract_product_query(query) or query.strip().lower()
-        patterns = [f"%{normalize}%" for normalize in dict.fromkeys(
+        patterns = [like_contains_pattern(normalize) for normalize in dict.fromkeys(
             [needle.lower()] + [t.lower() for t in search_terms(needle)]
         ) if normalize]
+        if "%" in query or "_" in query:
+            patterns = [like_contains_pattern(query.strip().lower())]
         if patterns:
             clause = or_(*[
                 or_(
-                    CentralInvoiceCache.search_text.ilike(pattern),
-                    CentralInvoiceCache.invoice_number.ilike(pattern),
-                    CentralInvoiceCache.supplier_name.ilike(pattern),
+                    CentralInvoiceCache.search_text.ilike(pattern, escape="\\"),
+                    CentralInvoiceCache.invoice_number.ilike(pattern, escape="\\"),
+                    CentralInvoiceCache.supplier_name.ilike(pattern, escape="\\"),
                 )
                 for pattern in patterns
             ])
             stmt = stmt.where(clause)
     items = [json.loads(x.payload_json) for x in db.scalars(stmt).all()]
     total_stmt = select(func.count()).select_from(CentralInvoiceCache)
-    if query:
+    if query_too_short:
+        total_stmt = total_stmt.where(false())
+    if query and not query_too_short:
         needle = extract_product_query(query) or query.strip().lower()
-        patterns = [f"%{normalize}%" for normalize in dict.fromkeys(
+        patterns = [like_contains_pattern(normalize) for normalize in dict.fromkeys(
             [needle.lower()] + [t.lower() for t in search_terms(needle)]
         ) if normalize]
+        if "%" in query or "_" in query:
+            patterns = [like_contains_pattern(query.strip().lower())]
         if patterns:
             total_stmt = total_stmt.where(or_(*[
                 or_(
-                    CentralInvoiceCache.search_text.ilike(pattern),
-                    CentralInvoiceCache.invoice_number.ilike(pattern),
-                    CentralInvoiceCache.supplier_name.ilike(pattern),
+                    CentralInvoiceCache.search_text.ilike(pattern, escape="\\"),
+                    CentralInvoiceCache.invoice_number.ilike(pattern, escape="\\"),
+                    CentralInvoiceCache.supplier_name.ilike(pattern, escape="\\"),
                 )
                 for pattern in patterns
             ]))
@@ -89,6 +102,7 @@ def cached_search(db: Session, query: str, limit: int | None, offset: int = 0,
         "has_more_unknown": False,
         "next_offset": offset + len(items) if has_more else None,
         "offset_beyond_pool": bool(offset >= total and (total or offset)),
+        "query_too_short": query_too_short,
         "identity_preview_results": [], "identity_preview_total": 0,
         "identity_preview_returned": 0, "identity_preview_offset": preview_offset,
         "identity_preview_limit": None if unlimited else max(1, int(limit)),
@@ -140,37 +154,63 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
     tokens = _query_tokens(query)
     needle = (extract_product_query(query) or query or "").strip().lower()
     stem = product_stem(query)
+    # Query con wildcard LIKE (% o _): ricerca LETTERALE (stessa regola
+    # della ricerca locale): il testo digitato è cercato così com'è, con
+    # escape, e lo scoring accetta la riga solo se la sottostringa è
+    # davvero presente. Senza, A_B perdeva la riga vera e 100% ne
+    # prendeva di sbagliate.
+    literal_query = query.strip() if ("%" in query or "_" in query) else None
     # «mini» da solo è troppo largo: tieni token prodotto ≥4 + stem famiglia.
     tokens = [t for t in tokens if len(t) >= 4 or t == needle]
     stmt = select(CentralInvoiceCache).order_by(CentralInvoiceCache.invoice_date.desc())
-    if tokens or (stem and len(stem) >= 6):
+    if literal_query:
+        lit_pattern = like_contains_pattern(literal_query)
+        stmt = stmt.where(or_(
+            CentralInvoiceCache.search_text.ilike(lit_pattern, escape="\\"),
+            CentralInvoiceCache.supplier_name.ilike(lit_pattern, escape="\\"),
+            CentralInvoiceCache.invoice_number.ilike(lit_pattern, escape="\\"),
+            CentralInvoiceCache.payload_json.ilike(lit_pattern, escape="\\"),
+        ))
+    elif tokens or (stem and len(stem) >= 6):
         clauses = []
         for term in tokens:
-            pattern = f"%{term}%"
+            pattern = like_contains_pattern(term)
             clauses.append(
                 or_(
-                    CentralInvoiceCache.search_text.ilike(pattern),
-                    CentralInvoiceCache.supplier_name.ilike(pattern),
-                    CentralInvoiceCache.invoice_number.ilike(pattern),
+                    CentralInvoiceCache.search_text.ilike(pattern, escape="\\"),
+                    CentralInvoiceCache.supplier_name.ilike(pattern, escape="\\"),
+                    CentralInvoiceCache.invoice_number.ilike(pattern, escape="\\"),
                     # Alias-only cache: canonico/candidato/codice/UUID del
                     # contratto sono nel payload, non in search_text.
-                    CentralInvoiceCache.payload_json.ilike(pattern),
+                    CentralInvoiceCache.payload_json.ilike(pattern, escape="\\"),
                 )
             )
         if stem and len(stem) >= 6:
-            clauses.append(CentralInvoiceCache.search_text.ilike(f"%{stem}%"))
+            clauses.append(CentralInvoiceCache.search_text.ilike(like_contains_pattern(stem), escape="\\"))
         # OR tra varianti prodotto: tutte le fatture candidate nell'archivio.
         stmt = stmt.where(or_(*clauses))
     elif needle:
-        pattern = f"%{needle}%"
+        pattern = like_contains_pattern(needle)
         stmt = stmt.where(
             or_(
-                CentralInvoiceCache.search_text.ilike(pattern),
-                CentralInvoiceCache.supplier_name.ilike(pattern),
-                CentralInvoiceCache.invoice_number.ilike(pattern),
-                CentralInvoiceCache.payload_json.ilike(pattern),
+                CentralInvoiceCache.search_text.ilike(pattern, escape="\\"),
+                CentralInvoiceCache.supplier_name.ilike(pattern, escape="\\"),
+                CentralInvoiceCache.invoice_number.ilike(pattern, escape="\\"),
+                CentralInvoiceCache.payload_json.ilike(pattern, escape="\\"),
             )
         )
+    # Query «vuota di fatto»: nessun token utile e needle sotto la
+    # lunghezza minima dichiarata → perimetro vuoto dichiarato, mai
+    # l'intera cache presentata come esito della ricerca.
+    query_too_short = bool(
+        (query or "").strip()
+        and not literal_query
+        and not tokens
+        and len(needle) < MIN_SEARCH_QUERY_LENGTH
+        and not (stem and len(stem) >= 6)
+    )
+    if query_too_short:
+        stmt = stmt.where(false())
     # Nessun LIMIT sulla query: scandisce tutte le fatture in cache che matchano.
     records = list(db.scalars(stmt).all())
     if not records and tokens:
@@ -178,7 +218,7 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         records = list(
             db.scalars(
                 select(CentralInvoiceCache)
-                .where(CentralInvoiceCache.search_text.ilike(f"%{term}%"))
+                .where(CentralInvoiceCache.search_text.ilike(like_contains_pattern(term), escape="\\"))
                 .order_by(CentralInvoiceCache.invoice_date.desc())
             ).all()
         )
@@ -239,6 +279,9 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         sinonimi/plurali sono varianti alternative, ognuna con tutti i
         suoi token. Stem famiglia solo per query a una parola.
         """
+        if literal_query:
+            lowered = literal_query.lower()
+            return 95.0 if any(lowered in (text or "").lower() for text in texts) else None
         if not needle and not token_groups:
             return 80.0
         best: float | None = None
@@ -415,6 +458,7 @@ def cached_row_search(db: Session, query: str, limit: int | None = 50, offset: i
         "has_more_unknown": False,
         "next_offset": offset + len(page) if has_more else None,
         "offset_beyond_pool": bool(offset >= total and (total or offset)),
+        "query_too_short": query_too_short,
         "truncated": bool(not unlimited and has_more),
         "identity_preview_results": preview_page,
         "identity_preview_total": preview_total,

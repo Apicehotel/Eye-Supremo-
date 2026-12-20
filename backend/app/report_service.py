@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from .models import AppSetting, Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRowPolicy, Product, Supplier
 from .db_migrations import normalize_supplier_code
-from .normalization import normalize_row_price, normalize_text
+from .normalization import like_contains_pattern, normalize_row_price, normalize_text
 from .product_identity import get_product_identity_mode, resolve_active_product
 from .product_identity_integration import (
     EXCLUDED_POINTS_LIMIT,
@@ -440,11 +440,11 @@ def historical_product_report(
         # Match every meaningful word independently. This handles supplier
         # abbreviations such as "c igienica" and descriptions with extra
         # package/brand text between the words.
-        semantic_clauses.append(and_(*[or_(*[field.ilike(f"%{token}%") for field in text_fields]) for token in tokens]))
+        semantic_clauses.append(and_(*[or_(*[field.ilike(like_contains_pattern(token), escape="\\") for field in text_fields]) for token in tokens]))
     stem = product_stem(q)
     if stem and len(stem) >= 6:
         # Cattura «MINIBOMBOLONI» come unica parola, senza aprire a bombola.
-        semantic_clauses.append(or_(*[field.ilike(f"%{stem}%") for field in text_fields]))
+        semantic_clauses.append(or_(*[field.ilike(like_contains_pattern(stem), escape="\\") for field in text_fields]))
     if not semantic_clauses:
         return {"query": query, "summary": None, "suppliers": [], "dates": [], "units": []}
     mode = get_product_identity_mode(db)

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, selectinload
 from .config import settings
 from .models import AuditLog, Invoice, InvoiceRow, Product, Supplier
 from .db_migrations import normalize_supplier_code
-from .normalization import normalize_text, normalized_price_with_content
+from .normalization import like_contains_pattern, normalize_text, normalized_price_with_content
 from .product_taxonomy import search_terms
 
 
@@ -24,6 +24,54 @@ def duplicate_candidates(db: Session, file_hash=None, numero=None, data=None, su
     if numero and data and supplier_id: clauses.append((Invoice.numero == numero) & (Invoice.data == data) & (Invoice.supplier_id == supplier_id))
     if not clauses: return []
     return list(db.scalars(query.where(or_(*clauses))).all())
+
+
+def build_invoice_payloads(documents, *, supplier_id: int, file_originale=None,
+                           hash_file=None, testo_estratto=None):
+    """Valida i documenti di una conferma import PRIMA di qualsiasi scrittura.
+
+    I dati corretti a mano arrivano come dict grezzi: senza questa
+    validazione, una data impossibile (2026-02-31), un totale non numerico
+    o righe non-lista esplodevano in un 500 a metà conferma (fornitore già
+    creato, job in stato incoerente). Qui ogni errore diventa un ValueError
+    con messaggio comprensibile, che le rotte traducono in 422 senza aver
+    salvato nulla.
+    """
+    from pydantic import ValidationError
+
+    from .schemas import InvoiceIn
+
+    payloads = []
+    for index, document in enumerate(documents, start=1):
+        if not isinstance(document, dict) or not isinstance(document.get("invoice"), dict):
+            raise ValueError(f"Documento {index}: dati fattura mancanti o non validi")
+        rows = document.get("rows", [])
+        if not isinstance(rows, list):
+            raise ValueError(f"Documento {index}: le righe fattura devono essere un elenco")
+        doc_invoice = document["invoice"]
+        try:
+            payloads.append(InvoiceIn(
+                supplier_id=supplier_id,
+                numero=doc_invoice["numero"], data=doc_invoice["data"],
+                imponibile=doc_invoice["imponibile"], iva=doc_invoice["iva"],
+                totale=doc_invoice["totale"],
+                valuta=doc_invoice.get("valuta", "EUR"),
+                file_originale=file_originale, hash_file=hash_file,
+                testo_estratto=testo_estratto, rows=rows,
+            ))
+        except KeyError as exc:
+            raise ValueError(
+                f"Documento {index}: campo fattura mancante ({exc.args[0]})"
+            ) from exc
+        except ValidationError as exc:
+            errors = exc.errors()
+            first = errors[0] if errors else {}
+            field = ".".join(str(part) for part in first.get("loc", ())) or "dati"
+            raise ValueError(
+                f"Documento {index}: valore non valido per «{field}»: "
+                f"{first.get('msg', 'controlla i dati corretti a mano')}"
+            ) from exc
+    return payloads
 
 
 def create_invoice(db: Session, payload):
@@ -80,20 +128,33 @@ def search_records(db: Session, query: str, limit=20):
         filters["anno"] = natural_year.group(0)
         text = text.replace(natural_year.group(0), " ")
     stopwords = {"quanto","quale","quali","cosa","come","ho","hai","abbiamo","speso","pagato","nel","nella","negli","da","di","il","la","le","i","un","una","fammi","vedere","mostra"}
+    # Query con wildcard LIKE (% o _): ricerca LETTERALE sul testo
+    # digitato (stessa regola degli altri motori): la normalizzazione
+    # le distruggerebbe trasformandole in match sbagliati.
+    literal_query = text.strip() if ("%" in text or "_" in text) else None
     text = " ".join(word for word in normalize_text(text).split() if word not in stopwords)
+    if not filters and not literal_query and len(text.strip()) < 2:
+        # Query assente o «vuota di fatto» (sole stopword/termini sotto la
+        # lunghezza minima): nessun risultato dichiarato, mai l'intero
+        # archivio presentato come esito della ricerca.
+        return []
     stmt = (select(InvoiceRow, Invoice, Supplier)
             .select_from(InvoiceRow)
             .join(Invoice, InvoiceRow.invoice_id == Invoice.id)
             .join(Supplier, Invoice.supplier_id == Supplier.id))
-    if text:
+    if literal_query:
+        fields = (InvoiceRow.descrizione_originale, InvoiceRow.descrizione_normalizzata, Supplier.ragione_sociale, Invoice.numero)
+        lit = like_contains_pattern(literal_query)
+        stmt = stmt.where(or_(*[field.ilike(lit, escape="\\") for field in fields]))
+    elif text:
         fields = (InvoiceRow.descrizione_originale, InvoiceRow.descrizione_normalizzata, Supplier.ragione_sociale, Invoice.numero)
         clauses = []
         for term in tuple(dict.fromkeys(search_terms(text) + (text,))):
-            clauses.append(and_(*[or_(*[field.ilike(f"%{token}%") for field in fields]) for token in normalize_text(term).split()]))
+            clauses.append(and_(*[or_(*[field.ilike(like_contains_pattern(token), escape="\\") for field in fields]) for token in normalize_text(term).split()]))
         stmt = stmt.where(or_(*clauses))
-    if "fornitore" in filters: stmt = stmt.where(Supplier.ragione_sociale.ilike(f"%{filters['fornitore']}%"))
+    if "fornitore" in filters: stmt = stmt.where(Supplier.ragione_sociale.ilike(like_contains_pattern(filters["fornitore"]), escape="\\"))
     if "anno" in filters: stmt = stmt.where(func.strftime("%Y", Invoice.data) == filters["anno"])
-    if "prodotto" in filters: stmt = stmt.where(InvoiceRow.descrizione_normalizzata.ilike(f"%{filters['prodotto']}%"))
+    if "prodotto" in filters: stmt = stmt.where(InvoiceRow.descrizione_normalizzata.ilike(like_contains_pattern(filters["prodotto"]), escape="\\"))
     rows = db.execute(stmt.order_by(Invoice.data.desc()).limit(limit * 3)).all()
     if text and not rows:
         candidates = db.execute(select(InvoiceRow, Invoice, Supplier).select_from(InvoiceRow).join(Invoice, InvoiceRow.invoice_id == Invoice.id).join(Supplier, Invoice.supplier_id == Supplier.id).limit(500)).all()
@@ -117,7 +178,7 @@ async def ollama_status(db=None):
         }
 
 
-async def answer_with_ollama(question: str, records: list[dict], db=None):
+async def answer_with_ollama(question: str, records: list[dict], db=None, truncated: bool = False):
     from .model_layers import generate_with_layers, resolve_ai_runtime
     runtime = resolve_ai_runtime(db)
     status = await ollama_status(db)
@@ -132,10 +193,14 @@ async def answer_with_ollama(question: str, records: list[dict], db=None):
             f"Ho trovato {len(records)} righe pertinenti{detail}, relative a {invoice_count} fatture, "
             f"per un totale righe di € {formatted_total}."
         )
+        if truncated:
+            answer += " Risultato parziale: il perimetro completo supera le righe mostrate."
         return {
             "mode": "deterministic",
             "answer": answer + " Ollama non è disponibile: il risultato è calcolato direttamente dall'archivio.",
             "sources": records,
+            "truncated": truncated,
+            "confidence": "medium" if truncated else "high",
             "ai_layer": "deterministic",
             "ai_model": None,
             "ai_policy": runtime.policy,
@@ -151,6 +216,7 @@ async def answer_with_ollama(question: str, records: list[dict], db=None):
         "mode": "ollama",
         "answer": result.get("answer", ""),
         "sources": records,
+        "truncated": truncated,
         "ai_layer": result.get("_layer"),
         "ai_model": result.get("_model"),
         "ai_policy": runtime.policy,

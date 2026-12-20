@@ -27,7 +27,7 @@ from ..models import (
     Alert, AppSetting, AuditLog, ImportJob, EmergingTheme, Hotel, Invoice, InvoiceMeta, InvoiceRow, InvoiceRowPolicy, Product, Review, ReviewCategory,
     ReviewTag, Room, Supplier, CentralInvoiceCache, CentralReviewCache, RoleExclusion, UserProfile,
 )
-from ..normalization import normalize_text
+from ..normalization import escape_like, like_contains_pattern, normalize_text
 from ..product_identity import get_product_identity_mode, visible_products_clause
 from ..product_identity_integration import (
     central_identity_badge,
@@ -386,7 +386,7 @@ def reviews(hotel_code: str | None = None, q: str = "", limit: int | None = Quer
             if not allowed: return []
             stmt = stmt.where(Review.hotel_id.in_(allowed))
     if q:
-        stmt = stmt.where(Review.text.ilike(f"%{q}%"))
+        stmt = stmt.where(Review.text.ilike(like_contains_pattern(q), escape="\\"))
     ordered = stmt.order_by(Review.date.desc())
     # Do not apply the database limit before expansion: one legacy email can
     # contain many reviews and would otherwise hide them from the archive.
@@ -931,7 +931,7 @@ async def invoice_files(q: str = "", limit: int = 100, offset: int = 0,
     value = q.strip()
     if value:
         from sqlalchemy import or_
-        pattern = f"%{value.replace('%', r'\%').replace('_', r'\_')}%"
+        pattern = like_contains_pattern(value)
         matching_ids = select(InvoiceRow.invoice_id).where(InvoiceRow.descrizione_originale.ilike(pattern, escape="\\"))
         supplier_ids = select(Supplier.id).where(Supplier.ragione_sociale.ilike(pattern, escape="\\"))
         stmt = stmt.where(or_(
@@ -1510,7 +1510,7 @@ async def central_product_detail_route(
         else:
             candidates = db.scalars(
                 select(Product)
-                .where(Product.nome_canonico.ilike(canonical_name))
+                .where(Product.nome_canonico.ilike(escape_like(canonical_name), escape="\\"))
                 .order_by(Product.id)
             ).all()
             visible_candidates = [
@@ -1662,15 +1662,15 @@ async def central_suppliers(q: str = "", limit: int = Query(2000, ge=1, le=2000)
     if not page.get("items") and (not page.get("enabled") or page.get("message")):
         db = SessionLocal()
         try:
-            term = f"%{q.strip()}%" if q.strip() else None
+            term = like_contains_pattern(q.strip()) if q.strip() else None
             stmt = select(Supplier).order_by(Supplier.ragione_sociale).limit(limit)
             if term:
-                stmt = select(Supplier).where(Supplier.ragione_sociale.ilike(term) | Supplier.partita_iva.ilike(term)).order_by(Supplier.ragione_sociale).limit(limit)
+                stmt = select(Supplier).where(Supplier.ragione_sociale.ilike(term, escape="\\") | Supplier.partita_iva.ilike(term, escape="\\")).order_by(Supplier.ragione_sociale).limit(limit)
             # Totale reale dichiarato: gli items restano cappati a `limit`,
             # ma il totale non deve sembrare il numero di righe caricate.
             count_stmt = select(func.count()).select_from(Supplier)
             if term:
-                count_stmt = count_stmt.where(Supplier.ragione_sociale.ilike(term) | Supplier.partita_iva.ilike(term))
+                count_stmt = count_stmt.where(Supplier.ragione_sociale.ilike(term, escape="\\") | Supplier.partita_iva.ilike(term, escape="\\"))
             local_total = db.scalar(count_stmt) or 0
             local_items = []
             for supplier in db.scalars(stmt).all():

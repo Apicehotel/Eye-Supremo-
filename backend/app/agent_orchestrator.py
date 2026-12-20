@@ -17,7 +17,7 @@ from .eye_services import invoice_search_summary, review_rankings
 from .model_layers import AiRuntime, generate_with_layers, resolve_ai_runtime
 from .models import CentralInvoiceCache, Hotel, Invoice, Review, Room, Supplier
 from .product_identity import get_product_identity_mode
-from .normalization import normalize_text
+from .normalization import like_contains_pattern, normalize_text
 from .product_identity_integration import (
     KNOWN_IDENTITY_STATES,
     canonical_uuid,
@@ -933,7 +933,7 @@ def _review_context(question: str, hotel_id: int | None = None) -> dict[str, Any
             stmt = stmt.where(Review.hotel_id == hotel_id)
         tokens = [x for x in re.findall(r"\w+", question.lower()) if len(x) >= 4]
         if tokens:
-            stmt = stmt.where(Review.text.ilike(f"%{tokens[-1]}%"))
+            stmt = stmt.where(Review.text.ilike(like_contains_pattern(tokens[-1]), escape="\\"))
         rows = db.execute(stmt.order_by(Review.date.desc()).limit(ASK_REVIEW_LIMIT)).all()
         reviews = [{
             "review_id": r.id,

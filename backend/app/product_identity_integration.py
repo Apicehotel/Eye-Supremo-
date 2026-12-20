@@ -57,7 +57,7 @@ from .models import (
     ProductTracking,
     Supplier,
 )
-from .normalization import normalize_text
+from .normalization import like_contains_pattern, normalize_text
 from .product_identity import get_product_identity_mode, resolve_active_product
 
 RELIABLE_MATCH_STATUSES = {"confirmed", "auto_high"}
@@ -1683,11 +1683,11 @@ def identity_search_candidates_with_meta(
     first_token = tokens[0] if tokens else normalized_query
     product_stmt = select(Product).where(Product.status.in_(("active", "merged")))
     if first_token:
-        pattern = f"%{first_token}%"
+        pattern = like_contains_pattern(first_token)
         product_stmt = product_stmt.where(or_(
-            Product.nome_normalizzato.ilike(pattern),
-            Product.nome_canonico.ilike(pattern),
-            Product.marca.ilike(pattern),
+            Product.nome_normalizzato.ilike(pattern, escape="\\"),
+            Product.nome_canonico.ilike(pattern, escape="\\"),
+            Product.marca.ilike(pattern, escape="\\"),
         ))
     # Tetto SQL reale anche per token comuni (acqua/olio/carta): gli esatti
     # e i confermati sono ordinati prima, poi nome stabile; +1 riga per
@@ -1723,7 +1723,7 @@ def identity_search_candidates_with_meta(
     )
     alias_clauses = []
     if first_token:
-        alias_clauses.append(ProductAlias.normalized.ilike(f"%{first_token}%"))
+        alias_clauses.append(ProductAlias.normalized.ilike(like_contains_pattern(first_token), escape="\\"))
     if code_query:
         alias_clauses.append(ProductAlias.supplier_code_normalized == code_query)
     if alias_clauses:

@@ -87,6 +87,50 @@ _TINY_CONTENT = Decimal("0.1")
 _PRECISION = Decimal("0.0001")
 
 
+LIKE_ESCAPE_CHAR = "\\"
+
+# Lunghezza minima dichiarata di una ricerca testuale: sotto questa soglia
+# (spazi soli, singola lettera) la ricerca non parte e il chiamante dichiara
+# il perimetro vuoto invece di presentare l'intero archivio come risultato.
+MIN_SEARCH_QUERY_LENGTH = 2
+
+
+def escape_like(value: str) -> str:
+    """Neutralizza i wildcard LIKE (``%``, ``_`` e il carattere di escape).
+
+    Senza escape, cercare ``100%`` o ``A_B`` interpreta ``%``/``_`` come
+    wildcard e restituisce righe e totali sbagliati presentati come veri.
+    Da usare insieme a ``escape=LIKE_ESCAPE_CHAR`` nella clausola ilike.
+    """
+    return (
+        str(value)
+        .replace(LIKE_ESCAPE_CHAR, LIKE_ESCAPE_CHAR * 2)
+        .replace("%", LIKE_ESCAPE_CHAR + "%")
+        .replace("_", LIKE_ESCAPE_CHAR + "_")
+    )
+
+
+def like_contains_pattern(value: str) -> str:
+    """Pattern ``%testo%`` con wildcard neutralizzate (serve escape='\\\\')."""
+    return f"%{escape_like(value)}%"
+
+
+def like_prefix_pattern(value: str) -> str:
+    """Pattern ``testo%`` con wildcard neutralizzate (serve escape='\\\\')."""
+    return f"{escape_like(value)}%"
+
+
+def search_query_too_short(query: str | None) -> bool:
+    """Vero se la query è «vuota di fatto»: spazi soli o singola lettera.
+
+    Una query assente/vuota resta legittima dove significa «nessun filtro»
+    (elenchi archivio); questa funzione guarda solo il testo presente ma
+    sotto la lunghezza minima dichiarata.
+    """
+    stripped = (query or "").strip()
+    return bool(stripped) and len(stripped) < MIN_SEARCH_QUERY_LENGTH
+
+
 def normalize_text(value: str) -> str:
     value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode().lower()
     value = re.sub(r"[^a-z0-9]+", " ", value)

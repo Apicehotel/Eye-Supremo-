@@ -54,7 +54,7 @@ from .models import (
     ProductReviewItem,
     Supplier,
 )
-from .normalization import normalize_text, normalize_unit, parse_pack
+from .normalization import like_contains_pattern, normalize_text, normalize_unit, parse_pack
 from .product_identity import (
     ensure_alias_identity_fields,
     ensure_product_identity_fields,
@@ -2436,9 +2436,9 @@ def _targeted_candidate_ids(
             product_ids(
                 select(Product.id).where(
                     _active_product_clause(),
-                    func.lower(Product.marca).like(f"%{brand_token}%"),
+                    func.lower(Product.marca).like(like_contains_pattern(brand_token), escape="\\"),
                     func.lower(Product.categoria).like(
-                        f"%{source.category.split()[0]}%"
+                        like_contains_pattern(source.category.split()[0]), escape="\\"
                     ),
                 )
             ),
@@ -2449,11 +2449,11 @@ def _targeted_candidate_ids(
     for token in source.signature:
         if len(token) < 2:
             continue
-        pattern = f"%{token}%"
+        pattern = like_contains_pattern(token)
         ids = product_ids(
             select(Product.id).where(
                 _active_product_clause(),
-                Product.nome_normalizzato.like(pattern),
+                Product.nome_normalizzato.like(pattern, escape="\\"),
             )
         )
         alias_ids = product_ids(
@@ -2461,7 +2461,7 @@ def _targeted_candidate_ids(
             .join(Product, Product.id == ProductAlias.product_id)
             .where(
                 _active_product_clause(),
-                ProductAlias.normalized.like(pattern),
+                ProductAlias.normalized.like(pattern, escape="\\"),
                 ProductAlias.status != "superseded",
                 _non_matcher_alias_clause(),
             )

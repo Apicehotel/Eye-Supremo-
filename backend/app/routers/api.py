@@ -12,11 +12,11 @@ from ..database import get_db
 from ..importers import parse_document
 from ..models import AppSetting, AuditLog, CentralInvoiceCache, ImportJob, Invoice, InvoiceRow, InvoiceRowMatch, Product, ProductAlias, ProductConfig, ProductTracking, Supplier
 from ..schemas import InvoiceIn, ProductIn, ProductOut, SupplierIn, SupplierOut
-from ..services import answer_with_ollama, audit, create_backup, create_invoice, duplicate_candidates, ollama_status, search_records
+from ..services import answer_with_ollama, audit, build_invoice_payloads, create_backup, create_invoice, duplicate_candidates, ollama_status, search_records
 from ..central_service import CENTRAL_CATALOG_RPC_LIMIT, central_product_page, central_product_summary
 from ..product_recognition import annotate as annotate_recognition, collapse_to_product
 from ..product_variants import annotate_variants, sort_variants
-from ..normalization import normalize_text
+from ..normalization import like_contains_pattern, like_prefix_pattern, normalize_text
 from ..product_identity import get_product_identity_mode, identity_write_lock, resolve_active_product, visible_products_clause
 from ..product_identity_import import import_legacy_product_identity
 from ..product_identity_integration import (
@@ -81,13 +81,13 @@ def serialize_invoice(i):
 def suppliers(q: str = "", skip: int = 0, limit: int = Query(50, le=200), db: Session = Depends(get_db)):
     stmt = select(Supplier)
     if q:
-        term = f"%{q}%"
+        term = like_contains_pattern(q)
         matching_supplier_ids = select(Invoice.supplier_id).join(InvoiceRow, InvoiceRow.invoice_id == Invoice.id).where(
-            or_(InvoiceRow.descrizione_originale.ilike(term), InvoiceRow.descrizione_normalizzata.ilike(term))
+            or_(InvoiceRow.descrizione_originale.ilike(term, escape="\\"), InvoiceRow.descrizione_normalizzata.ilike(term, escape="\\"))
         )
         stmt = stmt.where(or_(
-            Supplier.ragione_sociale.ilike(term),
-            Supplier.partita_iva.ilike(term),
+            Supplier.ragione_sociale.ilike(term, escape="\\"),
+            Supplier.partita_iva.ilike(term, escape="\\"),
             Supplier.id.in_(matching_supplier_ids),
         ))
     # Envelope con totale reale dichiarato (stessa shape di
@@ -1416,8 +1416,8 @@ async def products(
     if q.strip():
         clauses = [
             or_(
-                Product.nome_canonico.ilike(f"%{term}%"),
-                Product.nome_normalizzato.ilike(f"%{normalize_text(term)}%"),
+                Product.nome_canonico.ilike(like_prefix_pattern(term), escape="\\"),
+                Product.nome_normalizzato.ilike(like_prefix_pattern(normalize_text(term)), escape="\\"),
             )
             for term in dict.fromkeys((*search_terms(q), q.strip())) if term
         ]
@@ -2391,7 +2391,7 @@ def product_economic_card(product_id: int, db: Session = Depends(get_db)):
 @router.get("/invoices")
 def invoices(q: str = "", year: int | None = None, supplier_id: int | None = None, skip: int = 0, limit: int = Query(50, le=200), db: Session = Depends(get_db)):
     stmt = select(Invoice).options(selectinload(Invoice.supplier), selectinload(Invoice.rows))
-    if q: stmt = stmt.join(Supplier).where((Invoice.numero.ilike(f"%{q}%")) | (Supplier.ragione_sociale.ilike(f"%{q}%")))
+    if q: stmt = stmt.join(Supplier).where((Invoice.numero.ilike(like_contains_pattern(q), escape="\\")) | (Supplier.ragione_sociale.ilike(like_contains_pattern(q), escape="\\")))
     if year: stmt = stmt.where(func.strftime("%Y", Invoice.data) == str(year))
     if supplier_id: stmt = stmt.where(Invoice.supplier_id == supplier_id)
     return [serialize_invoice(i) for i in db.scalars(stmt.order_by(Invoice.data.desc()).offset(skip).limit(limit)).unique().all()]
@@ -2414,6 +2414,8 @@ def _require_invoice_import_allowed(db: Session) -> None:
 @router.post("/invoices")
 def add_invoice(payload: InvoiceIn, force: bool = False, db: Session = Depends(get_db)):
     _require_invoice_import_allowed(db)
+    if db.get(Supplier, payload.supplier_id) is None:
+        raise HTTPException(422, "Fornitore inesistente: controlla il fornitore selezionato")
     duplicates = duplicate_candidates(db, payload.hash_file, payload.numero, payload.data, payload.supplier_id, payload.totale)
     if duplicates and not force: raise HTTPException(409, {"message": "Possibile duplicato", "matches": [x.id for x in duplicates]})
     return {"id": create_invoice(db, payload).id}
@@ -2458,6 +2460,23 @@ def import_confirm(job_id: int, payload: dict | None = None, force: bool = False
     if payload:
         preview["supplier"].update(payload.get("supplier", {})); preview["invoice"].update(payload.get("invoice", {}))
         if payload.get("rows") is not None: preview["rows"] = payload["rows"]
+    # File multi-documento FatturaPA: la preview dichiara tutti i documenti
+    # in `documents` e la conferma li importa tutti come fatture distinte
+    # (le modifiche da payload valgono per il primo, quello in anteprima).
+    documents = preview.get("documents") or [{"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}]
+    if payload:
+        documents[0] = {"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}
+    # Validazione completa PRIMA di creare fornitore/fatture: dati corretti
+    # a mano invalidi → 422 comprensibile e nessun record parziale (prima
+    # la costruzione esplodeva in 500 dopo aver già creato il fornitore).
+    try:
+        invoice_payloads = build_invoice_payloads(
+            documents, supplier_id=0, file_originale=job.filename,
+            hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"),
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
     supplier_data = preview["supplier"]
     supplier = None
     if supplier_data.get("partita_iva"):
@@ -2466,16 +2485,8 @@ def import_confirm(job_id: int, payload: dict | None = None, force: bool = False
         supplier = db.scalar(select(Supplier).where(Supplier.ragione_sociale == supplier_data["ragione_sociale"]))
     if not supplier:
         supplier = Supplier(**{k:v for k,v in supplier_data.items() if k in {"ragione_sociale","partita_iva","codice_fiscale","indirizzo","email","telefono","note"}}); db.add(supplier); db.flush()
-    # File multi-documento FatturaPA: la preview dichiara tutti i documenti
-    # in `documents` e la conferma li importa tutti come fatture distinte
-    # (le modifiche da payload valgono per il primo, quello in anteprima).
-    documents = preview.get("documents") or [{"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}]
-    if payload:
-        documents[0] = {"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}
-    invoice_payloads = []
-    for document in documents:
-        doc_invoice = document["invoice"]
-        invoice_payloads.append(InvoiceIn(supplier_id=supplier.id, numero=doc_invoice["numero"], data=doc_invoice["data"], imponibile=doc_invoice["imponibile"], iva=doc_invoice["iva"], totale=doc_invoice["totale"], valuta=doc_invoice.get("valuta", "EUR"), file_originale=job.filename, hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"), rows=document.get("rows", [])))
+    for candidate in invoice_payloads:
+        candidate.supplier_id = supplier.id
     if not force:
         # Duplicati controllati PRIMA di creare qualsiasi fattura.
         hash_matches = duplicate_candidates(db, file_hash=job.file_hash)
@@ -2499,8 +2510,11 @@ def search(q: str, limit: int = Query(20, le=100), db: Session = Depends(get_db)
 async def ask(payload: dict, db: Session = Depends(get_db)):
     question = str(payload.get("question", "")).strip()
     if not question: raise HTTPException(422, "Domanda vuota")
-    records = search_records(db, question, 20)
-    return await answer_with_ollama(question, records, db)
+    # Sonda a 21: se il perimetro supera le 20 righe mostrate, il
+    # troncamento va dichiarato (prima era silenzioso, contratto Ask #172).
+    records = search_records(db, question, 21)
+    truncated = len(records) > 20
+    return await answer_with_ollama(question, records[:20], db, truncated=truncated)
 
 
 @router.get("/ollama/status")
