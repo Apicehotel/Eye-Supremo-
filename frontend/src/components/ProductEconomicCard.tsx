@@ -110,7 +110,7 @@ function EconomicCardBody({ card }: { card: EconomicCard }) {
           <tbody>
             {view.suppliers.map((supplier) => (
               <tr key={supplier.supplierId ?? supplier.name}>
-                <td>
+                <td data-label="Fornitore">
                   <b>{supplier.name}</b>
                   {supplier.periodText ? <small className="recognized-tag">{supplier.periodText}</small> : null}
                   <small className="recognized-tag">{supplier.coverageText}</small>
@@ -149,9 +149,9 @@ function EconomicCardBody({ card }: { card: EconomicCard }) {
                     <tbody>
                       {series.changes.map((change, index) => (
                         <tr key={`${change.date || "senza-data"}-${index}`}>
-                          <td>{change.date ? shortDate(change.date) : "—"}</td>
-                          <td>{change.priceText}</td>
-                          <td>{change.trendLabel}{change.changeText !== "—" ? ` · ${change.changeText}` : ""}</td>
+                          <td data-label="Data">{change.date ? shortDate(change.date) : "—"}</td>
+                          <td data-label="Prezzo">{change.priceText}</td>
+                          <td data-label="Variazione">{change.trendLabel}{change.changeText !== "—" ? ` · ${change.changeText}` : ""}</td>
                         </tr>
                       ))}
                     </tbody>
