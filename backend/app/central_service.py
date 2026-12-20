@@ -464,6 +464,15 @@ async def central_invoice_search(
             needles.append(cleaned)
     if not needles and query.strip():
         needles = [query.strip()]
+    if query.strip() and all(len(n.strip()) < 2 for n in needles):
+        # Query «vuota di fatto» (spazi soli/singola lettera): perimetro
+        # vuoto dichiarato, mai l'intero archivio centrale come risultato.
+        return _central_search_empty(
+            mode, enabled=True,
+            message="Ricerca troppo corta: servono almeno 2 caratteri",
+            offset=offset, limit=limit,
+            identity_preview_offset=preview_offset,
+        )
 
     url = settings.supabase_url.rstrip("/") + f"/functions/v1/{settings.central_function}"
     headers = {"apikey": settings.supabase_publishable_key or "", "Content-Type": "application/json"}

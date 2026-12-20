@@ -17,8 +17,7 @@ from ..importers import parse_document
 from ..models import ImportJob, Invoice, InvoiceRow, Supplier
 from ..product_identity import get_product_identity_mode
 from ..product_identity_integration import central_identity_contract, load_row_identities
-from ..schemas import InvoiceIn
-from ..services import audit, create_invoice, duplicate_candidates
+from ..services import audit, build_invoice_payloads, create_invoice, duplicate_candidates
 
 router = APIRouter(prefix="/api/eye/invoices", tags=["Eye Supremo invoices"])
 
@@ -177,14 +176,6 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
         preview["invoice"].update(payload.get("invoice", {}))
         if payload.get("rows") is not None:
             preview["rows"] = payload["rows"]
-    supplier_data = preview["supplier"]
-    supplier = db.scalar(select(Supplier).where(Supplier.partita_iva == supplier_data.get("partita_iva"))) if supplier_data.get("partita_iva") else None
-    if not supplier:
-        supplier = db.scalar(select(Supplier).where(Supplier.ragione_sociale == supplier_data["ragione_sociale"]))
-    if not supplier:
-        supplier = Supplier(**{k: v for k, v in supplier_data.items() if k in {"ragione_sociale", "partita_iva", "codice_fiscale", "indirizzo", "email", "telefono", "note"}})
-        db.add(supplier)
-        db.flush()
     # Un file può contenere più documenti FatturaPA (più Body, testata
     # condivisa): la preview li dichiara in `documents` e la conferma li
     # importa TUTTI come fatture distinte. Preview senza `documents`
@@ -199,10 +190,28 @@ async def import_confirm(job_id: int, payload: dict | None = None, force: bool =
     ]
     if payload:
         documents[0] = {"supplier": preview["supplier"], "invoice": preview["invoice"], "rows": preview.get("rows", [])}
-    invoice_payloads = []
-    for document in documents:
-        doc_invoice = document["invoice"]
-        invoice_payloads.append(InvoiceIn(supplier_id=supplier.id, numero=doc_invoice["numero"], data=doc_invoice["data"], imponibile=doc_invoice["imponibile"], iva=doc_invoice["iva"], totale=doc_invoice["totale"], valuta=doc_invoice.get("valuta", "EUR"), file_originale=job.filename, hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"), rows=document.get("rows", [])))
+    # Validazione completa PRIMA di creare fornitore/fatture: dati
+    # corretti a mano invalidi → 422 comprensibile e nessun record
+    # parziale (prima la costruzione esplodeva in 500 dopo aver già
+    # creato il fornitore).
+    try:
+        invoice_payloads = build_invoice_payloads(
+            documents, supplier_id=0, file_originale=job.filename,
+            hash_file=job.file_hash, testo_estratto=preview.get("extracted_text"),
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from exc
+    supplier_data = preview["supplier"]
+    supplier = db.scalar(select(Supplier).where(Supplier.partita_iva == supplier_data.get("partita_iva"))) if supplier_data.get("partita_iva") else None
+    if not supplier:
+        supplier = db.scalar(select(Supplier).where(Supplier.ragione_sociale == supplier_data["ragione_sociale"]))
+    if not supplier:
+        supplier = Supplier(**{k: v for k, v in supplier_data.items() if k in {"ragione_sociale", "partita_iva", "codice_fiscale", "indirizzo", "email", "telefono", "note"}})
+        db.add(supplier)
+        db.flush()
+    for candidate in invoice_payloads:
+        candidate.supplier_id = supplier.id
     if not force:
         # Controlli duplicato PRIMA di creare qualsiasi fattura: hash del
         # file già importato oppure identità (numero/data/fornitore/

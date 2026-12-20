@@ -5,7 +5,7 @@ from rapidfuzz import fuzz
 from sqlalchemy import and_, case, or_, select, text
 from sqlalchemy.orm import Session, aliased
 from .models import Invoice, InvoiceRow, InvoiceRowMatch, InvoiceRowPolicy, Product, Supplier
-from .normalization import normalize_text
+from .normalization import MIN_SEARCH_QUERY_LENGTH, like_contains_pattern, normalize_text
 from .product_identity import get_product_identity_mode
 from .product_identity_integration import (
     finite_float,
@@ -261,23 +261,23 @@ def _product_match_clauses(needle: str):
             continue
         # Per alias multi-parola («mini bomboloni») basta che i token prodotto
         # compaiano nella descrizione; il fornitore non deve entrarci in AND.
-        clauses.append(and_(*[or_(*[field.ilike(f"%{token}%") for field in fields]) for token in tokens]))
+        clauses.append(and_(*[or_(*[field.ilike(like_contains_pattern(token), escape="\\") for field in fields]) for token in tokens]))
     stem = product_stem(needle)
     if stem and len(stem) >= 6:
         # «bombolon» matcha bomboloni/minibomboloni, non bombola/bombole.
         clauses.append(
             or_(
-                InvoiceRow.descrizione_originale.ilike(f"%{stem}%"),
-                InvoiceRow.descrizione_normalizzata.ilike(f"%{stem}%"),
+                InvoiceRow.descrizione_originale.ilike(like_contains_pattern(stem), escape="\\"),
+                InvoiceRow.descrizione_normalizzata.ilike(like_contains_pattern(stem), escape="\\"),
             )
         )
     if not clauses and needle:
-        pattern = f"%{needle}%"
+        pattern = like_contains_pattern(needle)
         clauses.append(
             or_(
-                InvoiceRow.descrizione_originale.ilike(pattern),
-                InvoiceRow.descrizione_normalizzata.ilike(pattern),
-                Supplier.ragione_sociale.ilike(pattern),
+                InvoiceRow.descrizione_originale.ilike(pattern, escape="\\"),
+                InvoiceRow.descrizione_normalizzata.ilike(pattern, escape="\\"),
+                Supplier.ragione_sociale.ilike(pattern, escape="\\"),
             )
         )
     return clauses
@@ -426,14 +426,97 @@ def _identity_candidate_rows(db: Session, query: str, year: str | None):
     }
 
 
+def _query_meaningless(query: str) -> bool:
+    """Query «vuota di fatto»: testo presente ma senza un termine utile.
+
+    Spazi soli o singola lettera: senza questa guardia la ricerca non
+    applica filtri e restituisce l'intero archivio con i totali completi,
+    presentandolo come esito della ricerca. Una query con anno resta
+    legittima (archivio per anno); una query assente resta «nessun filtro»
+    per gli elenchi che la usano così.
+    """
+    if not query:
+        return False
+    if "%" in query or "_" in query:
+        # Wildcard presenti: è una ricerca letterale, non una query corta.
+        return False
+    needle, year = _clean_query(query)
+    if year:
+        return False
+    effective = needle.replace('"', " ").strip()
+    return len(effective) < MIN_SEARCH_QUERY_LENGTH
+
+
 def _collect_all_matches_with_meta(
     db: Session,
     query: str,
     role_name: str = "developer",
 ) -> tuple[list[dict], dict]:
     """Restituisce TUTTE le righe pertinenti nell'archivio. Nessun tetto artificiale."""
+    if _query_meaningless(query):
+        # Perimetro vuoto dichiarato: mai l'intero archivio come «risultato».
+        return [], {
+            "query_too_short": True,
+            "min_query_length": MIN_SEARCH_QUERY_LENGTH,
+            "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
+            "identity_candidates_returned": 0,
+            "identity_candidates_total_in_scan": 0,
+            "identity_candidates_truncated": False,
+            "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+            "identity_candidate_rows_fetched": 0,
+            "identity_candidate_rows_returned": 0,
+            "identity_candidate_rows_truncated": False,
+            "identity_candidate_rows_prefilter": "accounting_excluded_sql",
+            "identity_rows_added": 0,
+        }
     needle, year = _clean_query(query)
     stmt = _base_stmt()
+    # Query con wildcard LIKE (% o _): ricerca LETTERALE sulla descrizione
+    # originale. La normalizzazione le distruggerebbe (100% -> «100» con
+    # match prefisso anche su 1000; A_B -> token «a»+«b» che matchano
+    # quasi tutto): qui il testo cercato è esattamente quello digitato,
+    # con escape LIKE, e niente FTS/fuzzy/candidati identità.
+    literal_query = query.strip() if ("%" in query or "_" in query) else None
+    if literal_query:
+        pattern = like_contains_pattern(literal_query)
+        stmt = stmt.where(or_(
+            InvoiceRow.descrizione_originale.ilike(pattern, escape="\\"),
+            InvoiceRow.descrizione_normalizzata.ilike(pattern, escape="\\"),
+            Supplier.ragione_sociale.ilike(pattern, escape="\\"),
+        ))
+        rows = [_record_tuple(values) for values in db.execute(
+            stmt.order_by(Invoice.data.desc(), InvoiceRow.id.desc())
+        ).all()]
+        mode = get_product_identity_mode(db)
+        identities = load_row_identities(db, [row.id for row, _inv, _supplier in rows]) if mode != "off" else {}
+        has_role_rules = bool(role_exclusions(db, role_name))
+        result = []
+        for row, inv, supplier in rows:
+            if has_role_rules:
+                if not row_visible_to_role(db, role_name, row, supplier):
+                    continue
+            elif row.policy and row.policy.analysis_status == "accounting_excluded":
+                continue
+            identity = None
+            if mode != "off":
+                match_obj, product = identities.get(row.id, (None, None))
+                identity = row_identity_payload(
+                    mode=mode, row=row, match=match_obj, product=product, supplier=supplier
+                )
+            result.append(_serialize_row(row, inv, supplier, identity))
+        return _diversify_by_supplier(result, supplier_key="supplier"), {
+            "literal_query": True,
+            "identity_candidate_limit": IDENTITY_CANDIDATE_LIMIT,
+            "identity_candidates_returned": 0,
+            "identity_candidates_total_in_scan": 0,
+            "identity_candidates_truncated": False,
+            "identity_candidate_rows_limit": IDENTITY_CANDIDATE_ROWS_LIMIT,
+            "identity_candidate_rows_fetched": 0,
+            "identity_candidate_rows_returned": 0,
+            "identity_candidate_rows_truncated": False,
+            "identity_candidate_rows_prefilter": "accounting_excluded_sql",
+            "identity_rows_added": 0,
+        }
     match = _fts_match_expr(needle)
     product_clauses = _product_match_clauses(needle) if needle else []
     filters = []
@@ -482,8 +565,8 @@ def _collect_all_matches_with_meta(
             fuzzy_bits.append(
                 or_(*[
                     or_(
-                        InvoiceRow.descrizione_originale.ilike(f"%{t}%"),
-                        InvoiceRow.descrizione_normalizzata.ilike(f"%{t}%"),
+                        InvoiceRow.descrizione_originale.ilike(like_contains_pattern(t), escape="\\"),
+                        InvoiceRow.descrizione_normalizzata.ilike(like_contains_pattern(t), escape="\\"),
                     )
                     for t in tokens
                 ])
@@ -491,8 +574,8 @@ def _collect_all_matches_with_meta(
         if stem and len(stem) >= 6:
             fuzzy_bits.append(
                 or_(
-                    InvoiceRow.descrizione_originale.ilike(f"%{stem}%"),
-                    InvoiceRow.descrizione_normalizzata.ilike(f"%{stem}%"),
+                    InvoiceRow.descrizione_originale.ilike(like_contains_pattern(stem), escape="\\"),
+                    InvoiceRow.descrizione_normalizzata.ilike(like_contains_pattern(stem), escape="\\"),
                 )
             )
         if fuzzy_bits:
@@ -600,6 +683,8 @@ def identity_preview_rows(db: Session, query: str, role_name: str = "developer")
     dichiarare cosa includerebbe ``on``. In off/on restituisce vuoto
     (in on sono già nella ricerca normale).
     """
+    if _query_meaningless(query):
+        return [], {"query_too_short": True}
     mode = get_product_identity_mode(db)
     if mode != "shadow":
         return [], {}
@@ -781,6 +866,7 @@ def invoice_search_page(
 
     return {
         "query": query,
+        "query_too_short": bool(identity_meta.get("query_too_short")),
         "identity": {
             **identity_mode_semantics(mode),
             "counts": identity_counts,

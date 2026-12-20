@@ -200,15 +200,18 @@ async function reviewPage(body: any) {
 
 async function search(body: any) {
   const q = cleanText(body.query, 160);
+  // Wildcard LIKE neutralizzate: `%`/`_` nel testo cercato sono letterali,
+  // non pattern (stessa regola delle ricerche locali).
+  const qLike = q.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
   const limit = Math.max(1, Math.min(Number(body.limit) || 50, 500));
   const items = q
     ? await sql`
         select *
         from eye_supremo.eye_central_invoice_search
-        where supplier_name ilike ${"%" + q + "%"}
-           or original_description ilike ${"%" + q + "%"}
-           or normalized_description ilike ${"%" + q + "%"}
-           or invoice_number ilike ${"%" + q + "%"}
+        where supplier_name ilike ${"%" + qLike + "%"}
+           or original_description ilike ${"%" + qLike + "%"}
+           or normalized_description ilike ${"%" + qLike + "%"}
+           or invoice_number ilike ${"%" + qLike + "%"}
         order by invoice_date desc
         limit ${limit}
       `

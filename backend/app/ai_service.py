@@ -6,6 +6,7 @@ from .agent_orchestrator import ASK_NUM_CTX, ASK_NUM_PREDICT, ASK_REVIEW_LIMIT, 
 from .eye_services import invoice_search_summary, review_rankings
 from .model_layers import generate_with_layers, resolve_ai_runtime
 from .review_cache import cached_review_search
+from .normalization import like_contains_pattern
 from .search_index import invoice_search
 from .models import Hotel, Review, Room
 
@@ -21,14 +22,23 @@ ANSWER_SCHEMA = {
 
 
 async def eye_ai_answer(db: Session, question: str, role_name: str = "developer", hotel_id: int | None = None) -> dict:
-    invoice_records = invoice_search(db, question, role_name=role_name, limit=ASK_ROW_LIMIT)
+    # Perimetro completo PRIMA del taglio di contesto: i totali si
+    # calcolano su tutte le righe pertinenti; all'LLM passano solo le
+    # prime ASK_ROW_LIMIT, con troncamento dichiarato (contratto Ask
+    # principale, fix #172). Prima il taglio era silenzioso e i totali
+    # parziali uscivano con confidenza high.
+    all_invoice_records = invoice_search(db, question, role_name=role_name, limit=None)
+    rows_truncated = len(all_invoice_records) > ASK_ROW_LIMIT
+    invoice_records = all_invoice_records[:ASK_ROW_LIMIT]
     review_stmt = select(Review, Hotel, Room).join(Hotel, Review.hotel_id == Hotel.id).outerjoin(Room, Review.room_id == Room.id)
     if hotel_id:
         review_stmt = review_stmt.where(Review.hotel_id == hotel_id)
     tokens = [x for x in re.findall(r"\w+", question.lower()) if len(x) >= 4]
     if tokens:
-        review_stmt = review_stmt.where(Review.text.ilike(f"%{tokens[-1]}%"))
-    reviews = db.execute(review_stmt.order_by(Review.date.desc()).limit(ASK_REVIEW_LIMIT)).all()
+        review_stmt = review_stmt.where(Review.text.ilike(like_contains_pattern(tokens[-1]), escape="\\"))
+    reviews = db.execute(review_stmt.order_by(Review.date.desc()).limit(ASK_REVIEW_LIMIT + 1)).all()
+    reviews_truncated = len(reviews) > ASK_REVIEW_LIMIT
+    reviews = reviews[:ASK_REVIEW_LIMIT]
     review_records = [{
         "review_id": r.id, "hotel": h.name, "room": room.code if room else None,
         "date": r.date.isoformat(), "rating": float(r.rating) if r.rating is not None else None,
@@ -54,8 +64,14 @@ async def eye_ai_answer(db: Session, question: str, role_name: str = "developer"
                 "source_origin": "sqlite-cache",
             })
     rankings = review_rankings(db, hotel_id=hotel_id, limit=5)
+    perimeter_truncated = bool(rows_truncated or reviews_truncated)
+    invoice_summary = {
+        **invoice_search_summary(all_invoice_records),
+        "rows_returned": len(invoice_records),
+        "truncated": rows_truncated,
+    }
     context = {
-        "invoice_summary": invoice_search_summary(invoice_records),
+        "invoice_summary": invoice_summary,
         "invoice_rows": invoice_records,
         "reviews": review_records,
         "rankings": rankings,
@@ -81,11 +97,16 @@ async def eye_ai_answer(db: Session, question: str, role_name: str = "developer"
         answer = str(structured.get("answer", "")).strip()
         if not answer:
             raise ValueError("Risposta strutturata vuota")
+        confidence = structured.get("confidence", "medium")
+        if perimeter_truncated and confidence == "high":
+            # Perimetro parziale nel contesto: mai confidenza high.
+            confidence = "medium"
         return {
             "mode": "ollama",
             "answer": answer,
             "facts": structured.get("facts", []),
-            "confidence": structured.get("confidence", "medium"),
+            "confidence": confidence,
+            "truncated": perimeter_truncated,
             "context": compact,
             "ai_layer": structured.get("_layer"),
             "ai_model": structured.get("_model"),
@@ -95,6 +116,8 @@ async def eye_ai_answer(db: Session, question: str, role_name: str = "developer"
         summary = context["invoice_summary"]
         if invoice_records:
             answer = f"Ho trovato {summary['rows']} righe pertinenti in {summary['invoices']} fatture, per € {summary['row_total']:.2f} sulle sole righe trovate."
+            if rows_truncated:
+                answer += f" Nel contesto ne mostro {len(invoice_records)}: i totali coprono tutte le {summary['rows']} righe pertinenti."
         elif review_records:
             answer = f"Ho trovato {len(review_records)} recensioni pertinenti. Ollama non è disponibile: mostro i dati locali senza generazione IA."
         else:
@@ -103,7 +126,8 @@ async def eye_ai_answer(db: Session, question: str, role_name: str = "developer"
             "mode": "deterministic",
             "answer": answer,
             "facts": [],
-            "confidence": "high",
+            "confidence": "medium" if perimeter_truncated else "high",
+            "truncated": perimeter_truncated,
             "context": context,
             "ai_layer": "deterministic",
             "ai_model": None,

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from .central_service import central_review_page, central_review_upsert
 from .database import SessionLocal
 from .eye_services import classify_review_text
+from .normalization import like_contains_pattern
 from .models import AppSetting, CentralReviewCache, Hotel, Review, ReviewTag, Room
 from .review_sync import ensure_review_state, set_review_state
 
@@ -57,18 +58,18 @@ def cached_review_search(
     if resolved_code:
         stmt = stmt.where(CentralReviewCache.hotel_code == resolved_code)
     if tokens:
-        clauses = [CentralReviewCache.text.ilike(f"%{term}%") for term in tokens[-3:]]
-        clauses.append(CentralReviewCache.room_code.ilike(f"%{tokens[-1]}%"))
-        clauses.append(CentralReviewCache.author.ilike(f"%{tokens[-1]}%"))
+        clauses = [CentralReviewCache.text.ilike(like_contains_pattern(term), escape="\\") for term in tokens[-3:]]
+        clauses.append(CentralReviewCache.room_code.ilike(like_contains_pattern(tokens[-1]), escape="\\"))
+        clauses.append(CentralReviewCache.author.ilike(like_contains_pattern(tokens[-1]), escape="\\"))
         stmt = stmt.where(or_(*clauses))
     elif needle:
-        pattern = f"%{needle}%"
+        pattern = like_contains_pattern(needle)
         stmt = stmt.where(
             or_(
-                CentralReviewCache.text.ilike(pattern),
-                CentralReviewCache.room_code.ilike(pattern),
-                CentralReviewCache.author.ilike(pattern),
-                CentralReviewCache.source.ilike(pattern),
+                CentralReviewCache.text.ilike(pattern, escape="\\"),
+                CentralReviewCache.room_code.ilike(pattern, escape="\\"),
+                CentralReviewCache.author.ilike(pattern, escape="\\"),
+                CentralReviewCache.source.ilike(pattern, escape="\\"),
             )
         )
 
