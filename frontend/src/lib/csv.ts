@@ -7,7 +7,10 @@ const FORMULA_PREFIX = /^[ \t\r\n\v\f\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000
 
 export function csvCell(value: string | number | null | undefined): string {
   if (value == null) return "";
-  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+  // Anche i numeri JS usano la virgola decimale italiana, come le stringhe
+  // numeriche qui sotto: prima uscivano col punto ("12.5") e in Excel
+  // italiano venivano letti come testo o date.
+  if (typeof value === "number") return Number.isFinite(value) ? String(value).replace(".", ",") : "";
   let text = String(value);
   // Una stringa puramente numerica (anche negativa, es. "-12,50" da un
   // payload JSON) è un numero per Excel, non una formula: resta numerica

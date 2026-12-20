@@ -93,6 +93,11 @@ DEVELOPER_ONLY_PREFIXES = ("/api/settings", "/api/backups", "/api/logs")
 REVIEW_ONLY_PREFIXES = (
     "/api/eye/reviews", "/api/eye/rankings", "/api/eye/emerging-themes",
 )
+# Rotte legacy pubbliche per design: `/api/health` è la sola lettura di
+# prontezza usata dal launcher desktop (nessun dato), docs/openapi sono la
+# documentazione locale dell'API. Tutto il resto sotto `/api/*` fuori da
+# `/api/eye/*` è protetto come le rotte eye.
+LEGACY_PUBLIC_PATHS = {"/api/health", "/api/docs", "/api/openapi.json"}
 
 
 @app.middleware("http")
@@ -105,14 +110,22 @@ async def local_auth_guard(request: Request, call_next):
         path in {"/api/product-config", "/api/product-tracking"}
         and request.method in {"GET", "PUT"}
     )
-    # Letture catalogo/config: sessione richiesta solo se l'auth locale è
-    # configurata (o centrale attivo); il locale senza auth resta legacy.
-    legacy_read = request.method == "GET" and (
-        path == "/api/products" or path.startswith("/api/products/")
+    # Tutte le rotte legacy (scritture E letture: fornitori, prodotti,
+    # fatture, import, Ask, export CSV, dashboard, ricerca…): sessione
+    # richiesta solo se l'auth locale è configurata (o centrale attivo);
+    # il locale senza auth resta legacy, come già valeva per le rotte eye.
+    # Copre anche `/api/v1/*`, tradotto in `/api/*` dal middleware di
+    # compatibilità. Il blocco PC «solo amministrazione importa» (C5) resta
+    # nei gestori import/fatture e si somma a questa guardia.
+    legacy_protected = (
+        path.startswith("/api/")
+        and not path.startswith("/api/eye/")
+        and path not in LEGACY_PUBLIC_PATHS
+        and not public_auth
     )
-    central_protected = central_identity.enabled() and path.startswith("/api/") and not public_auth and path not in {"/api/health", "/api/docs", "/api/openapi.json"}
+    central_protected = central_identity.enabled() and path.startswith("/api/") and not public_auth and path not in LEGACY_PUBLIC_PATHS
     identity_context = None
-    if eye_protected or legacy_admin or legacy_read or central_protected:
+    if eye_protected or legacy_admin or legacy_protected or central_protected:
         db = SessionLocal()
         try:
             if central_identity.enabled() or auth_configured(db):

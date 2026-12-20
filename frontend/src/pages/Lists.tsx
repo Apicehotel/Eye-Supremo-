@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { Download, ChevronRight, Bell, Search } from "lucide-react";
-import { api, eyeApi, euro, shortDate } from "../lib/api";
+import { api, apiUrl, currentRole, currentSession, eyeApi, euro, shortDate } from "../lib/api";
 import { InvoiceViewer, OpenInvoiceButton, type InvoiceRefTarget } from "../components/InvoiceRef";
 import {
   Empty,
@@ -15,17 +15,41 @@ import { HistoricalReportPage } from "./HistoricalReport";
 
 import {SortHeader, compareValues, sortIndicator, type SortDirection, type SortKey} from "./lists/TableSort";
 export function Reports({ go }: { go: (p: Page) => void }) {
+  const [csvError, setCsvError] = useState("");
+  // La rotta CSV è protetta dalla sessione locale: si scarica via fetch con
+  // l'header di sessione (un link diretto non può inviarlo e riceverebbe 401).
+  async function downloadSpendingCsv() {
+    setCsvError("");
+    try {
+      const headers: Record<string, string> = { "X-Eye-Role": currentRole() };
+      if (currentSession()) headers["X-Eye-Session"] = currentSession();
+      const response = await fetch(apiUrl("core", "/reports/spending.csv"), { headers });
+      if (!response.ok) throw new Error("Esportazione non riuscita");
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "spesa-mensile.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setCsvError("Esportazione CSV non riuscita. Riprova.");
+    }
+  }
   return (
     <>
       <PageHeader
         title="Report"
         subtitle="Analisi deterministiche ed esportazioni"
       >
-        <a className="primary-btn" href="/api/reports/spending.csv">
+        <button type="button" className="primary-btn" onClick={downloadSpendingCsv}>
           <Download size={17} />
           Esporta CSV
-        </a>
+        </button>
       </PageHeader>
+      {csvError && <p role="alert" className="error">{csvError}</p>}
       <section className="report-grid">
         {[
           "Spesa per mese",
