@@ -402,3 +402,61 @@ button.home-rank-row:focus-visible{outline:2px solid #0f8b8d;outline-offset:2px}
 .button-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.health-list dt{color:var(--muted);font-size:12px}.health-list dd{font:700 16px Manrope;color:var(--ink);margin:0;overflow-wrap:anywhere;text-align:right}.status{font-size:11px}
 .status{background:#dcf2e6;color:#0b6334}.status.warn{background:#ffedc2;color:#7a3e00}.status.danger{background:#ffdcdc;color:#9f1717}.health-list dt{overflow-wrap:anywhere;padding-right:12px}.health-list dd{max-width:62%}
 .identity-sync-action{display:inline-flex;flex-direction:column;align-items:flex-start;gap:4px;max-width:230px}.identity-sync-action small{color:#7a3e00;font-size:11px;line-height:1.35}.identity-sync-action button:focus-visible,#identity-sync-message:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+
+/* ---- Sistemazione UI/layout (feat/ui-layout) -------------------------------
+   Strato finale di consolidamento: NON introduce un nuovo design system e
+   non cambia comportamento, rotte o dati. Raccoglie in un unico punto le
+   misure condivise che prima erano duplicate/incoerenti tra pagine
+   (raggi card, misure KPI, gerarchia titoli, sezioni del dettaglio
+   prodotto) e chiude i buchi di presentazione trovati nell'audit:
+   - gli <h4>, le <caption> e le liste della Scheda economica non avevano
+     alcuno stile (margini di default del browser);
+   - le tabelle dei cambi prezzo della Scheda economica non avevano
+     data-label, quindi a telefono restavano tabelle a scorrimento mentre
+     quella fornitori diventava schede, e la cella col nome fornitore
+     (prima cella senza data-label) veniva nascosta dalle regole schede;
+   - gli stati di caricamento erano testo nudo con 40px di vuoto;
+   - nessun :focus-visible globale per bottoni/campi (solo casi singoli).
+   Le definizioni storiche duplicate piu' sopra (.status, .review-kpis,
+   .brand, larghezze sidebar) restano come legacy: rimuoverle richiede un
+   refactor CSS dedicato, fuori perimetro (rischio ordine di cascata). */
+/* Raggi e respiro uniformi per le superfici card principali. */
+.panel,.home-section,.home-tile{border-radius:14px}
+.kpi,.home-tile{min-height:128px}
+@media(min-width:761px){.home-tile{padding:20px}}
+/* Numeri KPI con la stessa misura in Home locale e Home online. */
+.kpi strong{font-size:24px}
+.home-tile strong{font-size:24px}
+/* Gerarchia titoli: il titolo della Home online (h2) sta sotto gli h1 di
+   pagina ma sopra i titoli di sezione, come nelle altre pagine. */
+.home-head h2{font-size:24px}
+.home-section-head h3{font-size:16px}
+/* Sezioni del dettaglio prodotto (Configurazione, Identita', Scheda
+   economica): stesso raggio/padding e titoli di sottosezione veri, cosi'
+   la Scheda economica sembra nativa e non appiccicata. */
+.detail-preview-panel .product-config{border-radius:12px;padding:16px;margin:14px 0}
+.product-config h3{font-size:15px}
+.product-config h4{font:600 13px Manrope,Inter,sans-serif;color:var(--ink);margin:18px 0 8px}
+.product-config section[aria-label^="Serie prezzi"]{margin-top:14px}
+.product-config table caption{caption-side:top;text-align:left;font-size:12px;font-weight:600;color:var(--muted);padding:10px 0 6px}
+.product-config ul{margin:6px 0 12px;padding-left:18px;font-size:12.5px;line-height:1.6;color:#3b485a}
+.product-config p[role="status"]{line-height:1.5}
+/* Caricamento coerente ovunque: indicatore + etichetta, meno vuoto. */
+.loading{display:flex;align-items:center;gap:10px;padding:24px 4px}
+.loading::before{content:'';flex:none;width:16px;height:16px;border-radius:50%;border:2px solid #d7dee8;border-top-color:var(--accent);animation:loading-spin .9s linear infinite}
+@keyframes loading-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.loading::before{animation:none}}
+/* Focus da tastiera visibile su tutti i controlli, non solo sui casi
+   gia' coperti: usa l'accento corrente senza cambiare i colori a riposo. */
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* Telefono: le griglie KPI (Dashboard e Salute dati) restano a due colonne
+   con card compatte invece di una colonna singola lunghissima; sotto i
+   380px tornano a una colonna. Le KPI Recensioni (.review-kpis) hanno
+   regole proprie e non sono toccate. */
+@media(max-width:760px){
+  .kpi-grid,.data-health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kpi-grid .kpi,.data-health-grid .kpi{min-height:104px;padding:14px;gap:10px}
+  .kpi-grid .kpi>svg,.data-health-grid .kpi>svg{width:36px;height:36px;padding:8px}
+  .kpi-grid .kpi strong,.data-health-grid .kpi strong{font-size:19px;margin:5px 0 6px}
+}
+@media(max-width:380px){.kpi-grid,.data-health-grid{grid-template-columns:minmax(0,1fr)}}
